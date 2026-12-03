@@ -20,7 +20,7 @@ import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (SourceSpan)
-import Mu.Type.Types (Constraint, Scheme, Subst, Ty(..), applySubst, emptySubst, freeMetas, freeRigidVars, showTy, substRigid, substRigidConstraint)
+import Mu.Type.Types (TyConstraint, Scheme, Subst, Ty(..), applySubst, emptySubst, freeMetas, freeRigidVars, showTy, substRigid, substRigidConstraint)
 
 type UnifyState =
   { subst :: Subst
@@ -45,7 +45,7 @@ freshName prefix st =
 instantiate
   :: Scheme
   -> UnifyState
-  -> Tuple { ty :: Ty, typeArgs :: Array Ty, constraints :: Array Constraint } UnifyState
+  -> Tuple { ty :: Ty, typeArgs :: Array Ty, constraints :: Array TyConstraint } UnifyState
 instantiate scheme st0 =
   if Array.null scheme.vars then
     Tuple { ty: scheme.ty, typeArgs: [], constraints: scheme.constraints } st0

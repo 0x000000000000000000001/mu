@@ -1,6 +1,6 @@
 module Mu.Type.Types
   ( Ty(..)
-  , Constraint
+  , TyConstraint
   , Scheme
   , Subst
   , emptySubst
@@ -51,14 +51,14 @@ data Ty
 
 derive instance Eq Ty
 
-type Constraint =
+type TyConstraint =
   { classFqn :: Array String
   , args :: Array Ty
   }
 
 type Scheme =
   { vars :: Array String
-  , constraints :: Array Constraint
+  , constraints :: Array TyConstraint
   , ty :: Ty
   }
 
@@ -87,7 +87,20 @@ applySubst s = go
     TAny -> TAny
     TArray t -> TArray (go t)
     TAdt fqn args -> TAdt fqn (map go args)
-    TApp c args -> TApp (go c) (map go args)
+    TApp c args ->
+      let
+        c' = go c
+        args' = map go args
+      in
+        case c' of
+          TAdt fqn prefix ->
+            if fqn == [ "Prim", "Array" ] && Array.length args' == 1 then
+              case Array.head args' of
+                Just e -> TArray e
+                Nothing -> TApp c' args'
+            else
+              TAdt fqn (prefix <> args')
+          _ -> TApp c' args'
     TFunc a b -> TFunc (go a) (go b)
     TRecord r -> TRecord (go r)
     TRow fields mTail ->
@@ -100,7 +113,7 @@ applySubst s = go
           otherTail ->
             TRow fields' otherTail
 
-applySubstConstraint :: Subst -> Constraint -> Constraint
+applySubstConstraint :: Subst -> TyConstraint -> TyConstraint
 applySubstConstraint s c = c { args = map (applySubst s) c.args }
 
 substRigid :: Map String Ty -> Ty -> Ty
@@ -120,13 +133,26 @@ substRigid m = go
     TAny -> TAny
     TArray t -> TArray (go t)
     TAdt fqn args -> TAdt fqn (map go args)
-    TApp c args -> TApp (go c) (map go args)
+    TApp c args ->
+      let
+        c' = go c
+        args' = map go args
+      in
+        case c' of
+          TAdt fqn prefix ->
+            if fqn == [ "Prim", "Array" ] && Array.length args' == 1 then
+              case Array.head args' of
+                Just e -> TArray e
+                Nothing -> TApp c' args'
+            else
+              TAdt fqn (prefix <> args')
+          _ -> TApp c' args'
     TFunc a b -> TFunc (go a) (go b)
     TRecord r -> TRecord (go r)
     TRow fields mTail ->
       TRow (map (\(Tuple k v) -> Tuple k (go v)) fields) (map go mTail)
 
-substRigidConstraint :: Map String Ty -> Constraint -> Constraint
+substRigidConstraint :: Map String Ty -> TyConstraint -> TyConstraint
 substRigidConstraint m c = c { args = map (substRigid m) c.args }
 
 -- | Collect free unification variables in deterministic left-to-right order.
@@ -157,7 +183,7 @@ freeMetas s ty =
         Nothing -> st1
         Just tailTy -> collect tailTy st1
 
-freeMetasConstraint :: Subst -> Constraint -> Array Int
+freeMetasConstraint :: Subst -> TyConstraint -> Array Int
 freeMetasConstraint s c =
   Array.concatMap (freeMetas s) c.args
 
@@ -214,7 +240,7 @@ tyToCoreFn subst metaNames ty = go (applySubst subst ty)
     TRow fields mTail ->
       CFRow (map (\(Tuple k v) -> Tuple k (go v)) fields) (map go mTail)
 
-constraintToCoreFn :: Subst -> Map Int String -> Constraint -> Tuple (Array String) (Array CoreFnType)
+constraintToCoreFn :: Subst -> Map Int String -> TyConstraint -> Tuple (Array String) (Array CoreFnType)
 constraintToCoreFn subst metaNames c =
   Tuple c.classFqn (map (tyToCoreFn subst metaNames) c.args)
 
@@ -273,7 +299,7 @@ showTy subst ty = go (applySubst subst ty)
         else " " <> fs <> tl <> " "
     other -> " | " <> go other <> " "
 
-showConstraint :: Subst -> Constraint -> String
+showConstraint :: Subst -> TyConstraint -> String
 showConstraint subst c =
   intercalate "." c.classFqn
     <> (if Array.null c.args then "" else " " <> intercalate " " (map (showTy subst) c.args))

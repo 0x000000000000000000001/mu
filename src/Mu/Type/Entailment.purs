@@ -17,10 +17,10 @@ import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (CoreFnType(..), Expr(..), Meta(..), Qualified(..), SourceSpan, emptyAnn, typedAnn)
 import Mu.Module.Interface (ClassInfo, InstanceInfo)
-import Mu.Type.Types (Constraint, Subst, Ty(..), applySubst, emptySubst, schemeToCoreFn, showConstraint, substRigid, substRigidConstraint, tyToCoreFn)
+import Mu.Type.Types (TyConstraint, Subst, Ty(..), applySubst, emptySubst, schemeToCoreFn, showConstraint, substRigid, substRigidConstraint, tyToCoreFn)
 
 type GivenDict =
-  { constraint :: Constraint
+  { constraint :: TyConstraint
   , expr :: Expr
   }
 
@@ -57,7 +57,7 @@ normalizeTy subst metaNames = go
     TRecord r -> TRecord (go r)
     TRow fs tl -> TRow (map (\(Tuple k v) -> Tuple k (go v)) fs) (map go tl)
 
-normalizeConstraint :: Subst -> Map Int String -> Constraint -> Constraint
+normalizeConstraint :: Subst -> Map Int String -> TyConstraint -> TyConstraint
 normalizeConstraint subst metaNames c =
   c { args = map (normalizeTy subst metaNames) c.args }
 
@@ -113,7 +113,7 @@ solveConstraint
   -> Map (Array String) ClassInfo
   -> Array GivenDict
   -> Array InstanceInfo
-  -> Constraint
+  -> TyConstraint
   -> Either String Expr
 solveConstraint span subst metaNames classMap givens instances wantedRaw =
   let
@@ -128,7 +128,7 @@ solveRec
   -> Map (Array String) ClassInfo
   -> Array GivenDict
   -> Array InstanceInfo
-  -> Constraint
+  -> TyConstraint
   -> Either String Expr
 solveRec depth span classMap givens instances wanted =
   if depth <= 0 then

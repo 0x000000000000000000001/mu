@@ -15,7 +15,7 @@ import Data.Tuple (Tuple)
 import Data.Maybe (Maybe)
 import Mu.CoreFn.Types (ConstructorType, Meta, ModuleName, Qualified)
 import Mu.Syntax.Ast (Associativity, TypeExpr)
-import Mu.Type.Types (Constraint, Scheme, Ty)
+import Mu.Type.Types (TyConstraint, Scheme, Ty)
 
 type TypeSynInfo =
   { modName :: ModuleName
@@ -47,7 +47,7 @@ type ClassInfo =
   , name :: String               -- e.g. "MyShow"
   , dictCtorName :: String       -- e.g. "MyShow$Dict"
   , typeVars :: Array String     -- e.g. ["a"]
-  , superclasses :: Array Constraint -- using TRigid for typeVars
+  , superclasses :: Array TyConstraint -- using TRigid for typeVars
   , methods :: Array (Tuple String Ty)
   }
 
@@ -56,7 +56,7 @@ type InstanceInfo =
   , name :: String               -- e.g. "myEqBox"
   , classFqn :: Array String     -- e.g. ["Lib", "MyEq"]
   , typeVars :: Array String     -- universally quantified vars of the instance
-  , constraints :: Array Constraint
+  , constraints :: Array TyConstraint
   , args :: Array Ty             -- head type arguments, using TRigid for typeVars
   }
 
