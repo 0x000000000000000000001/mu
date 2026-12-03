@@ -46,38 +46,12 @@ tokenize file src =
             go (advance st) acc
         | c == '\n' ->
             go (advanceNewline st) acc
-        | c == '-' && peekAt st 1 == Just '-' ->
+        | c == '-' && peekAt st 1 == Just '-' && not (maybeIsOpChar (peekAt st 2)) ->
             go (skipLineComment st) acc
         | c == '{' && peekAt st 1 == Just '-' ->
             case skipBlockComment (advance (advance st)) 1 of
               Left err -> Left err
               Right st1 -> go st1 acc
-        | c == ':' && peekAt st 1 == Just ':' ->
-            let st1 = advance (advance st)
-            in go st1 (Array.snoc acc { kind: TokDoubleColon, span: mkSpan st st1 })
-        | c == ':' ->
-            let st1 = advance st
-            in go st1 (Array.snoc acc { kind: TokColon, span: mkSpan st st1 })
-        | c == '-' && peekAt st 1 == Just '>' ->
-            let st1 = advance (advance st)
-            in go st1 (Array.snoc acc { kind: TokArrow, span: mkSpan st st1 })
-        | c == '-' && maybeIsDigit (peekAt st 1) ->
-            let res = lexInt (advance st)
-            in case Int.fromString ("-" <> res.text) of
-              Nothing -> Left (locErr st ("invalid integer literal: -" <> res.text))
-              Just n -> go res.next (Array.snoc acc { kind: TokInt n, span: mkSpan st res.next })
-        | c == '=' ->
-            let st1 = advance st
-            in go st1 (Array.snoc acc { kind: TokEquals, span: mkSpan st st1 })
-        | c == '|' ->
-            let st1 = advance st
-            in go st1 (Array.snoc acc { kind: TokPipe, span: mkSpan st st1 })
-        | c == '\\' ->
-            let st1 = advance st
-            in go st1 (Array.snoc acc { kind: TokBackslash, span: mkSpan st st1 })
-        | c == '@' ->
-            let st1 = advance st
-            in go st1 (Array.snoc acc { kind: TokAt, span: mkSpan st st1 })
         | c == '(' ->
             let st1 = advance st
             in go st1 (Array.snoc acc { kind: TokLParen, span: mkSpan st st1 })
@@ -96,9 +70,6 @@ tokenize file src =
         | c == '}' ->
             let st1 = advance st
             in go st1 (Array.snoc acc { kind: TokRBrace, span: mkSpan st st1 })
-        | c == '.' ->
-            let st1 = advance st
-            in go st1 (Array.snoc acc { kind: TokDot, span: mkSpan st st1 })
         | c == ',' ->
             let st1 = advance st
             in go st1 (Array.snoc acc { kind: TokComma, span: mkSpan st st1 })
@@ -112,6 +83,11 @@ tokenize file src =
               Left err -> Left err
               Right { value, next } ->
                 go next (Array.snoc acc { kind: TokChar value, span: mkSpan st next })
+        | c == '-' && maybeIsDigit (peekAt st 1) && prevAllowsUnaryMinus acc ->
+            let res = lexInt (advance st)
+            in case Int.fromString ("-" <> res.text) of
+              Nothing -> Left (locErr st ("invalid integer literal: -" <> res.text))
+              Just n -> go res.next (Array.snoc acc { kind: TokInt n, span: mkSpan st res.next })
         | isDigit c ->
             let res = lexInt st
             in case Int.fromString res.text of
@@ -126,8 +102,31 @@ tokenize file src =
         | isUpper c ->
             let res = lexIdent st
             in go res.next (Array.snoc acc { kind: TokUpper res.text, span: mkSpan st res.next })
+        | isOpChar c ->
+            let
+              res = lexOp st
+              kind = reservedOrOp res.text
+            in
+              go res.next (Array.snoc acc { kind, span: mkSpan st res.next })
         | otherwise ->
             Left (locErr st ("unexpected character: " <> CU.singleton c))
+
+-- | Only treat `-42` as a negative literal when the preceding token cannot end an expression.
+prevAllowsUnaryMinus :: Array Token -> Boolean
+prevAllowsUnaryMinus acc = case Array.last acc of
+  Nothing -> true
+  Just tok -> case tok.kind of
+    TokLower _ -> false
+    TokUpper _ -> false
+    TokInt _ -> false
+    TokString _ -> false
+    TokChar _ -> false
+    TokTrue -> false
+    TokFalse -> false
+    TokRParen -> false
+    TokRBracket -> false
+    TokRBrace -> false
+    _ -> true
 
 peek :: LexState -> Maybe Char
 peek st = Array.index st.chars st.idx
@@ -208,6 +207,13 @@ lexIdent st0 = loop st0 []
     Just c | isIdentChar c -> loop (advance st) (Array.snoc acc c)
     _ -> { text: CU.fromCharArray acc, next: st }
 
+lexOp :: LexState -> { text :: String, next :: LexState }
+lexOp st0 = loop st0 []
+  where
+  loop st acc = case peek st of
+    Just c | isOpChar c -> loop (advance st) (Array.snoc acc c)
+    _ -> { text: CU.fromCharArray acc, next: st }
+
 keywordOrLower :: String -> TokenKind
 keywordOrLower = case _ of
   "module" -> TokModule
@@ -215,12 +221,20 @@ keywordOrLower = case _ of
   "import" -> TokImport
   "foreign" -> TokForeign
   "data" -> TokData
+  "newtype" -> TokNewtype
   "type" -> TokType
+  "class" -> TokClass
+  "instance" -> TokInstance
+  "derive" -> TokDerive
+  "infix" -> TokInfix
+  "infixl" -> TokInfixl
+  "infixr" -> TokInfixr
   "case" -> TokCase
   "of" -> TokOf
   "forall" -> TokForall
   "let" -> TokLet
   "in" -> TokIn
+  "do" -> TokDo
   "if" -> TokIf
   "then" -> TokThen
   "else" -> TokElse
@@ -228,6 +242,51 @@ keywordOrLower = case _ of
   "false" -> TokFalse
   "_" -> TokUnderscore
   ident -> TokLower ident
+
+reservedOrOp :: String -> TokenKind
+reservedOrOp = case _ of
+  "::" -> TokDoubleColon
+  ":" -> TokColon
+  "->" -> TokArrow
+  "<-" -> TokLeftArrow
+  "=>" -> TokFatArrow
+  "<=" -> TokLeftFatArrow
+  "=" -> TokEquals
+  "|" -> TokPipe
+  "\\" -> TokBackslash
+  "@" -> TokAt
+  "." -> TokDot
+  ".." -> TokDotDot
+  op -> TokOp op
+
+isOpChar :: Char -> Boolean
+isOpChar c = case c of
+  '!' -> true
+  '#' -> true
+  '$' -> true
+  '%' -> true
+  '&' -> true
+  '*' -> true
+  '+' -> true
+  '.' -> true
+  '/' -> true
+  '<' -> true
+  '=' -> true
+  '>' -> true
+  '?' -> true
+  '@' -> true
+  '\\' -> true
+  '^' -> true
+  '|' -> true
+  '-' -> true
+  '~' -> true
+  ':' -> true
+  _ -> false
+
+maybeIsOpChar :: Maybe Char -> Boolean
+maybeIsOpChar = case _ of
+  Just c -> isOpChar c
+  Nothing -> false
 
 maybeIsDigit :: Maybe Char -> Boolean
 maybeIsDigit = case _ of

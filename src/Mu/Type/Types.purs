@@ -1,16 +1,22 @@
 module Mu.Type.Types
   ( Ty(..)
+  , Constraint
   , Scheme
   , Subst
   , emptySubst
   , monoScheme
   , applySubst
+  , applySubstConstraint
   , substRigid
+  , substRigidConstraint
   , freeMetas
+  , freeMetasConstraint
   , freeRigidVars
   , tyToCoreFn
+  , constraintToCoreFn
   , schemeToCoreFn
   , showTy
+  , showConstraint
   ) where
 
 import Prelude
@@ -26,8 +32,6 @@ import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (CoreFnType(..))
 
 -- | Internal inference type representation.
--- | Binary `TFunc` makes HM unification simple and exact; flattened to
--- | `CFFunc` when converting to `tcorefn`.
 data Ty
   = TMeta Int
   | TRigid String
@@ -47,8 +51,14 @@ data Ty
 
 derive instance Eq Ty
 
+type Constraint =
+  { classFqn :: Array String
+  , args :: Array Ty
+  }
+
 type Scheme =
   { vars :: Array String
+  , constraints :: Array Constraint
   , ty :: Ty
   }
 
@@ -58,7 +68,7 @@ emptySubst :: Subst
 emptySubst = Map.empty
 
 monoScheme :: Ty -> Scheme
-monoScheme ty = { vars: [], ty }
+monoScheme ty = { vars: [], constraints: [], ty }
 
 applySubst :: Subst -> Ty -> Ty
 applySubst s = go
@@ -90,6 +100,9 @@ applySubst s = go
           otherTail ->
             TRow fields' otherTail
 
+applySubstConstraint :: Subst -> Constraint -> Constraint
+applySubstConstraint s c = c { args = map (applySubst s) c.args }
+
 substRigid :: Map String Ty -> Ty -> Ty
 substRigid m = go
   where
@@ -112,6 +125,9 @@ substRigid m = go
     TRecord r -> TRecord (go r)
     TRow fields mTail ->
       TRow (map (\(Tuple k v) -> Tuple k (go v)) fields) (map go mTail)
+
+substRigidConstraint :: Map String Ty -> Constraint -> Constraint
+substRigidConstraint m c = c { args = map (substRigid m) c.args }
 
 -- | Collect free unification variables in deterministic left-to-right order.
 freeMetas :: Subst -> Ty -> Array Int
@@ -140,6 +156,10 @@ freeMetas s ty =
       in case mTail of
         Nothing -> st1
         Just tailTy -> collect tailTy st1
+
+freeMetasConstraint :: Subst -> Constraint -> Array Int
+freeMetasConstraint s c =
+  Array.concatMap (freeMetas s) c.args
 
 freeRigidVars :: Ty -> Set String
 freeRigidVars = case _ of
@@ -194,12 +214,20 @@ tyToCoreFn subst metaNames ty = go (applySubst subst ty)
     TRow fields mTail ->
       CFRow (map (\(Tuple k v) -> Tuple k (go v)) fields) (map go mTail)
 
+constraintToCoreFn :: Subst -> Map Int String -> Constraint -> Tuple (Array String) (Array CoreFnType)
+constraintToCoreFn subst metaNames c =
+  Tuple c.classFqn (map (tyToCoreFn subst metaNames) c.args)
+
 schemeToCoreFn :: Subst -> Map Int String -> Scheme -> CoreFnType
 schemeToCoreFn subst metaNames scheme =
-  let body = tyToCoreFn subst metaNames scheme.ty
+  let
+    body0 = tyToCoreFn subst metaNames scheme.ty
+    body1 =
+      if Array.null scheme.constraints then body0
+      else CFConstrainedType (map (constraintToCoreFn subst metaNames) scheme.constraints) body0
   in
-    if Array.null scheme.vars then body
-    else CFForAll scheme.vars body
+    if Array.null scheme.vars then body1
+    else CFForAll scheme.vars body1
 
 showTy :: Subst -> Ty -> String
 showTy subst ty = go (applySubst subst ty)
@@ -239,8 +267,13 @@ showTy subst ty = go (applySubst subst ty)
         fs = intercalate ", " (map (\(Tuple k v) -> k <> " :: " <> go v) fields)
         tl = case mTail of
           Nothing -> ""
-          Just t -> (if Array.null fields then " " else " ") <> "| " <> go t
+          Just t -> " | " <> go t
       in
         if Array.null fields && mTail == Nothing then ""
         else " " <> fs <> tl <> " "
     other -> " | " <> go other <> " "
+
+showConstraint :: Subst -> Constraint -> String
+showConstraint subst c =
+  intercalate "." c.classFqn
+    <> (if Array.null c.args then "" else " " <> intercalate " " (map (showTy subst) c.args))

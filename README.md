@@ -11,17 +11,27 @@
 ---
 
 > [!NOTE]
-> **Early experiment (Milestone 1).** `mu` is a small, growing PureScript compiler frontend exploring whether a pure mathematical codebase — written in PureScript itself and compiled to Go via `gopurs` — can deliver fast native compilation and eventually compile itself (the bootstrapping fixed point, $C(S) = S$).
+> **Early experiment.** Everything here remains to be proven. `mu` is an open-ended exploration to test a vision honestly before drawing conclusions.
+
+## The Vision
+
+Keep software as close as possible to **pure mathematical concepts** — decoupled from hardware contingencies (memory management, diverse and future compute architectures, and low-level machine details) — and let deterministic compilers handle the translation to specific targets.
+
+This repository is the second step of a two-part question:
+
+1. **The backend question** — *"Can a PureScript-to-Go backend written in PureScript ([`gopurs`](https://github.com/0x000000000000000000001/gopurs)) match the performance of one written in Rust (`googoo`)?"*
+   Based on recent benchmarks, the answer looks like it may be yes.
+2. **The frontend question (`mu`)** — *"Can a self-hosted PureScript frontend written in PureScript (compiled via `gopurs`, for example) offer the same developer experience as a Rust frontend like [Iris](https://github.com/purefunctor/purescript-iris), while taking on the fixed-point challenge of compiling itself?"*
 
 ## Why `mu`?
 
-In type theory and functional programming, **$\mu$** denotes a **fixed point**. A self-hosted compiler is literally one: compile the compiler with itself, and the output reproduces the same compiler.
+In type theory and functional programming, **$\mu$** denotes a **fixed point**. A self-hosted compiler is literally one: compile the compiler with itself, and the output reproduces the same compiler ($C(S) = S$).
 
-`mu` is built around three simple ideas:
+`mu` is built around three principles:
 
-- **Pure PureScript core.** Lexing, parsing, type inference, dependency sorting, and serialization are pure functions — no `node-fs`, `node-process`, `argonaut`, or `aff` in the compiler core, keeping the self-hosting closure small.
-- **Native Go binary, zero Node/GHC runtime.** Compiled ahead of time with [`gopurs`](https://github.com/0x000000000000000000001/gopurs), leaving only a tiny host shell (`readTextFile`, `writeTextFile`, `mkdirAll`, `argv`, `printLine`, `exitCode`).
-- **Typed IR from day one (`tcorefn`).** Instead of erasing types like standard CoreFn, `mu` emits the enriched **`tcorefn`** format (`typeTable`, `dataDecls`, `classDecls`, `foreignAnnotations`, and call-site `TypeApp`) so native AOT backends like `gopurs` generate unboxed Go code directly.
+- **Pure PureScript core.** Lexing, parsing, type inference, dependency analysis, and serialization are pure functions — no heavy runtime or FFI dependencies (`node-fs`, `node-process`, `argonaut`, `aff`) in the core, keeping the self-hosting closure minimal.
+- **Native Go binary, thin host shell.** Compiled ahead of time with [`gopurs`](https://github.com/0x000000000000000000001/gopurs), leaving only a tiny OS boundary (`argv`, file I/O, stdout/stderr, exit code).
+- **Typed IR from day one (`tcorefn`).** Rather than erasing types like standard CoreFn, `mu` emits the enriched **`tcorefn`** format (`typeTable`, `dataDecls`, `classDecls`, `foreignAnnotations`, and call-site `TypeApp`) so native AOT backends can emit unboxed target code directly.
 
 ## How it works
 
@@ -41,67 +51,9 @@ In type theory and functional programming, **$\mu$** denotes a **fixed point**. 
    Native Go binary
 ```
 
-The long-term bootstrapping target:
+The bootstrapping fixed point:
 
 ```text
   Stage 1:  purs   ──►  mu sources  ──►  gopurs  ──►  mu-v1
   Stage 2:  mu-v1  ──►  mu sources  ──►  gopurs  ──►  mu-v2   (fixed point when mu-v1 ≡ mu-v2)
-```
-
-## What works today
-
-`mu` already compiles single-module PureScript programs with algebraic data types, pattern matching, polymorphism, records, and recursion all the way to unboxed Go binaries:
-
-| Area | Supported in Milestone 1 |
-| --- | --- |
-| **Syntax & layout** | `module`, `import`, `foreign import`, `data`, `type`, `forall`, `case ... of`, `let ... in`, `where`, `if ... then ... else`, `--` and nested `{- -}` comments |
-| **Data & patterns** | Sum & product ADTs, nested constructor patterns, multi-scrutinee `case`, `_`, `x@pat`, `Int`/`String`/`Char`/`Boolean` literals, arrays `[...]`, records `{ a: 1 }` and `r.a` |
-| **Type system** | Hindley-Milner inference with occurs check, rigid `forall` checking (skolems), open/closed record row polymorphism, type synonyms, local let-polymorphism |
-| **Codegen & IR** | Tarjan SCC binding groups (`Rec` / `NonRec`, mutual recursion, forward references), `dataDecls`, interned `typeTable`, call-site `TypeApp` (`0` boxing/reboxing regressions on [`examples/adt`](examples/adt/src/Main.purs)) |
-
-### Roadmap toward self-hosting
-
-- [x] **Milestone 0** — End-to-end vertical slice (`mu` native binary → `tcorefn` → `gopurs` → Go)
-- [x] **Milestone 1** — ADTs, pattern matching, HM unification, row polymorphism, SCCs, `TypeApp`, oracle parity vs typed `purs`
-- [ ] **Milestone 2** — Multi-module compilation (import/export resolution), infix operators, record updates (`ObjectUpdate`), type classes (`classDecls` + dictionary passing), `do`-notation
-- [ ] **Milestone 3** — First self-hosting fixed point (`mu` compiling `mu`)
-
-## Project layout
-
-| Path | Role |
-| --- | --- |
-| [`src/Mu/Syntax/`](src/Mu/Syntax) | Hand-written lexer, column-layout parser, and surface AST |
-| [`src/Mu/Type/`](src/Mu/Type) | Internal inference types and Hindley-Milner + row unifier |
-| [`src/Mu/Check/`](src/Mu/Check) | Tarjan SCC binding-group sorting (`SCC.purs`) and typechecker ([`Check.purs`](src/Mu/Check.purs)) |
-| [`src/Mu/CoreFn/`](src/Mu/CoreFn) | `tcorefn` AST and zero-FFI JSON serializer |
-| [`src/Mu/FFI/`](src/Mu/FFI) | Minimal Go & JS host bindings ([`Host.purs`](src/Mu/FFI/Host.purs), [`Host.go`](src/Mu/FFI/Host.go), [`Host.js`](src/Mu/FFI/Host.js)) |
-| [`examples/`](examples) | Working end-to-end programs ([`hello`](examples/hello/src/Main.purs), [`adt`](examples/adt/src/Main.purs)) |
-
-## Quickstart
-
-### Prerequisites
-
-- The [typed PureScript compiler fork](https://github.com/0x000000000000000000001/purescript) (`~/.local/bin/purs`)
-- Spago, Go, and a local checkout of [`gopurs`](https://github.com/0x000000000000000000001/gopurs) next to this repository
-
-### Build & test
-
-```bash
-# Build the native Go binary ./bin/mu
-make build
-
-# Run end-to-end tests (mu -> tcorefn -> gopurs -> Go),
-# oracle parity against typed purs, and negative typechecker tests
-make test
-```
-
-### Try compiling an example
-
-```bash
-cd examples/adt
-../../bin/mu src/Main.purs output
-../../../gopurs/gopurs/bin/gopurs --main Main
-(cd output && go build -o ../adt ./main)
-./adt
-# ok=42 | row=17 | dsum=12 | zsum=12 | eval=42 | nested=99 | even10=true | odd7=true
 ```

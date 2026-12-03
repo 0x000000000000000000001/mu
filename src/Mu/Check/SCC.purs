@@ -15,7 +15,7 @@ import Data.Maybe (Maybe(..))
 import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
-import Mu.Syntax.Ast (LetBinding, SurfaceBinder(..), SurfaceExpr(..))
+import Mu.Syntax.Ast (DoStmt(..), LetBinding, SurfaceBinder(..), SurfaceExpr(..))
 
 type DepNode =
   { name :: String
@@ -139,7 +139,7 @@ lookupOr fallback k m = case Map.lookup k m of
   Nothing -> fallback
   Just v -> v
 
--- | Collect free unqualified value variable references in an expression.
+-- | Collect free value variable references in an expression (same-module qualified or unqualified).
 freeVarsExpr :: Set String -> SurfaceExpr -> Set String
 freeVarsExpr bound = go bound
   where
@@ -149,17 +149,18 @@ freeVarsExpr bound = go bound
     ExprChar _ _ -> Set.empty
     ExprBool _ _ -> Set.empty
     ExprCtor _ _ _ -> Set.empty
-    ExprVar _ mMod name ->
-      case mMod of
-        Just _ -> Set.empty
-        Nothing ->
-          if Set.member name b then Set.empty else Set.singleton name
+    ExprVar _ _ name ->
+      if Set.member name b then Set.empty else Set.singleton name
     ExprArray _ xs ->
       foldl (\acc x -> Set.union acc (go b x)) Set.empty xs
     ExprRecord _ fs ->
       foldl (\acc (Tuple _ e) -> Set.union acc (go b e)) Set.empty fs
+    ExprRecordUpdate _ base fs ->
+      foldl (\acc (Tuple _ e) -> Set.union acc (go b e)) (go b base) fs
     ExprAccess _ e _ -> go b e
     ExprApp _ f x -> Set.union (go b f) (go b x)
+    ExprOpChain _ first segs ->
+      foldl (\acc s -> Set.union acc (go b s.rhs)) (go b first) segs
     ExprLam _ params body ->
       let b' = foldl (\acc p -> Set.union acc (binderVars p)) b params
       in go b' body
@@ -169,6 +170,24 @@ freeVarsExpr bound = go bound
         fromBinds = foldl (\acc lb -> Set.union acc (freeVarsLetBinding b' lb)) Set.empty binds
       in
         Set.union fromBinds (go b' body)
+    ExprDo _ stmts ->
+      (foldl
+        (\st s -> case s of
+          DoExpr _ e -> st { free = Set.union st.free (go st.b e) }
+          DoBind _ pat e ->
+            { free: Set.union st.free (go st.b e)
+            , b: Set.union st.b (binderVars pat)
+            }
+          DoLet _ bs ->
+            let
+              b' = foldl (\acc lb -> Set.insert lb.name acc) st.b bs
+              f' = foldl (\acc lb -> Set.union acc (freeVarsLetBinding b' lb)) st.free bs
+            in
+              { free: f', b: b' }
+        )
+        { free: Set.empty, b }
+        stmts
+      ).free
     ExprIf _ c t f ->
       Set.union (go b c) (Set.union (go b t) (go b f))
     ExprCase _ scs branches ->
@@ -177,8 +196,14 @@ freeVarsExpr bound = go bound
         fromBranches =
           foldl
             (\acc br ->
-              let b' = foldl (\s p -> Set.union s (binderVars p)) b br.binders
-              in Set.union acc (go b' br.body)
+              let
+                b' = foldl (\s p -> Set.union s (binderVars p)) b br.binders
+                fromGuards = foldl (\s (Tuple g e) -> Set.union s (Set.union (go b' g) (go b' e))) Set.empty br.guards
+                fromBody = case br.body of
+                  Nothing -> Set.empty
+                  Just e -> go b' e
+              in
+                Set.union acc (Set.union fromGuards fromBody)
             )
             Set.empty
             branches

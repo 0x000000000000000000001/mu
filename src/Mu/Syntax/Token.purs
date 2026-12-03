@@ -13,12 +13,20 @@ data TokenKind
   | TokImport
   | TokForeign
   | TokData
+  | TokNewtype
   | TokType
+  | TokClass
+  | TokInstance
+  | TokDerive
+  | TokInfix
+  | TokInfixl
+  | TokInfixr
   | TokCase
   | TokOf
   | TokForall
   | TokLet
   | TokIn
+  | TokDo
   | TokIf
   | TokThen
   | TokElse
@@ -27,12 +35,16 @@ data TokenKind
   | TokUnderscore
   | TokLower String
   | TokUpper String
+  | TokOp String
   | TokInt Int
   | TokString String
   | TokChar Char
   | TokDoubleColon
   | TokColon
   | TokArrow
+  | TokLeftArrow
+  | TokFatArrow
+  | TokLeftFatArrow
   | TokEquals
   | TokPipe
   | TokBackslash
@@ -44,6 +56,7 @@ data TokenKind
   | TokLBrace
   | TokRBrace
   | TokDot
+  | TokDotDot
   | TokComma
   | TokEOF
 

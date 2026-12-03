@@ -20,7 +20,7 @@ import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (SourceSpan)
-import Mu.Type.Types (Scheme, Subst, Ty(..), applySubst, emptySubst, freeMetas, freeRigidVars, showTy, substRigid)
+import Mu.Type.Types (Constraint, Scheme, Subst, Ty(..), applySubst, emptySubst, freeMetas, freeRigidVars, showTy, substRigid, substRigidConstraint)
 
 type UnifyState =
   { subst :: Subst
@@ -41,13 +41,14 @@ freshName :: String -> UnifyState -> Tuple String UnifyState
 freshName prefix st =
   Tuple (prefix <> show st.nextMeta) (st { nextMeta = st.nextMeta + 1 })
 
--- | Instantiate a polymorphic `Scheme` with fresh unification metas.
--- | Returns both the instantiated `Ty` and the ordered array of fresh metas
--- | (needed to emit exact TAST v3 `TypeApp` nodes).
-instantiate :: Scheme -> UnifyState -> Tuple { ty :: Ty, typeArgs :: Array Ty } UnifyState
+-- | Instantiate a polymorphic (possibly constrained) `Scheme` with fresh unification metas.
+instantiate
+  :: Scheme
+  -> UnifyState
+  -> Tuple { ty :: Ty, typeArgs :: Array Ty, constraints :: Array Constraint } UnifyState
 instantiate scheme st0 =
   if Array.null scheme.vars then
-    Tuple { ty: scheme.ty, typeArgs: [] } st0
+    Tuple { ty: scheme.ty, typeArgs: [], constraints: scheme.constraints } st0
   else
     let
       step (Tuple acc st) varName =
@@ -60,7 +61,12 @@ instantiate scheme st0 =
               st'
       Tuple res st1 = foldl step (Tuple { mapping: Map.empty, args: [] } st0) scheme.vars
     in
-      Tuple { ty: substRigid res.mapping scheme.ty, typeArgs: res.args } st1
+      Tuple
+        { ty: substRigid res.mapping scheme.ty
+        , typeArgs: res.args
+        , constraints: map (substRigidConstraint res.mapping) scheme.constraints
+        }
+        st1
 
 -- | Generalize all free metas in `ty` that are not free in the environment.
 generalize :: Set Int -> Subst -> Ty -> { scheme :: Scheme, metaNames :: Map Int String }
@@ -84,7 +90,7 @@ generalize envMetas subst ty =
         metas
     schemeTy = applySubst pickNames.metaToRigid zTy
   in
-    { scheme: { vars: pickNames.vars, ty: schemeTy }
+    { scheme: { vars: pickNames.vars, constraints: [], ty: schemeTy }
     , metaNames: pickNames.mapping
     }
 
@@ -133,6 +139,32 @@ unify span t1Raw t2Raw st0 =
         | Array.length args1 == Array.length args2 -> do
             st1 <- unify span c1 c2 st0
             unifyList span args1 args2 st1
+      Tuple (TApp (TMeta m) args1) (TAdt fqn args2)
+        | Array.length args2 >= Array.length args1 -> do
+            let
+              prefixLen = Array.length args2 - Array.length args1
+              prefix = Array.take prefixLen args2
+              suffix = Array.drop prefixLen args2
+            st1 <- unify span (TMeta m) (TAdt fqn prefix) st0
+            unifyList span args1 suffix st1
+      Tuple (TAdt fqn args2) (TApp (TMeta m) args1)
+        | Array.length args2 >= Array.length args1 -> do
+            let
+              prefixLen = Array.length args2 - Array.length args1
+              prefix = Array.take prefixLen args2
+              suffix = Array.drop prefixLen args2
+            st1 <- unify span (TMeta m) (TAdt fqn prefix) st0
+            unifyList span args1 suffix st1
+      Tuple (TApp (TMeta m) [ elemA ]) (TArray elemB) -> do
+        st1 <- unify span (TMeta m) (TAdt [ "Prim", "Array" ] []) st0
+        unify span elemA elemB st1
+      Tuple (TArray elemB) (TApp (TMeta m) [ elemA ]) -> do
+        st1 <- unify span (TMeta m) (TAdt [ "Prim", "Array" ] []) st0
+        unify span elemA elemB st1
+      Tuple (TApp (TAdt [ "Prim", "Array" ] []) [ elemA ]) (TArray elemB) ->
+        unify span elemA elemB st0
+      Tuple (TArray elemB) (TApp (TAdt [ "Prim", "Array" ] []) [ elemA ]) ->
+        unify span elemA elemB st0
       Tuple (TRecord r1) (TRecord r2) ->
         unify span r1 r2 st0
       Tuple (TRow fs1 tail1) (TRow fs2 tail2) ->
@@ -166,9 +198,7 @@ unifyRows
   -> UnifyState
   -> Either String UnifyState
 unifyRows span fs1 tail1 fs2 tail2 st0 = do
-  let
-    split1 = partitionFields fs1 fs2
-  -- Unify every shared label
+  let split1 = partitionFields fs1 fs2
   st1 <- foldl
     (\acc (Tuple t1 t2) -> case acc of
       Left err -> Left err
