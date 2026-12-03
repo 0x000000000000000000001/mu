@@ -280,13 +280,7 @@ checkModule depIfaces modulePath surf = do
               (Map.union ctorVarBindings imported.env))))
 
   -- Build operator fixity table (local fixities override imported)
-  let
-    localValNames =
-      Set.fromFoldable
-        (map (\v -> v.name) valueDeclsRaw
-          <> map (\f -> f.name) foreignEntries
-          <> Array.concatMap (\c -> map (\m -> m.name) c.members) classDeclsRaw)
-  localOps <- buildLocalOps surf.name localValNames envBase imported.qEnv fixityDeclsRaw
+  localOps <- buildLocalOps surf.name envBase imported.qEnv fixityDeclsRaw
   let
     opsMap = Map.union localOps imported.ops
     hasDiscard = Map.member "discard" envBase
@@ -448,11 +442,17 @@ applyImport imp iface ie =
     -- Instances are always imported transitively when a module is imported
     ieWithInsts = ie { instances = ie.instances <> iface.instances }
     filtered = filterInterface imp.hiding imp.items iface
+    -- Ensure every imported operator's underlying target binding is reachable by qualified lookup
+    opTargetQEnv =
+      foldl
+        (\m o -> Map.insert (Tuple o.targetMod o.targetName) o.targetBinding m)
+        ieWithInsts.qEnv
+        (Array.fromFoldable (Map.values filtered.operators))
   in
     case imp.alias of
       Just aliasMod ->
         ieWithInsts
-          { qEnv = foldl (\m (Tuple k v) -> Map.insert (Tuple aliasMod k) v m) ieWithInsts.qEnv (Map.toUnfoldable filtered.values :: Array (Tuple String VarBinding))
+          { qEnv = foldl (\m (Tuple k v) -> Map.insert (Tuple aliasMod k) v m) opTargetQEnv (Map.toUnfoldable filtered.values :: Array (Tuple String VarBinding))
           , qCtors = foldl (\m (Tuple k v) -> Map.insert (Tuple aliasMod k) v m) ieWithInsts.qCtors (Map.toUnfoldable filtered.ctors :: Array (Tuple String CtorInfo))
           , qTypes = foldl (\m (Tuple k v) -> Map.insert (Tuple aliasMod k) v m) ieWithInsts.qTypes (Map.toUnfoldable filtered.types :: Array (Tuple String (Array String)))
           , qSyns = foldl (\m (Tuple k v) -> Map.insert (Tuple aliasMod k) v m) ieWithInsts.qSyns (Map.toUnfoldable filtered.syns :: Array (Tuple String TypeSynInfo))
@@ -464,7 +464,7 @@ applyImport imp iface ie =
         in
           ieWithInsts
             { env = Map.union filtered.values ieWithInsts.env
-            , qEnv = foldl (\m (Tuple k v) -> Map.insert (Tuple modKey k) v m) ieWithInsts.qEnv (Map.toUnfoldable filtered.values :: Array (Tuple String VarBinding))
+            , qEnv = foldl (\m (Tuple k v) -> Map.insert (Tuple modKey k) v m) opTargetQEnv (Map.toUnfoldable filtered.values :: Array (Tuple String VarBinding))
             , ctors = Map.union filtered.ctors ieWithInsts.ctors
             , qCtors = foldl (\m (Tuple k v) -> Map.insert (Tuple modKey k) v m) ieWithInsts.qCtors (Map.toUnfoldable filtered.ctors :: Array (Tuple String CtorInfo))
             , types = Map.union filtered.types ieWithInsts.types
@@ -564,7 +564,7 @@ buildExports modName mExports vals ctors types typeCtors syns classes instances 
       Nothing ->
         let
           allNames =
-            Array.nub
+            nubStrings
               (Array.fromFoldable (Map.keys ctors)
                 <> Array.fromFoldable (Map.keys vals)
                 <> instNames)
@@ -633,7 +633,7 @@ buildExports modName mExports vals ctors types typeCtors syns classes instances 
               res.values
               instances
         in
-          { exportNames: Array.nub (res.names <> instNames)
+          { exportNames: nubStrings (res.names <> instNames)
           , interface:
               { moduleName: modName
               , values: valsWithInsts
@@ -704,35 +704,30 @@ extractValue = case _ of
 
 buildLocalOps
   :: ModuleName
-  -> Set String
   -> Map String VarBinding
   -> Map (Tuple ModuleName String) VarBinding
   -> Array { span :: SourceSpan, assoc :: Associativity, prec :: Int, targetMod :: Maybe ModuleName, targetName :: String, op :: String }
   -> Either String (Map String OpInfo)
-buildLocalOps modName localValNames env qEnv fixities =
+buildLocalOps modName env qEnv fixities =
   foldl step (Right Map.empty) fixities
   where
   step acc f = case acc of
     Left err -> Left err
     Right m -> do
-      targetMod <- case f.targetMod of
+      binding <- case f.targetMod of
         Just mn ->
           case Map.lookup (Tuple mn f.targetName) qEnv of
-            Just b -> case b.qualified of
-              Qualified (Just actualMod) _ -> Right actualMod
-              Qualified Nothing _ -> Right mn
-            Nothing -> Right mn
+            Just b -> Right b
+            Nothing -> Left (typeErr f.span ("unknown fixity target: " <> intercalate "." mn <> "." <> f.targetName))
         Nothing ->
-          if Set.member f.targetName localValNames then
-            Right modName
-          else
-            case Map.lookup f.targetName env of
-              Just b -> case b.qualified of
-                Qualified (Just actualMod) _ -> Right actualMod
-                Qualified Nothing _ -> Right modName
-              Nothing ->
-                Left (typeErr f.span ("unknown fixity target: " <> f.targetName))
-      Right (Map.insert f.op { assoc: f.assoc, prec: f.prec, targetMod, targetName: f.targetName } m)
+          case Map.lookup f.targetName env of
+            Just b -> Right b
+            Nothing -> Left (typeErr f.span ("unknown fixity target: " <> f.targetName))
+      let
+        targetMod = case binding.qualified of
+          Qualified (Just actualMod) _ -> actualMod
+          Qualified Nothing _ -> modName
+      Right (Map.insert f.op { assoc: f.assoc, prec: f.prec, targetMod, targetName: f.targetName, targetBinding: binding } m)
 
 desugarValueDecl :: Map String OpInfo -> Boolean -> ValueDeclInfo -> Either String ValueDeclInfo
 desugarValueDecl ops hasDiscard v = do
@@ -971,7 +966,7 @@ lowerInstanceHeader tctx raw = do
     -- Collect all free rigid type variables in the instance head + constraints (in order)
     let
       allRigids =
-        Array.nub
+        nubStrings
           (Array.concatMap (\c -> Array.concatMap (\a -> Array.fromFoldable (freeRigidVars a)) c.args) cs
             <> Array.concatMap (\a -> Array.fromFoldable (freeRigidVars a)) argTys)
       info :: InstanceInfo
@@ -2164,6 +2159,17 @@ unwindTypeApp :: TypeExpr -> Array TypeExpr -> Tuple TypeExpr (Array TypeExpr)
 unwindTypeApp ty acc = case ty of
   TyApp _ f x -> unwindTypeApp f (Array.cons x acc)
   _ -> Tuple ty acc
+
+nubStrings :: Array String -> Array String
+nubStrings xs =
+  (foldl
+    (\acc s ->
+      if Set.member s acc.seen then acc
+      else { seen: Set.insert s acc.seen, out: Array.snoc acc.out s }
+    )
+    { seen: Set.empty, out: [] }
+    xs
+  ).out
 
 qualifiedIdent :: Qualified String -> String
 qualifiedIdent (Qualified _ s) = s

@@ -65,6 +65,7 @@ type OpInfo =
   , prec :: Int
   , targetMod :: ModuleName
   , targetName :: String
+  , targetBinding :: VarBinding
   }
 
 type ModuleInterface =

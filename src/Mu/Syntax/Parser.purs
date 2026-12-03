@@ -9,7 +9,7 @@ import Data.Either (Either(..))
 import Data.Maybe (Maybe(..))
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (ModuleName, SourceSpan)
-import Mu.Syntax.Ast (Associativity(..), CaseBranch, ClassMemberDecl, ConstraintExpr, DataCtorDecl, Decl(..), DoStmt(..), ExportItem(..), ImportDecl, ImportItem(..), InstanceMethodDecl, LetBinding, OpSegment, SurfaceBinder(..), SurfaceExpr(..), SurfaceModule, TypeExpr(..))
+import Mu.Syntax.Ast (Associativity(..), CaseBranch, ClassMemberDecl, ConstraintExpr, DataCtorDecl, Decl(..), DoStmt(..), ExportItem(..), ImportDecl, ImportItem(..), InstanceMethodDecl, LetBinding, SurfaceBinder(..), SurfaceExpr(..), SurfaceModule, TypeExpr(..))
 import Mu.Syntax.Token (Token, TokenKind(..))
 
 type ParseState =

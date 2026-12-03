@@ -13,7 +13,7 @@
 > [!NOTE]
 > **Early experiment.** Everything here remains to be proven. `mu` is an open-ended exploration to test a vision honestly before drawing conclusions.
 
-## The Vision
+## Motivation
 
 Keep software as close as possible to **pure mathematical concepts**, decoupled from hardware contingencies (memory management, diverse and future compute architectures, and low-level machine details), and let deterministic compilers handle the translation to specific targets.
 
@@ -49,11 +49,4 @@ In type theory and functional programming, **$\mu$** denotes a **fixed point**. 
          │
          ▼
    Native Go binary
-```
-
-The bootstrapping fixed point:
-
-```text
-  Stage 1:  purs   ──►  mu sources  ──►  gopurs  ──►  mu-v1
-  Stage 2:  mu-v1  ──►  mu sources  ──►  gopurs  ──►  mu-v2   (fixed point when mu-v1 ≡ mu-v2)
 ```
