@@ -15,13 +15,13 @@
 
 ## The Vision
 
-Keep software as close as possible to **pure mathematical concepts** — decoupled from hardware contingencies (memory management, diverse and future compute architectures, and low-level machine details) — and let deterministic compilers handle the translation to specific targets.
+Keep software as close as possible to **pure mathematical concepts**, decoupled from hardware contingencies (memory management, diverse and future compute architectures, and low-level machine details), and let deterministic compilers handle the translation to specific targets.
 
 This repository is the second step of a two-part question:
 
-1. **The backend question** — *"Can a PureScript-to-Go backend written in PureScript ([`gopurs`](https://github.com/0x000000000000000000001/gopurs)) match the performance of one written in Rust (`googoo`)?"*
+1. **The backend question:** *"Can a PureScript-to-Go backend written in PureScript ([`gopurs`](https://github.com/0x000000000000000000001/gopurs)) match the performance of one written in Rust (`googoo`)?"*
    Based on recent benchmarks, the answer looks like it may be yes.
-2. **The frontend question (`mu`)** — *"Can a self-hosted PureScript frontend written in PureScript (compiled via `gopurs`, for example) offer the same developer experience as a Rust frontend like [Iris](https://github.com/purefunctor/purescript-iris), while taking on the fixed-point challenge of compiling itself?"*
+2. **The frontend question (`mu`):** *"Can a self-hosted PureScript frontend written in PureScript (compiled via `gopurs`, for example) offer the same developer experience as a Rust frontend like [Iris](https://github.com/purefunctor/purescript-iris), while taking on the fixed-point challenge of compiling itself?"*
 
 ## Why `mu`?
 
@@ -29,7 +29,7 @@ In type theory and functional programming, **$\mu$** denotes a **fixed point**. 
 
 `mu` is built around three principles:
 
-- **Pure PureScript core.** Lexing, parsing, type inference, dependency analysis, and serialization are pure functions — no heavy runtime or FFI dependencies (`node-fs`, `node-process`, `argonaut`, `aff`) in the core, keeping the self-hosting closure minimal.
+- **Pure PureScript core.** Lexing, parsing, type inference, dependency analysis, and serialization are pure functions, with minimal external dependencies so the self-hosting closure stays small.
 - **Native Go binary, thin host shell.** Compiled ahead of time with [`gopurs`](https://github.com/0x000000000000000000001/gopurs), leaving only a tiny OS boundary (`argv`, file I/O, stdout/stderr, exit code).
 - **Typed IR from day one (`tcorefn`).** Rather than erasing types like standard CoreFn, `mu` emits the enriched **`tcorefn`** format (`typeTable`, `dataDecls`, `classDecls`, `foreignAnnotations`, and call-site `TypeApp`) so native AOT backends can emit unboxed target code directly.
 
