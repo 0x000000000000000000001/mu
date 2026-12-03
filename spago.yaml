@@ -1,0 +1,50 @@
+package:
+  name: mu
+  dependencies:
+    - arrays
+    - effect
+    - either
+    - foldable-traversable
+    - integers
+    - maybe
+    - ordered-collections
+    - prelude
+    - strings
+    - tuples
+
+workspace:
+  packageSet:
+    registry: 77.7.0
+  extraPackages:
+    arrays:
+      path: ../gopurs/gopurs-arrays
+    effect:
+      path: ../gopurs/gopurs-effect
+    enums:
+      path: ../gopurs/gopurs-enums
+    foldable-traversable:
+      path: ../gopurs/gopurs-foldable-traversable
+    functions:
+      path: ../gopurs/gopurs-functions
+    integers:
+      path: ../gopurs/gopurs-integers
+    lazy:
+      path: ../gopurs/gopurs-lazy
+    numbers:
+      path: ../gopurs/gopurs-numbers
+    ordered-collections:
+      path: ../gopurs/gopurs-ordered-collections
+    partial:
+      path: ../gopurs/gopurs-partial
+    prelude:
+      path: ../gopurs/gopurs-prelude
+    refs:
+      path: ../gopurs/gopurs-refs
+    st:
+      path: ../gopurs/gopurs-st
+    strings:
+      path: ../gopurs/gopurs-strings
+    unfoldable:
+      path: ../gopurs/gopurs-unfoldable
+    unsafe-coerce:
+      path: ../gopurs/gopurs-unsafe-coerce

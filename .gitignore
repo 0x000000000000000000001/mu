@@ -1,0 +1,10 @@
+.spago/
+output/
+bin/
+.build/
+build-test/
+examples/*/output/
+examples/hello/hello
+examples/adt/adt
+.psc-ide-port
+.DS_Store
