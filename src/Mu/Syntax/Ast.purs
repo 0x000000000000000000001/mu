@@ -5,12 +5,14 @@ module Mu.Syntax.Ast
   , ImportDecl
   , DataCtorDecl
   , Associativity(..)
+  , FunDep
   , ConstraintExpr
   , ClassMemberDecl
   , InstanceMethodDecl
   , Decl(..)
   , TypeExpr(..)
   , SurfaceBinder(..)
+  , BinderOpSegment
   , CaseBranch
   , LetBinding(..)
   , DoStmt(..)
@@ -35,6 +37,7 @@ type SurfaceModule =
 data ExportItem
   = ExportValue String
   | ExportOp String
+  | ExportTypeOp String
   | ExportType String (Maybe (Array String)) -- Nothing = type only, Just [] = (..), Just xs = specific ctors
   | ExportClass String
   | ExportModule ModuleName
@@ -42,6 +45,7 @@ data ExportItem
 data ImportItem
   = ImportValue String
   | ImportOp String
+  | ImportTypeOp String
   | ImportType String (Maybe (Array String)) -- Nothing = type only, Just [] = (..), Just xs = specific ctors
   | ImportClass String
 
@@ -65,6 +69,11 @@ data Associativity
   | InfixRight
 
 derive instance Eq Associativity
+
+type FunDep =
+  { lhs :: Array String
+  , rhs :: Array String
+  }
 
 type ConstraintExpr =
   { span :: SourceSpan
@@ -90,29 +99,44 @@ type InstanceMethodDecl =
 data Decl
   = DeclForeignImport SourceSpan String TypeExpr
   | DeclForeignData SourceSpan String
+  | DeclKindSig SourceSpan String TypeExpr
   | DeclData SourceSpan String (Array String) (Array DataCtorDecl)
   | DeclNewtype SourceSpan String (Array String) String TypeExpr
   | DeclTypeSynonym SourceSpan String (Array String) TypeExpr
-  | DeclClass SourceSpan (Array ConstraintExpr) String (Array String) (Array ClassMemberDecl)
-  | DeclInstance SourceSpan String (Array ConstraintExpr) (Maybe ModuleName) String (Array TypeExpr) (Array InstanceMethodDecl)
-  | DeclDerive SourceSpan String (Array ConstraintExpr) (Maybe ModuleName) String (Array TypeExpr)
-  | DeclFixity SourceSpan Associativity Int (Maybe ModuleName) String String
+  | DeclClass SourceSpan (Array ConstraintExpr) String (Array String) (Array FunDep) (Array ClassMemberDecl)
+  | DeclInstance SourceSpan Boolean String (Array ConstraintExpr) (Maybe ModuleName) String (Array TypeExpr) (Array InstanceMethodDecl)
+  | DeclDerive SourceSpan Boolean String (Array ConstraintExpr) (Maybe ModuleName) String (Array TypeExpr)
+  | DeclFixity SourceSpan Boolean Associativity Int (Maybe ModuleName) String String
   | DeclTypeSig SourceSpan String TypeExpr
   | DeclValue SourceSpan String (Array SurfaceBinder) SurfaceExpr (Array LetBinding)
 
 data TypeExpr
   = TyCon SourceSpan (Maybe ModuleName) String
   | TyVar SourceSpan String
+  | TyString SourceSpan String
+  | TyInt SourceSpan Int
+  | TyWildcard SourceSpan
   | TyApp SourceSpan TypeExpr TypeExpr
+  | TyOp SourceSpan TypeExpr (Maybe ModuleName) String TypeExpr
+  | TyKinded SourceSpan TypeExpr TypeExpr
   | TyArrow SourceSpan TypeExpr TypeExpr
   | TyForall SourceSpan (Array String) TypeExpr
   | TyConstrained SourceSpan (Array ConstraintExpr) TypeExpr
   | TyRecord SourceSpan (Array (Tuple String TypeExpr)) (Maybe TypeExpr)
+  | TyRow SourceSpan (Array (Tuple String TypeExpr)) (Maybe TypeExpr)
+
+type BinderOpSegment =
+  { span :: SourceSpan
+  , modName :: Maybe ModuleName
+  , op :: String
+  , rhs :: SurfaceBinder
+  }
 
 data SurfaceBinder
   = PatWildcard SourceSpan
   | PatVar SourceSpan String
   | PatInt SourceSpan Int
+  | PatNumber SourceSpan Number
   | PatString SourceSpan String
   | PatChar SourceSpan Char
   | PatBool SourceSpan Boolean
@@ -120,6 +144,8 @@ data SurfaceBinder
   | PatNamed SourceSpan String SurfaceBinder
   | PatArray SourceSpan (Array SurfaceBinder)
   | PatRecord SourceSpan (Array (Tuple String SurfaceBinder))
+  | PatOpChain SourceSpan SurfaceBinder (Array BinderOpSegment)
+  | PatTyped SourceSpan SurfaceBinder TypeExpr
 
 type CaseBranch =
   { span :: SourceSpan
@@ -147,14 +173,19 @@ type OpSegment =
   { span :: SourceSpan
   , modName :: Maybe ModuleName
   , op :: String
+  , isBacktick :: Boolean
+  , backtickExpr :: Maybe SurfaceExpr
   , rhs :: SurfaceExpr
   }
 
 data SurfaceExpr
   = ExprInt SourceSpan Int
+  | ExprNumber SourceSpan Number
   | ExprString SourceSpan String
   | ExprChar SourceSpan Char
   | ExprBool SourceSpan Boolean
+  | ExprWildcard SourceSpan
+  | ExprNegate SourceSpan SurfaceExpr
   | ExprArray SourceSpan (Array SurfaceExpr)
   | ExprRecord SourceSpan (Array (Tuple String SurfaceExpr))
   | ExprRecordUpdate SourceSpan SurfaceExpr (Array (Tuple String SurfaceExpr))
@@ -165,7 +196,9 @@ data SurfaceExpr
   | ExprOpChain SourceSpan SurfaceExpr (Array OpSegment)
   | ExprLam SourceSpan (Array SurfaceBinder) SurfaceExpr
   | ExprLet SourceSpan (Array LetBinding) SurfaceExpr
-  | ExprDo SourceSpan (Array DoStmt)
+  | ExprDo SourceSpan (Maybe ModuleName) (Array DoStmt)
+  | ExprAdo SourceSpan (Maybe ModuleName) (Array DoStmt) SurfaceExpr
   | ExprIf SourceSpan SurfaceExpr SurfaceExpr SurfaceExpr
   | ExprCase SourceSpan (Array SurfaceExpr) (Array CaseBranch)
   | ExprTyped SourceSpan SurfaceExpr TypeExpr
+  | ExprTypeApp SourceSpan SurfaceExpr TypeExpr

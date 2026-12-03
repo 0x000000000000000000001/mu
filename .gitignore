@@ -1,6 +1,7 @@
 .spago/
 output/
 bin/
+.bootstrap/
 .build/
 build-test/
 examples/*/output/

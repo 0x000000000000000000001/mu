@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MU_BIN="$ROOT/bin/mu"
+MU_BIN="${MU_BIN:-$ROOT/bin/mu}"
 GOPURS_BIN="$ROOT/../gopurs/gopurs/bin/gopurs"
 TYPED_PURS="$HOME/.local/bin/purs"
 

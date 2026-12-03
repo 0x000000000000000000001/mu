@@ -4,6 +4,7 @@ module Mu.Type.Unify
   , freshMeta
   , freshName
   , instantiate
+  , instantiateWithArgs
   , unify
   , generalize
   ) where
@@ -20,7 +21,7 @@ import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (SourceSpan)
-import Mu.Type.Types (TyConstraint, Scheme, Subst, Ty(..), applySubst, emptySubst, freeMetas, freeRigidVars, showTy, substRigid, substRigidConstraint)
+import Mu.Type.Types (TyConstraint, Scheme, Subst, Ty(..), applySubst, emptySubst, freeMetas, freeRigidVars, mkAdtApp, showTy, substRigid, substRigidConstraint)
 
 type UnifyState =
   { subst :: Subst
@@ -46,27 +47,54 @@ instantiate
   :: Scheme
   -> UnifyState
   -> Tuple { ty :: Ty, typeArgs :: Array Ty, constraints :: Array TyConstraint } UnifyState
-instantiate scheme st0 =
-  if Array.null scheme.vars then
-    Tuple { ty: scheme.ty, typeArgs: [], constraints: scheme.constraints } st0
-  else
-    let
-      step (Tuple acc st) varName =
-        case freshMeta st of
-          Tuple m st' ->
-            Tuple
-              { mapping: Map.insert varName m acc.mapping
-              , args: Array.snoc acc.args m
-              }
-              st'
-      Tuple res st1 = foldl step (Tuple { mapping: Map.empty, args: [] } st0) scheme.vars
-    in
-      Tuple
-        { ty: substRigid res.mapping scheme.ty
-        , typeArgs: res.args
-        , constraints: map (substRigidConstraint res.mapping) scheme.constraints
-        }
-        st1
+instantiate scheme st0 = instantiateWithArgs scheme [] st0
+
+instantiateWithArgs
+  :: Scheme
+  -> Array Ty
+  -> UnifyState
+  -> Tuple { ty :: Ty, typeArgs :: Array Ty, constraints :: Array TyConstraint } UnifyState
+instantiateWithArgs scheme explicitArgs st0 =
+  let
+    -- Peel nested Rank-N `TForall` / `TConstrained` when explicit VTA `@Type` args are supplied
+    peel vs cs ty = case ty of
+      TForall vs2 inner -> peel (vs <> vs2) cs inner
+      TConstrained cs2 inner -> peel vs (cs <> cs2) inner
+      _ -> { vars: vs, constraints: cs, ty }
+    eff =
+      if Array.null explicitArgs then scheme
+      else peel scheme.vars scheme.constraints scheme.ty
+  in
+    if Array.null eff.vars && Array.null eff.constraints then
+      Tuple { ty: eff.ty, typeArgs: [], constraints: [] } st0
+    else
+      let
+        step (Tuple acc st) varName =
+          case Array.index explicitArgs acc.idx of
+            Just explicitTy ->
+              Tuple
+                { idx: acc.idx + 1
+                , mapping: Map.insert varName explicitTy acc.mapping
+                , args: Array.snoc acc.args explicitTy
+                }
+                st
+            Nothing ->
+              case freshMeta st of
+                Tuple m st' ->
+                  Tuple
+                    { idx: acc.idx + 1
+                    , mapping: Map.insert varName m acc.mapping
+                    , args: Array.snoc acc.args m
+                    }
+                    st'
+        Tuple res st1 = foldl step (Tuple { idx: 0, mapping: Map.empty, args: [] } st0) eff.vars
+      in
+        Tuple
+          { ty: substRigid res.mapping eff.ty
+          , typeArgs: res.args
+          , constraints: map (substRigidConstraint res.mapping) eff.constraints
+          }
+          st1
 
 -- | Generalize all free metas in `ty` that are not free in the environment.
 generalize :: Set Int -> Subst -> Ty -> { scheme :: Scheme, metaNames :: Map Int String }
@@ -78,15 +106,16 @@ generalize envMetas subst ty =
     pickNames =
       foldl
         (\acc m ->
-          let name = nextVarName acc.idx usedRigids
+          let name = nextVarName acc.idx acc.used
           in
             { idx: acc.idx + 1
+            , used: Set.insert name acc.used
             , vars: Array.snoc acc.vars name
             , mapping: Map.insert m name acc.mapping
             , metaToRigid: Map.insert m (TRigid name) acc.metaToRigid
             }
         )
-        { idx: 0, vars: [], mapping: Map.empty, metaToRigid: Map.empty }
+        { idx: 0, used: usedRigids, vars: [], mapping: Map.empty, metaToRigid: Map.empty }
         metas
     schemeTy = applySubst pickNames.metaToRigid zTy
   in
@@ -108,12 +137,27 @@ nextVarName idx used =
     , "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"
     ]
 
+-- | Shallow head dereferencing of a type under `Subst` (O(1) instead of O(size) `applySubst`).
+walk :: Subst -> Ty -> Ty
+walk s = case _ of
+  TMeta n -> case Map.lookup n s of
+    Just t -> walk s t
+    Nothing -> TMeta n
+  TApp c args -> case walk s c of
+    TAdt fqn prefix -> mkAdtApp fqn (prefix <> args)
+    TApp inner prefix -> TApp inner (prefix <> args)
+    c' -> TApp c' args
+  TRow fs (Just tl) -> case walk s tl of
+    TRow more deep -> walk s (TRow (fs <> more) deep)
+    tl' -> if Array.null fs then tl' else TRow fs (Just tl')
+  t -> t
+
 -- | Hindley-Milner + Row Polymorphism unification.
 unify :: SourceSpan -> Ty -> Ty -> UnifyState -> Either String UnifyState
 unify span t1Raw t2Raw st0 =
   let
-    t1 = applySubst st0.subst t1Raw
-    t2 = applySubst st0.subst t2Raw
+    t1 = walk st0.subst t1Raw
+    t2 = walk st0.subst t2Raw
   in
     case Tuple t1 t2 of
       Tuple TInt TInt -> Right st0
@@ -135,10 +179,28 @@ unify span t1Raw t2Raw st0 =
       Tuple (TAdt fqn1 args1) (TAdt fqn2 args2)
         | fqn1 == fqn2 && Array.length args1 == Array.length args2 ->
             unifyList span args1 args2 st0
-      Tuple (TApp c1 args1) (TApp c2 args2)
-        | Array.length args1 == Array.length args2 -> do
+      Tuple (TApp c1 args1) (TApp c2 args2) ->
+        let
+          len1 = Array.length args1
+          len2 = Array.length args2
+        in
+          if len1 == len2 then do
             st1 <- unify span c1 c2 st0
             unifyList span args1 args2 st1
+          else if len1 > len2 then do
+            let
+              prefixLen = len1 - len2
+              prefix = Array.take prefixLen args1
+              suffix = Array.drop prefixLen args1
+            st1 <- unify span (TApp c1 prefix) c2 st0
+            unifyList span suffix args2 st1
+          else do
+            let
+              prefixLen = len2 - len1
+              prefix = Array.take prefixLen args2
+              suffix = Array.drop prefixLen args2
+            st1 <- unify span c1 (TApp c2 prefix) st0
+            unifyList span args1 suffix st1
       Tuple (TApp (TMeta m) args1) (TAdt fqn args2)
         | Array.length args2 >= Array.length args1 -> do
             let
@@ -161,14 +223,70 @@ unify span t1Raw t2Raw st0 =
       Tuple (TArray elemB) (TApp (TMeta m) [ elemA ]) -> do
         st1 <- unify span (TMeta m) (TAdt [ "Prim", "Array" ] []) st0
         unify span elemA elemB st1
+      Tuple (TApp (TMeta m) [ argB ]) (TFunc fnA fnB) -> do
+        st1 <- unify span (TMeta m) (TAdt [ "Prim", "Function" ] [ fnA ]) st0
+        unify span argB fnB st1
+      Tuple (TFunc fnA fnB) (TApp (TMeta m) [ argB ]) -> do
+        st1 <- unify span (TMeta m) (TAdt [ "Prim", "Function" ] [ fnA ]) st0
+        unify span argB fnB st1
+      Tuple (TApp (TMeta m) [ argA, argB ]) (TFunc fnA fnB) -> do
+        st1 <- unify span (TMeta m) (TAdt [ "Prim", "Function" ] []) st0
+        st2 <- unify span argA fnA st1
+        unify span argB fnB st2
+      Tuple (TFunc fnA fnB) (TApp (TMeta m) [ argA, argB ]) -> do
+        st1 <- unify span (TMeta m) (TAdt [ "Prim", "Function" ] []) st0
+        st2 <- unify span argA fnA st1
+        unify span argB fnB st2
+      Tuple (TApp (TMeta m) [ rowA ]) (TRecord rowB) -> do
+        st1 <- unify span (TMeta m) (TAdt [ "Prim", "Record" ] []) st0
+        unify span rowA rowB st1
+      Tuple (TRecord rowB) (TApp (TMeta m) [ rowA ]) -> do
+        st1 <- unify span (TMeta m) (TAdt [ "Prim", "Record" ] []) st0
+        unify span rowA rowB st1
       Tuple (TApp (TAdt [ "Prim", "Array" ] []) [ elemA ]) (TArray elemB) ->
         unify span elemA elemB st0
       Tuple (TArray elemB) (TApp (TAdt [ "Prim", "Array" ] []) [ elemA ]) ->
         unify span elemA elemB st0
       Tuple (TRecord r1) (TRecord r2) ->
         unify span r1 r2 st0
+      Tuple (TRecord r1) (TAdt [ "Prim", "Record" ] [ r2 ]) ->
+        unify span r1 r2 st0
+      Tuple (TAdt [ "Prim", "Record" ] [ r1 ]) (TRecord r2) ->
+        unify span r1 r2 st0
+      Tuple (TRow [] (Just tl)) other ->
+        unify span tl other st0
+      Tuple other (TRow [] (Just tl)) ->
+        unify span other tl st0
       Tuple (TRow fs1 tail1) (TRow fs2 tail2) ->
         unifyRows span fs1 tail1 fs2 tail2 st0
+      Tuple (TForall vs1 b1) (TForall vs2 b2) | Array.length vs1 == Array.length vs2 ->
+        let
+          rename = foldl (\m (Tuple v2 v1) -> Map.insert v2 (TRigid v1) m) Map.empty (Array.zip vs2 vs1)
+        in
+          unify span b1 (substRigid rename b2) st0
+      Tuple (TForall vs b1) other ->
+        let
+          Tuple inst st1 = instantiate { vars: vs, constraints: [], ty: b1 } st0
+        in
+          unify span inst.ty other st1
+      Tuple other (TForall vs b2) ->
+        let
+          Tuple inst st1 = instantiate { vars: vs, constraints: [], ty: b2 } st0
+        in
+          unify span other inst.ty st1
+      Tuple (TConstrained cs1 b1) (TConstrained cs2 b2) | Array.length cs1 == Array.length cs2 -> do
+        st1 <- foldl
+          (\acc (Tuple c1 c2) -> case acc of
+            Left err -> Left err
+            Right st ->
+              if c1.classFqn == c2.classFqn && Array.length c1.args == Array.length c2.args then
+                unifyList span c1.args c2.args st
+              else
+                Left (unifyErr span st.subst t1 t2)
+          )
+          (Right st0)
+          (Array.zip cs1 cs2)
+        unify span b1 b2 st1
       _ ->
         Left (unifyErr span st0.subst t1 t2)
 
@@ -228,8 +346,8 @@ unifyRows span fs1 tail1 fs2 tail2 st0 = do
       else
         let Tuple mid st2 = freshMeta st1
         in do
-          st3 <- unify span tL (TRow split1.rightOnly (Just mid)) st2
-          unify span tR (TRow split1.leftOnly (Just mid)) st3
+          st3 <- unify span tL (if Array.null split1.rightOnly then mid else TRow split1.rightOnly (Just mid)) st2
+          unify span tR (if Array.null split1.leftOnly then mid else TRow split1.leftOnly (Just mid)) st3
 
 partitionFields
   :: Array (Tuple String Ty)

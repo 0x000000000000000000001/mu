@@ -2,6 +2,7 @@ module Mu.Module.Interface
   ( TypeSynInfo
   , CtorInfo
   , VarBinding
+  , ClassFunDep
   , ClassInfo
   , InstanceInfo
   , OpInfo
@@ -14,13 +15,12 @@ import Data.Map as Map
 import Data.Tuple (Tuple)
 import Data.Maybe (Maybe)
 import Mu.CoreFn.Types (ConstructorType, Meta, ModuleName, Qualified)
-import Mu.Syntax.Ast (Associativity, TypeExpr)
+import Mu.Syntax.Ast (Associativity)
 import Mu.Type.Types (TyConstraint, Scheme, Ty)
 
 type TypeSynInfo =
-  { modName :: ModuleName
-  , vars :: Array String
-  , body :: TypeExpr
+  { vars :: Array String
+  , bodyTy :: Ty
   }
 
 type CtorInfo =
@@ -41,12 +41,18 @@ type VarBinding =
   , meta :: Maybe Meta
   }
 
+type ClassFunDep =
+  { lhs :: Array Int
+  , rhs :: Array Int
+  }
+
 type ClassInfo =
   { fqn :: Array String          -- e.g. ["Lib", "MyShow"]
   , modName :: ModuleName        -- e.g. ["Lib"]
   , name :: String               -- e.g. "MyShow"
   , dictCtorName :: String       -- e.g. "MyShow$Dict"
   , typeVars :: Array String     -- e.g. ["a"]
+  , fundeps :: Array ClassFunDep
   , superclasses :: Array TyConstraint -- using TRigid for typeVars
   , methods :: Array (Tuple String Ty)
   }

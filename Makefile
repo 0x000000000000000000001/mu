@@ -3,7 +3,7 @@ GOPURS_BIN := $(GOPURS_DIR)/bin/gopurs
 GOPURS_STRINGS := ../gopurs/gopurs-strings
 TYPED_PURS_PATH := $(HOME)/.local/bin
 
-.PHONY: all build dev test clean
+.PHONY: all build dev test bootstrap clean
 
 all: build
 
@@ -24,5 +24,8 @@ dev:
 test: build
 	bash scripts/test.sh
 
+bootstrap: dev
+	bash scripts/bootstrap.sh
+
 clean:
-	rm -rf output bin examples/hello/output examples/hello/hello examples/adt/output examples/adt/adt
+	rm -rf output bin .bootstrap examples/hello/output examples/hello/hello examples/adt/output examples/adt/adt examples/classes/output examples/classes/classes

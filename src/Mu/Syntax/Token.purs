@@ -1,6 +1,8 @@
 module Mu.Syntax.Token
   ( TokenKind(..)
-  , Token
+  , Token(..)
+  , tokenKind
+  , tokenSpan
   ) where
 
 import Prelude
@@ -27,6 +29,7 @@ data TokenKind
   | TokLet
   | TokIn
   | TokDo
+  | TokAdo
   | TokIf
   | TokThen
   | TokElse
@@ -37,8 +40,10 @@ data TokenKind
   | TokUpper String
   | TokOp String
   | TokInt Int
+  | TokNumber Number
   | TokString String
   | TokChar Char
+  | TokBacktick
   | TokDoubleColon
   | TokColon
   | TokArrow
@@ -62,7 +67,11 @@ data TokenKind
 
 derive instance Eq TokenKind
 
-type Token =
-  { kind :: TokenKind
-  , span :: SourceSpan
-  }
+-- | ADT representation avoids record-slice reboxing on `Array Token`.
+data Token = Token TokenKind SourceSpan
+
+tokenKind :: Token -> TokenKind
+tokenKind (Token k _) = k
+
+tokenSpan :: Token -> SourceSpan
+tokenSpan (Token _ sp) = sp

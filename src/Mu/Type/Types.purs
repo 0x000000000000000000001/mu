@@ -9,6 +9,7 @@ module Mu.Type.Types
   , applySubstConstraint
   , substRigid
   , substRigidConstraint
+  , mkAdtApp
   , freeMetas
   , freeMetasConstraint
   , freeRigidVars
@@ -48,6 +49,8 @@ data Ty
   | TFunc Ty Ty
   | TRecord Ty
   | TRow (Array (Tuple String Ty)) (Maybe Ty)
+  | TForall (Array String) Ty
+  | TConstrained (Array TyConstraint) Ty
 
 derive instance Eq Ty
 
@@ -70,6 +73,23 @@ emptySubst = Map.empty
 monoScheme :: Ty -> Scheme
 monoScheme ty = { vars: [], constraints: [], ty }
 
+mkAdtApp :: Array String -> Array Ty -> Ty
+mkAdtApp fqn allArgs =
+  if fqn == [ "Prim", "Array" ] then
+    case allArgs of
+      [ e ] -> TArray e
+      _ -> TAdt fqn allArgs
+  else if fqn == [ "Prim", "Function" ] then
+    case allArgs of
+      [ a, b ] -> TFunc a b
+      _ -> TAdt fqn allArgs
+  else if fqn == [ "Prim", "Record" ] then
+    case allArgs of
+      [ r ] -> TRecord r
+      _ -> TAdt fqn allArgs
+  else
+    TAdt fqn allArgs
+
 applySubst :: Subst -> Ty -> Ty
 applySubst s = go
   where
@@ -86,20 +106,15 @@ applySubst s = go
     TUnit -> TUnit
     TAny -> TAny
     TArray t -> TArray (go t)
-    TAdt fqn args -> TAdt fqn (map go args)
+    TAdt fqn args -> mkAdtApp fqn (map go args)
     TApp c args ->
       let
         c' = go c
         args' = map go args
       in
         case c' of
-          TAdt fqn prefix ->
-            if fqn == [ "Prim", "Array" ] && Array.length args' == 1 then
-              case Array.head args' of
-                Just e -> TArray e
-                Nothing -> TApp c' args'
-            else
-              TAdt fqn (prefix <> args')
+          TAdt fqn prefix -> mkAdtApp fqn (prefix <> args')
+          TApp inner prefix -> TApp inner (prefix <> args')
           _ -> TApp c' args'
     TFunc a b -> TFunc (go a) (go b)
     TRecord r -> TRecord (go r)
@@ -109,9 +124,75 @@ applySubst s = go
       in
         case map go mTail of
           Just (TRow moreFields deepTail) ->
-            TRow (fields' <> moreFields) deepTail
+            let combined = fields' <> moreFields
+            in case deepTail of
+              Just dt | Array.null combined -> dt
+              _ -> TRow combined deepTail
+          Just tl | Array.null fields' -> tl
           otherTail ->
             TRow fields' otherTail
+    TForall vs body ->
+      let
+        bodyMetas = rawMetas body
+        metaRigids =
+          foldl
+            (\acc m -> case Map.lookup m s of
+              Nothing -> acc
+              Just t -> Set.union acc (freeRigidVars (go t))
+            )
+            Set.empty
+            bodyMetas
+        hasCapture = Array.any (\v -> Set.member v metaRigids) vs
+      in
+        if not hasCapture then
+          TForall vs (go body)
+        else
+          let
+            avoid0 = Set.union metaRigids (Set.union (freeRigidVars body) (Set.fromFoldable vs))
+            pickFresh base avoid = goN 1
+              where
+              goN n =
+                let cand = base <> "$" <> show n
+                in if Set.member cand avoid then goN (n + 1) else cand
+            renamed =
+              foldl
+                (\acc v ->
+                  if Set.member v metaRigids then
+                    let v' = pickFresh v acc.avoid
+                    in
+                      { avoid: Set.insert v' acc.avoid
+                      , vs: Array.snoc acc.vs v'
+                      , sub: Map.insert v (TRigid v') acc.sub
+                      }
+                  else
+                    acc { vs = Array.snoc acc.vs v }
+                )
+                { avoid: avoid0, vs: [], sub: Map.empty }
+                vs
+          in
+            TForall renamed.vs (go (substRigid renamed.sub body))
+    TConstrained cs body -> TConstrained (map (\c -> c { args = map go c.args }) cs) (go body)
+
+  rawMetas :: Ty -> Array Int
+  rawMetas = goM []
+    where
+    goM acc = case _ of
+      TMeta n -> Array.snoc acc n
+      TArray t -> goM acc t
+      TAdt _ args -> foldl goM acc args
+      TApp c args -> foldl goM (goM acc c) args
+      TFunc a b -> goM (goM acc a) b
+      TRecord r -> goM acc r
+      TRow fs mTail ->
+        let acc1 = foldl (\a (Tuple _ t) -> goM a t) acc fs
+        in case mTail of
+          Nothing -> acc1
+          Just tl -> goM acc1 tl
+      TForall _ b -> goM acc b
+      TConstrained cs b ->
+        let acc1 = foldl (\a c -> foldl goM a c.args) acc cs
+        in goM acc1 b
+      _ -> acc
 
 applySubstConstraint :: Subst -> TyConstraint -> TyConstraint
 applySubstConstraint s c = c { args = map (applySubst s) c.args }
@@ -132,25 +213,66 @@ substRigid m = go
     TUnit -> TUnit
     TAny -> TAny
     TArray t -> TArray (go t)
-    TAdt fqn args -> TAdt fqn (map go args)
+    TAdt fqn args -> mkAdtApp fqn (map go args)
     TApp c args ->
       let
         c' = go c
         args' = map go args
       in
         case c' of
-          TAdt fqn prefix ->
-            if fqn == [ "Prim", "Array" ] && Array.length args' == 1 then
-              case Array.head args' of
-                Just e -> TArray e
-                Nothing -> TApp c' args'
-            else
-              TAdt fqn (prefix <> args')
+          TAdt fqn prefix -> mkAdtApp fqn (prefix <> args')
+          TApp inner prefix -> TApp inner (prefix <> args')
           _ -> TApp c' args'
     TFunc a b -> TFunc (go a) (go b)
     TRecord r -> TRecord (go r)
     TRow fields mTail ->
-      TRow (map (\(Tuple k v) -> Tuple k (go v)) fields) (map go mTail)
+      let
+        fields' = map (\(Tuple k v) -> Tuple k (go v)) fields
+      in
+        case map go mTail of
+          Just (TRow moreFields deepTail) ->
+            let combined = fields' <> moreFields
+            in case deepTail of
+              Just dt | Array.null combined -> dt
+              _ -> TRow combined deepTail
+          Just tl | Array.null fields' -> tl
+          otherTail ->
+            TRow fields' otherTail
+    TForall vs body ->
+      let
+        m' = foldl (\acc v -> Map.delete v acc) m vs
+        rhsRigids = foldl (\s t -> Set.union s (freeRigidVars t)) Set.empty (Array.fromFoldable (Map.values m'))
+        hasCapture = Array.any (\v -> Set.member v rhsRigids) vs
+      in
+        if not hasCapture then
+          TForall vs (substRigid m' body)
+        else
+          let
+            avoid0 = Set.union rhsRigids (Set.union (freeRigidVars body) (Set.fromFoldable vs))
+            pickFresh base avoid = goN 1
+              where
+              goN n =
+                let cand = base <> "$" <> show n
+                in if Set.member cand avoid then goN (n + 1) else cand
+            renamed =
+              foldl
+                (\acc v ->
+                  if Set.member v rhsRigids then
+                    let v' = pickFresh v acc.avoid
+                    in
+                      { avoid: Set.insert v' acc.avoid
+                      , vs: Array.snoc acc.vs v'
+                      , sub: Map.insert v (TRigid v') acc.sub
+                      }
+                  else
+                    acc { vs = Array.snoc acc.vs v }
+                )
+                { avoid: avoid0, vs: [], sub: m' }
+                vs
+          in
+            TForall renamed.vs (substRigid renamed.sub body)
+    TConstrained cs body ->
+      TConstrained (map (substRigidConstraint m) cs) (go body)
 
 substRigidConstraint :: Map String Ty -> TyConstraint -> TyConstraint
 substRigidConstraint m c = c { args = map (substRigid m) c.args }
@@ -182,6 +304,10 @@ freeMetas s ty =
       in case mTail of
         Nothing -> st1
         Just tailTy -> collect tailTy st1
+    TForall _ body -> collect body st
+    TConstrained cs body ->
+      let st1 = foldl (\acc c -> foldl (\a x -> collect x a) acc c.args) st cs
+      in collect body st1
 
 freeMetasConstraint :: Subst -> TyConstraint -> Array Int
 freeMetasConstraint s c =
@@ -208,6 +334,11 @@ freeRigidVars = case _ of
     in case mTail of
       Nothing -> s1
       Just t -> Set.union s1 (freeRigidVars t)
+  TForall vs body ->
+    foldl (\s v -> Set.delete v s) (freeRigidVars body) vs
+  TConstrained cs body ->
+    let s1 = foldl (\acc c -> foldl (\a x -> Set.union a (freeRigidVars x)) acc c.args) Set.empty cs
+    in Set.union s1 (freeRigidVars body)
 
 -- | Convert a zonked `Ty` into `CoreFnType`, flattening curried `TFunc` into `CFFunc`.
 tyToCoreFn :: Subst -> Map Int String -> Ty -> CoreFnType
@@ -226,6 +357,7 @@ tyToCoreFn subst metaNames ty = go (applySubst subst ty)
     TUnit -> CFUnit
     TAny -> CFAny
     TArray e -> CFArray (go e)
+    TAdt [ "Prim", "Symbol", s ] [] -> CFTypeLevelString s
     TAdt fqn args -> CFAdt fqn (map go args)
     TApp c args -> CFTypeApp (go c) (map go args)
     TFunc a b ->
@@ -239,6 +371,10 @@ tyToCoreFn subst metaNames ty = go (applySubst subst ty)
     TRecord r -> CFRecord (go r)
     TRow fields mTail ->
       CFRow (map (\(Tuple k v) -> Tuple k (go v)) fields) (map go mTail)
+    TForall vs body ->
+      CFForAll vs (go body)
+    TConstrained cs body ->
+      CFConstrainedType (map (\c -> Tuple c.classFqn (map go c.args)) cs) (go body)
 
 constraintToCoreFn :: Subst -> Map Int String -> TyConstraint -> Tuple (Array String) (Array CoreFnType)
 constraintToCoreFn subst metaNames c =
@@ -279,10 +415,16 @@ showTy subst ty = go (applySubst subst ty)
             TFunc _ _ -> "(" <> go a <> ")"
             _ -> go a
       in lhs <> " -> " <> go b
-    TRecord r -> "{" <> showRow r <> "}"
-    TRow _ _ -> "(" <> showRow ty <> ")"
+    TRecord r -> case r of
+      TRow _ _ -> "{" <> showRow r <> "}"
+      _ -> "Record " <> goAtom r
+    r@(TRow _ _) -> "(" <> showRow r <> ")"
+    TForall vs body -> "forall " <> intercalate " " vs <> ". " <> go body
+    TConstrained cs body -> intercalate " => " (map (showConstraint subst) cs) <> " => " <> go body
   goAtom t = case t of
     TFunc _ _ -> "(" <> go t <> ")"
+    TForall _ _ -> "(" <> go t <> ")"
+    TConstrained _ _ -> "(" <> go t <> ")"
     TAdt _ args | not (Array.null args) -> "(" <> go t <> ")"
     TApp _ _ -> "(" <> go t <> ")"
     TArray _ -> "(" <> go t <> ")"

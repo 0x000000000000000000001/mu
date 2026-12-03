@@ -145,9 +145,12 @@ freeVarsExpr bound = go bound
   where
   go b = case _ of
     ExprInt _ _ -> Set.empty
+    ExprNumber _ _ -> Set.empty
     ExprString _ _ -> Set.empty
     ExprChar _ _ -> Set.empty
     ExprBool _ _ -> Set.empty
+    ExprWildcard _ -> Set.empty
+    ExprNegate _ e -> Set.insert "negate" (go b e)
     ExprCtor _ _ _ -> Set.empty
     ExprVar _ _ name ->
       if Set.member name b then Set.empty else Set.singleton name
@@ -160,7 +163,17 @@ freeVarsExpr bound = go bound
     ExprAccess _ e _ -> go b e
     ExprApp _ f x -> Set.union (go b f) (go b x)
     ExprOpChain _ first segs ->
-      foldl (\acc s -> Set.union acc (go b s.rhs)) (go b first) segs
+      foldl
+        (\acc s ->
+          let
+            acc1 = Set.union acc (go b s.rhs)
+          in
+            case s.backtickExpr of
+              Just be -> Set.union acc1 (go b be)
+              Nothing -> acc1
+        )
+        (go b first)
+        segs
     ExprLam _ params body ->
       let b' = foldl (\acc p -> Set.union acc (binderVars p)) b params
       in go b' body
@@ -170,7 +183,7 @@ freeVarsExpr bound = go bound
         fromBinds = foldl (\acc lb -> Set.union acc (freeVarsLetBinding b' lb)) Set.empty binds
       in
         Set.union fromBinds (go b' body)
-    ExprDo _ stmts ->
+    ExprDo _ _ stmts ->
       (foldl
         (\st s -> case s of
           DoExpr _ e -> st { free = Set.union st.free (go st.b e) }
@@ -188,9 +201,31 @@ freeVarsExpr bound = go bound
         { free: Set.empty, b }
         stmts
       ).free
+    ExprAdo _ _ stmts body ->
+      let
+        st =
+          foldl
+            (\acc s -> case s of
+              DoExpr _ e -> acc { free = Set.union acc.free (go acc.b e) }
+              DoBind _ pat e ->
+                { free: Set.union acc.free (go acc.b e)
+                , b: Set.union acc.b (binderVars pat)
+                }
+              DoLet _ bs ->
+                let
+                  b' = foldl (\a lb -> Set.union a (letBindingBoundVars lb)) acc.b bs
+                  f' = foldl (\a lb -> Set.union a (freeVarsLetBinding b' lb)) acc.free bs
+                in
+                  { free: f', b: b' }
+            )
+            { free: Set.empty, b }
+            stmts
+      in
+        Set.union st.free (go st.b body)
     ExprIf _ c t f ->
       Set.union (go b c) (Set.union (go b t) (go b f))
     ExprTyped _ e _ -> go b e
+    ExprTypeApp _ e _ -> go b e
     ExprCase _ scs branches ->
       let
         fromScs = foldl (\acc s -> Set.union acc (go b s)) Set.empty scs
@@ -229,6 +264,7 @@ binderVars = case _ of
   PatWildcard _ -> Set.empty
   PatVar _ name -> Set.singleton name
   PatInt _ _ -> Set.empty
+  PatNumber _ _ -> Set.empty
   PatString _ _ -> Set.empty
   PatChar _ _ -> Set.empty
   PatBool _ _ -> Set.empty
@@ -236,3 +272,5 @@ binderVars = case _ of
   PatNamed _ name inner -> Set.insert name (binderVars inner)
   PatArray _ elems -> foldl (\acc a -> Set.union acc (binderVars a)) Set.empty elems
   PatRecord _ fields -> foldl (\acc (Tuple _ a) -> Set.union acc (binderVars a)) Set.empty fields
+  PatOpChain _ first segs -> foldl (\acc s -> Set.union acc (binderVars s.rhs)) (binderVars first) segs
+  PatTyped _ inner _ -> binderVars inner
