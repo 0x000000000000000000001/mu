@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 84" width="480" height="336" role="img" aria-label="mu logo">
+  <!-- Rounded deep-black badge with subtle rim for both GitHub light & dark themes -->
+  <rect x="1" y="1" width="118" height="82" rx="16" fill="#0B0E14" stroke="#262C36" stroke-width="1.5"/>
+  <!-- Centered pure-white < mu > mark -->
+  <g transform="translate(11.8, 9.9)" fill="#FFFFFF">
+    <path d="M27.789,25.97l-4.27-4.271L7.689,37.53c-0.568,0.567-0.882,1.328-0.88,2.134c0,0.808,0.312,1.565,0.88,2.133l15.83,15.83l4.27-4.267L14.094,39.663L27.789,25.97z"/>
+    <path d="M88.705,22.407L72.881,6.575l-4.268,4.269L82.301,24.54L68.613,38.235l4.268,4.269l15.824-15.827c0.57-0.572,0.885-1.331,0.885-2.139C89.588,23.731,89.275,22.976,88.705,22.407"/>
+    <polygon points="32.4,20.5 38.5,14.4 38.5,57.2 32.4,51.1"/>
+    <polygon points="41.2,38.2 52.6,38.2 52.6,14.4 58.7,20.5 58.7,38.2 64.0,38.2 59.5,44.2 41.2,44.2"/>
+  </g>
+</svg>
