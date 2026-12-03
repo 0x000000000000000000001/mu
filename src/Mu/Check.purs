@@ -17,8 +17,8 @@ import Data.Tuple (Tuple(..))
 import Mu.Check.SCC (SCC(..), computeSCCs, freeVarsExpr)
 import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ClassDecl, ConstructorType(..), CoreFnType(..), DataConstructor, DataDecl, Expr(..), Literal(..), Meta(..), Module, ModuleName, Qualified(..), SourceSpan, emptyAnn, typedAnn)
 import Mu.Module.Interface (ClassInfo, CtorInfo, InstanceInfo, ModuleInterface, OpInfo, TypeSynInfo, VarBinding)
-import Mu.Syntax.Ast (Associativity, CaseBranch, ClassMemberDecl, ConstraintExpr, DataCtorDecl, Decl(..), ExportItem(..), ImportDecl, ImportItem(..), InstanceMethodDecl, LetBinding, SurfaceBinder(..), SurfaceExpr(..), SurfaceModule, TypeExpr(..))
-import Mu.Syntax.Desugar (desugarExpr)
+import Mu.Syntax.Ast (Associativity, CaseBranch, ClassMemberDecl, ConstraintExpr, DataCtorDecl, Decl(..), ExportItem(..), ImportDecl, ImportItem(..), InstanceMethodDecl, LetBinding(..), SurfaceBinder(..), SurfaceExpr(..), SurfaceModule, TypeExpr(..))
+import Mu.Syntax.Desugar (desugarExpr, desugarLetBinding)
 import Mu.Type.Entailment (GivenDict, solveConstraint)
 import Mu.Type.Types (TyConstraint, Scheme, Subst, Ty(..), applySubst, emptySubst, freeMetas, freeRigidVars, monoScheme, schemeToCoreFn, substRigid, substRigidConstraint, tyToCoreFn)
 import Mu.Type.Unify (UnifyState, emptyUnifyState, freshMeta, freshName, generalize, instantiate, unify)
@@ -123,11 +123,15 @@ checkModule depIfaces modulePath surf = do
     dataDeclsRaw = Array.mapMaybe extractData surf.decls
     newtypeDeclsRaw = Array.mapMaybe extractNewtype surf.decls
     classDeclsRaw = Array.mapMaybe extractClass surf.decls
-    instanceDeclsRaw = Array.mapMaybe extractInstance surf.decls
+    explicitInstDeclsRaw = Array.mapMaybe extractInstance surf.decls
+    deriveDeclsRaw = Array.mapMaybe extractDerive surf.decls
     fixityDeclsRaw = Array.mapMaybe extractFixity surf.decls
     foreignDeclsRaw = Array.mapMaybe extractForeign surf.decls
     sigRawMap = foldl collectSig Map.empty surf.decls
     valueDeclsRaw = Array.mapMaybe extractValue surf.decls
+
+  derivedInstDeclsRaw <- traverseEither (expandDeriveDecl dataDeclsRaw newtypeDeclsRaw) deriveDeclsRaw
+  let instanceDeclsRaw = explicitInstDeclsRaw <> derivedInstDeclsRaw
 
   -- Register local type names and synonyms so mutually referring types resolve cleanly
   let
@@ -340,6 +344,7 @@ checkModule depIfaces modulePath surf = do
       buildExports
         surf.name
         surf.exports
+        depIfaces
         localValueBindings
         localCtorMap
         localTypes2
@@ -361,7 +366,7 @@ checkModule depIfaces modulePath surf = do
       , modulePath
       , imports
       , exports: exported.exportNames
-      , reExports: []
+      , reExports: exported.reExports
       , foreigns: map (\f -> Tuple f.ann f.name) foreignEntries
       , decls: allDecls
       , dataDecls: coreDataDecls
@@ -543,10 +548,11 @@ filterInterface isHiding mItems iface = case mItems of
           acc2
           ctorNames
 
--- | Export filtering & ModuleInterface builder.
+-- | Export filtering & ModuleInterface builder (including `module Foo` re-exports).
 buildExports
   :: ModuleName
   -> Maybe (Array ExportItem)
+  -> Map ModuleName ModuleInterface
   -> Map String VarBinding
   -> Map String CtorInfo
   -> Map String (Array String)
@@ -555,8 +561,8 @@ buildExports
   -> Map String ClassInfo
   -> Array InstanceInfo
   -> Map String OpInfo
-  -> { exportNames :: Array String, interface :: ModuleInterface }
-buildExports modName mExports vals ctors types typeCtors syns classes instances ops =
+  -> { exportNames :: Array String, reExports :: Array (Tuple ModuleName (Array String)), interface :: ModuleInterface }
+buildExports modName mExports depIfaces vals ctors types typeCtors syns classes instances ops =
   let
     instNames = map (\i -> i.name) instances
   in
@@ -570,6 +576,7 @@ buildExports modName mExports vals ctors types typeCtors syns classes instances 
                 <> instNames)
         in
           { exportNames: allNames
+          , reExports: []
           , interface:
               { moduleName: modName
               , values: vals
@@ -597,6 +604,27 @@ buildExports modName mExports vals ctors types typeCtors syns classes instances 
               case Map.lookup name classes of
                 Just cls -> acc { classes = Map.insert name cls acc.classes }
                 Nothing -> acc
+            ExportModule targetMod ->
+              case Map.lookup targetMod depIfaces of
+                Nothing -> acc
+                Just iface ->
+                  let
+                    reExpNames =
+                      nubStrings
+                        (Array.fromFoldable (Map.keys iface.values)
+                          <> Array.fromFoldable (Map.keys iface.ctors))
+                  in
+                    acc
+                      { values = Map.union iface.values acc.values
+                      , ctors = Map.union iface.ctors acc.ctors
+                      , types = Map.union iface.types acc.types
+                      , typeCtors = Map.union iface.typeCtors acc.typeCtors
+                      , syns = Map.union iface.syns acc.syns
+                      , classes = Map.union iface.classes acc.classes
+                      , instances = acc.instances <> iface.instances
+                      , operators = Map.union iface.operators acc.operators
+                      , reExports = Array.snoc acc.reExports (Tuple targetMod reExpNames)
+                      }
             ExportType name mCtors ->
               let
                 acc1 = case Map.lookup name types of
@@ -621,9 +649,8 @@ buildExports modName mExports vals ctors types typeCtors syns classes instances 
                   ctorNames
           res =
             foldl step
-              { values: Map.empty, ctors: Map.empty, types: Map.empty, syns: Map.empty, classes: Map.empty, operators: Map.empty, names: [] }
+              { values: Map.empty, ctors: Map.empty, types: Map.empty, typeCtors, syns: Map.empty, classes: Map.empty, instances, operators: Map.empty, names: [], reExports: [] }
               items
-          -- Always export instances in CoreFn `exports` & interface
           valsWithInsts =
             foldl
               (\m inst -> case Map.lookup inst.name vals of
@@ -634,15 +661,16 @@ buildExports modName mExports vals ctors types typeCtors syns classes instances 
               instances
         in
           { exportNames: nubStrings (res.names <> instNames)
+          , reExports: res.reExports
           , interface:
               { moduleName: modName
               , values: valsWithInsts
               , ctors: res.ctors
               , types: res.types
-              , typeCtors
+              , typeCtors: res.typeCtors
               , syns: res.syns
               , classes: res.classes
-              , instances
+              , instances: res.instances
               , operators: res.operators
               }
           }
@@ -679,6 +707,137 @@ extractInstance = case _ of
   DeclInstance span name constraints classMod className args methods ->
     Just { span, name, constraints, classMod, className, args, methods }
   _ -> Nothing
+
+type RawDeriveDecl =
+  { span :: SourceSpan
+  , name :: String
+  , constraints :: Array ConstraintExpr
+  , classMod :: Maybe ModuleName
+  , className :: String
+  , args :: Array TypeExpr
+  }
+
+extractDerive :: Decl -> Maybe RawDeriveDecl
+extractDerive = case _ of
+  DeclDerive span name constraints classMod className args ->
+    Just { span, name, constraints, classMod, className, args }
+  _ -> Nothing
+
+-- | Expand `derive instance Eq/Ord` into a regular `RawInstanceDecl` using the
+-- | constructors of the local `data` or `newtype` declaration.
+expandDeriveDecl
+  :: Array { span :: SourceSpan, name :: String, vars :: Array String, ctors :: Array DataCtorDecl }
+  -> Array { span :: SourceSpan, name :: String, vars :: Array String, ctorName :: String, field :: TypeExpr }
+  -> RawDeriveDecl
+  -> Either String RawInstanceDecl
+expandDeriveDecl dataDecls ntDecls drv = do
+  headTy <- case drv.args of
+    [ single ] -> Right single
+    _ -> Left (typeErr drv.span ("derive instance " <> drv.className <> " expects exactly 1 type argument"))
+  let Tuple baseTy _ = unwindTypeApp headTy []
+  typeName <- case baseTy of
+    TyCon _ Nothing n -> Right n
+    _ -> Left (typeErr drv.span ("derive instance " <> drv.className <> " requires a local data/newtype declaration"))
+  ctors <- case Array.find (\d -> d.name == typeName) dataDecls of
+    Just d -> Right (map (\c -> { name: c.name, arity: Array.length c.fields }) d.ctors)
+    Nothing -> case Array.find (\nt -> nt.name == typeName) ntDecls of
+      Just nt -> Right [ { name: nt.ctorName, arity: 1 } ]
+      Nothing -> Left (typeErr drv.span ("cannot derive " <> drv.className <> " for unknown local type: " <> typeName))
+  methods <- case drv.className of
+    "Eq" -> Right [ deriveEqMethod drv.span ctors ]
+    "Ord" -> Right [ deriveOrdMethod drv.span ctors ]
+    other -> Left (typeErr drv.span ("unsupported derive instance class: " <> other))
+  Right
+    { span: drv.span
+    , name: drv.name
+    , constraints: drv.constraints
+    , classMod: drv.classMod
+    , className: drv.className
+    , args: drv.args
+    , methods
+    }
+
+deriveEqMethod :: SourceSpan -> Array { name :: String, arity :: Int } -> InstanceMethodDecl
+deriveEqMethod sp ctors =
+  let
+    mkSameBranch c =
+      let
+        lhsVars = mkNames "$a" c.arity
+        rhsVars = mkNames "$b" c.arity
+        lhsPat = PatCtor sp Nothing c.name (map (PatVar sp) lhsVars)
+        rhsPat = PatCtor sp Nothing c.name (map (PatVar sp) rhsVars)
+        comparisons =
+          Array.zipWith
+            (\a b -> ExprApp sp (ExprApp sp (ExprVar sp Nothing "eq") (ExprVar sp Nothing a)) (ExprVar sp Nothing b))
+            lhsVars
+            rhsVars
+        body = case Array.uncons comparisons of
+          Nothing -> ExprBool sp true
+          Just { head: first, tail: rest } ->
+            foldl (\acc cmp -> ExprApp sp (ExprApp sp (ExprVar sp Nothing "conj") acc) cmp) first rest
+      in
+        { span: sp, binders: [ lhsPat, rhsPat ], guards: [], body: Just body }
+    sameBranches = map mkSameBranch ctors
+    fallback =
+      if Array.length ctors > 1 then
+        [ { span: sp, binders: [ PatWildcard sp, PatWildcard sp ], guards: [], body: Just (ExprBool sp false) } ]
+      else
+        []
+    caseExpr = ExprCase sp [ ExprVar sp Nothing "$x", ExprVar sp Nothing "$y" ] (sameBranches <> fallback)
+  in
+    { span: sp
+    , name: "eq"
+    , params: [ PatVar sp "$x", PatVar sp "$y" ]
+    , body: caseExpr
+    , whereBinds: []
+    }
+
+deriveOrdMethod :: SourceSpan -> Array { name :: String, arity :: Int } -> InstanceMethodDecl
+deriveOrdMethod sp ctors =
+  let
+    total = Array.length ctors
+    mkBranches idx c =
+      let
+        lhsVars = mkNames "$a" c.arity
+        rhsVars = mkNames "$b" c.arity
+        lhsPat = PatCtor sp Nothing c.name (map (PatVar sp) lhsVars)
+        rhsPat = PatCtor sp Nothing c.name (map (PatVar sp) rhsVars)
+        wildPat = PatCtor sp Nothing c.name (Array.replicate c.arity (PatWildcard sp))
+        lexBody =
+          foldr
+            (\(Tuple a b) rest ->
+              let cmp = ExprApp sp (ExprApp sp (ExprVar sp Nothing "compare") (ExprVar sp Nothing a)) (ExprVar sp Nothing b)
+              in
+                ExprCase sp [ cmp ]
+                  [ { span: sp, binders: [ PatCtor sp Nothing "EQ" [] ], guards: [], body: Just rest }
+                  , { span: sp, binders: [ PatVar sp "$ord" ], guards: [], body: Just (ExprVar sp Nothing "$ord") }
+                  ]
+            )
+            (ExprCtor sp Nothing "EQ")
+            (Array.zip lhsVars rhsVars)
+        sameBr = { span: sp, binders: [ lhsPat, rhsPat ], guards: [], body: Just lexBody }
+      in
+        if idx + 1 < total then
+          [ sameBr
+          , { span: sp, binders: [ wildPat, PatWildcard sp ], guards: [], body: Just (ExprCtor sp Nothing "LT") }
+          , { span: sp, binders: [ PatWildcard sp, wildPat ], guards: [], body: Just (ExprCtor sp Nothing "GT") }
+          ]
+        else
+          [ sameBr ]
+    branches = Array.concat (Array.mapWithIndex mkBranches ctors)
+    caseExpr = ExprCase sp [ ExprVar sp Nothing "$x", ExprVar sp Nothing "$y" ] branches
+  in
+    { span: sp
+    , name: "compare"
+    , params: [ PatVar sp "$x", PatVar sp "$y" ]
+    , body: caseExpr
+    , whereBinds: []
+    }
+
+mkNames :: String -> Int -> Array String
+mkNames prefix n = go 0 []
+  where
+  go i acc = if i >= n then acc else go (i + 1) (Array.snoc acc (prefix <> show i))
 
 extractFixity :: Decl -> Maybe { span :: SourceSpan, assoc :: Associativity, prec :: Int, targetMod :: Maybe ModuleName, targetName :: String, op :: String }
 extractFixity = case _ of
@@ -732,13 +891,13 @@ buildLocalOps modName env qEnv fixities =
 desugarValueDecl :: Map String OpInfo -> Boolean -> ValueDeclInfo -> Either String ValueDeclInfo
 desugarValueDecl ops hasDiscard v = do
   body' <- desugarExpr ops hasDiscard v.body
-  where' <- traverseEither (\lb -> map (\val -> lb { value = val }) (desugarExpr ops hasDiscard lb.value)) v.whereBinds
+  where' <- traverseEither (desugarLetBinding ops hasDiscard) v.whereBinds
   Right (v { body = body', whereBinds = where' })
 
 desugarInstMethod :: Map String OpInfo -> Boolean -> InstanceMethodDecl -> Either String InstanceMethodDecl
 desugarInstMethod ops hasDiscard m = do
   body' <- desugarExpr ops hasDiscard m.body
-  where' <- traverseEither (\lb -> map (\val -> lb { value = val }) (desugarExpr ops hasDiscard lb.value)) m.whereBinds
+  where' <- traverseEither (desugarLetBinding ops hasDiscard) m.whereBinds
   Right (m { body = body', whereBinds = where' })
 
 -- | Type lowering context.
@@ -1498,6 +1657,21 @@ inferExpr ctx expr st0 = case expr of
     Right (Tuple3 caseExpr thenTy st5)
   ExprCase span scrutinees branches ->
     inferCase ctx span scrutinees branches st0
+  ExprTyped span inner tyExpr -> do
+    let
+      tctx =
+        { modName: ctx.modName
+        , types: ctx.types
+        , qTypes: ctx.qTypes
+        , syns: ctx.syns
+        , qSyns: ctx.qSyns
+        , classes: ctx.classes
+        , qClasses: ctx.qClasses
+        }
+    expectedTy <- lowerTypeExpr tctx Set.empty Set.empty tyExpr
+    Tuple3 innerCore innerTy st1 <- inferExpr ctx inner st0
+    st2 <- unify span innerTy expectedTy st1
+    Right (Tuple3 innerCore expectedTy st2)
   ExprOpChain span _ _ ->
     Left (typeErr span "internal error: unresolved operator chain reached typechecker")
   ExprDo span _ ->
@@ -1598,6 +1772,35 @@ inferLam ctx span params body st0 =
             caseBody = TCase { span, ty: bodyTy, meta: Nothing } [ scrutVar ] [ TCaseAlt [ binderCore ] bodyCore ]
           Right (Tuple3 (TAbs { span, ty: fnTy, meta: Nothing } argName caseBody) fnTy st4)
 
+type LetValInfo =
+  { span :: SourceSpan
+  , name :: String
+  , params :: Array SurfaceBinder
+  , sig :: Maybe TypeExpr
+  , value :: SurfaceExpr
+  }
+
+data LetChunk
+  = ChunkVals (Array LetValInfo)
+  | ChunkPat SourceSpan SurfaceBinder SurfaceExpr
+
+groupLetChunks :: Array LetBinding -> Array LetChunk
+groupLetChunks binds =
+  let
+    step acc = case _ of
+      LetVal lv -> acc { pendingVals = Array.snoc acc.pendingVals lv }
+      LetPat sp pat val ->
+        let
+          chunks1 =
+            if Array.null acc.pendingVals then acc.chunks
+            else Array.snoc acc.chunks (ChunkVals acc.pendingVals)
+        in
+          { chunks: Array.snoc chunks1 (ChunkPat sp pat val), pendingVals: [] }
+    res = foldl step { chunks: [], pendingVals: [] } binds
+  in
+    if Array.null res.pendingVals then res.chunks
+    else Array.snoc res.chunks (ChunkVals res.pendingVals)
+
 inferLet
   :: CheckCtx
   -> SourceSpan
@@ -1605,23 +1808,42 @@ inferLet
   -> SurfaceExpr
   -> UnifyState
   -> Either String (Tuple3 TExpr Ty UnifyState)
-inferLet ctx span binds body st0 = do
-  let
-    bindMap = foldl (\m b -> Map.insert b.name b m) Map.empty binds
-    depNodes = map (\b -> { name: b.name, deps: freeVarsExpr Set.empty (wrapLetBinding b) }) binds
-    sccs = computeSCCs depNodes
-  Tuple3 coreBinds ctx' st1 <- checkLocalSCCs ctx bindMap sccs st0
-  Tuple3 bodyCore bodyTy st2 <- inferExpr ctx' body st1
-  Right (Tuple3 (TLet { span, ty: bodyTy, meta: Nothing } coreBinds bodyCore) bodyTy st2)
+inferLet ctx span binds body st0 =
+  inferLetChunks ctx span (groupLetChunks binds) body st0
 
-wrapLetBinding :: LetBinding -> SurfaceExpr
-wrapLetBinding b =
+inferLetChunks
+  :: CheckCtx
+  -> SourceSpan
+  -> Array LetChunk
+  -> SurfaceExpr
+  -> UnifyState
+  -> Either String (Tuple3 TExpr Ty UnifyState)
+inferLetChunks ctx span chunks body st0 =
+  case Array.uncons chunks of
+    Nothing -> inferExpr ctx body st0
+    Just { head: chunk, tail: rest } -> case chunk of
+      ChunkVals vals -> do
+        let
+          bindMap = foldl (\m b -> Map.insert b.name b m) Map.empty vals
+          depNodes = map (\b -> { name: b.name, deps: freeVarsExpr Set.empty (wrapLetVal b) }) vals
+          sccs = computeSCCs depNodes
+        Tuple3 coreBinds ctx' st1 <- checkLocalSCCs ctx bindMap sccs st0
+        Tuple3 bodyCore bodyTy st2 <- inferLetChunks ctx' span rest body st1
+        Right (Tuple3 (TLet { span, ty: bodyTy, meta: Nothing } coreBinds bodyCore) bodyTy st2)
+      ChunkPat sp pat rhs -> do
+        Tuple3 rhsCore rhsTy st1 <- inferExpr ctx rhs st0
+        Tuple3 patCore env' st2 <- checkBinder ctx pat rhsTy ctx.env st1
+        Tuple3 bodyCore bodyTy st3 <- inferLetChunks (ctx { env = env' }) span rest body st2
+        Right (Tuple3 (TCase { span: sp, ty: bodyTy, meta: Nothing } [ rhsCore ] [ TCaseAlt [ patCore ] bodyCore ]) bodyTy st3)
+
+wrapLetVal :: LetValInfo -> SurfaceExpr
+wrapLetVal b =
   if Array.null b.params then b.value
   else ExprLam b.span b.params b.value
 
 checkLocalSCCs
   :: CheckCtx
-  -> Map String LetBinding
+  -> Map String LetValInfo
   -> Array SCC
   -> UnifyState
   -> Either String (Tuple3 (Array TBind) CheckCtx UnifyState)
@@ -1636,7 +1858,7 @@ checkLocalSCCs ctx0 bindMap sccs st0 =
 
 checkOneLocalSCC
   :: CheckCtx
-  -> Map String LetBinding
+  -> Map String LetValInfo
   -> SCC
   -> UnifyState
   -> Either String (Tuple3 TBind CheckCtx UnifyState)
@@ -1694,7 +1916,7 @@ checkOneLocalSCC ctx bindMap scc st0 = do
     (\acc lb -> case acc of
       Left err -> Left err
       Right (Tuple xs st) -> do
-        Tuple3 ce ty stA <- inferExpr sccCtx (wrapLetBinding lb) st
+        Tuple3 ce ty stA <- inferExpr sccCtx (wrapLetVal lb) st
         Tuple finalTy stB <- case Map.lookup lb.name localSigs of
           Just sc -> do
             stU <- unify lb.span ty sc.ty stA
@@ -1860,6 +2082,34 @@ checkBinder ctx pat expectedTy env st0 = case pat of
     let env1 = Map.insert name { scheme: monoScheme expectedTy, qualified: Qualified Nothing name, meta: Nothing } env
     Tuple3 innerCore env2 st1 <- checkBinder ctx inner expectedTy env1 st0
     Right (Tuple3 (TNamedBinder { span: sp, ty: expectedTy, meta: Nothing } name innerCore) env2 st1)
+  PatArray sp elemPats -> do
+    let Tuple elemTy st1 = freshMeta st0
+    st2 <- unify sp expectedTy (TArray elemTy) st1
+    Tuple3 elemCores env' st3 <- checkBinders ctx (map (\p -> Tuple p elemTy) elemPats) env st2
+    Right (Tuple3 (TLiteralBinder { span: sp, ty: expectedTy, meta: Nothing } (ArrayLiteral elemCores)) env' st3)
+  PatRecord sp fieldPats -> do
+    let
+      allocField (Tuple acc st) (Tuple k p) =
+        case freshMeta st of
+          Tuple fTy st' ->
+            Tuple
+              { rowFields: Array.snoc acc.rowFields (Tuple k fTy)
+              , patPairs: Array.snoc acc.patPairs { label: k, pat: p, ty: fTy }
+              }
+              st'
+      Tuple alloc st1 = foldl allocField (Tuple { rowFields: [], patPairs: [] } st0) fieldPats
+      Tuple tailTy st2 = freshMeta st1
+    st3 <- unify sp expectedTy (TRecord (TRow alloc.rowFields (Just tailTy))) st2
+    Tuple3 coreFields env' st4 <- foldl
+      (\acc item -> case acc of
+        Left err -> Left err
+        Right (Tuple3 fs e st) -> do
+          Tuple3 b e' st' <- checkBinder ctx item.pat item.ty e st
+          Right (Tuple3 (Array.snoc fs (Tuple item.label b)) e' st')
+      )
+      (Right (Tuple3 [] env st3))
+      alloc.patPairs
+    Right (Tuple3 (TLiteralBinder { span: sp, ty: expectedTy, meta: Nothing } (ObjectLiteral coreFields)) env' st4)
   PatCtor sp mMod ctorName subBinders ->
     case lookupCtor ctx mMod ctorName of
       Nothing -> Left (typeErr sp ("unknown constructor in pattern: " <> ctorName))

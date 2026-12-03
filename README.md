@@ -5,7 +5,7 @@
 <h1 align="center">μ (mu)</h1>
 
 <p align="center">
-  <strong>An experimental self-hosted PureScript frontend written in PureScript, compiled to native Go via <a href="https://github.com/0x000000000000000000001/gopurs">gopurs</a>.</strong>
+  <strong>An experimental self-hosted PureScript frontend written in PureScript, emitting typed IR (<code>tcorefn</code>) for interchangeable backends.</strong>
 </p>
 
 ---
@@ -30,7 +30,7 @@ In type theory and functional programming, **$\mu$** denotes a **fixed point**. 
 `mu` is built around three principles:
 
 - **Pure PureScript core.** Lexing, parsing, type inference, dependency analysis, and serialization are pure functions, with minimal external dependencies so the self-hosting closure stays small.
-- **Native Go binary, thin host shell.** Compiled ahead of time with [`gopurs`](https://github.com/0x000000000000000000001/gopurs), leaving only a tiny OS boundary (`argv`, file I/O, stdout/stderr, exit code).
+- **Backend-agnostic, thin host shell.** Only a tiny OS boundary (`argv`, file I/O, stdout/stderr, exit code) sits outside pure PureScript. [`gopurs`](https://github.com/0x000000000000000000001/gopurs) (Go) may one of the backend used to build native binaries, but that choice is neither fundamental nor set in stone: any backend capable of consuming `tcorefn` (Go, JS, Rust, WASM, or future targets) can compile both `mu` and the programs it checks.
 - **Typed IR from day one (`tcorefn`).** Rather than erasing types like standard CoreFn, `mu` emits the enriched **`tcorefn`** format (`typeTable`, `dataDecls`, `classDecls`, `foreignAnnotations`, and call-site `TypeApp`) so native AOT backends can emit unboxed target code directly.
 
 ## How it works
@@ -39,14 +39,14 @@ In type theory and functional programming, **$\mu$** denotes a **fixed point**. 
   PureScript (.purs)
          │
          ▼
-        mu           ← written in PureScript, compiled to native Go
+        mu           ← written in PureScript, backend-agnostic (currently built via gopurs)
          │
          ▼
-  corefn.json        ← typed IR (tcorefn: ADTs, types, call-site TypeApp)
+  corefn.json        ← typed IR (tcorefn: ADTs, classes, types, call-site TypeApp)
          │
          ▼
-      gopurs         ← optimizes & emits unboxed Go (via purescript-backend-optimizer)
+  Target backend     ← interchangeable (currently gopurs → Go; could be JS, Rust, WASM, …)
          │
          ▼
-   Native Go binary
+   Target binary
 ```

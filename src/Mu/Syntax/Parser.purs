@@ -9,7 +9,7 @@ import Data.Either (Either(..))
 import Data.Maybe (Maybe(..))
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (ModuleName, SourceSpan)
-import Mu.Syntax.Ast (Associativity(..), CaseBranch, ClassMemberDecl, ConstraintExpr, DataCtorDecl, Decl(..), DoStmt(..), ExportItem(..), ImportDecl, ImportItem(..), InstanceMethodDecl, LetBinding, SurfaceBinder(..), SurfaceExpr(..), SurfaceModule, TypeExpr(..))
+import Mu.Syntax.Ast (Associativity(..), CaseBranch, ClassMemberDecl, ConstraintExpr, DataCtorDecl, Decl(..), DoStmt(..), ExportItem(..), ImportDecl, ImportItem(..), InstanceMethodDecl, LetBinding(..), SurfaceBinder(..), SurfaceExpr(..), SurfaceModule, TypeExpr(..))
 import Mu.Syntax.Token (Token, TokenKind(..))
 
 type ParseState =
@@ -62,6 +62,9 @@ pOptionalExportList st = case peekKind st of
 
 pExportItem :: P ExportItem
 pExportItem st = case peekKind st of
+  TokModule -> do
+    Tuple mn st1 <- pModuleName (advance st)
+    Right (Tuple (ExportModule mn) st1)
   TokClass -> do
     Tuple nameTok st1 <- expectUpper (advance st)
     Right (Tuple (ExportClass nameTok.name) st1)
@@ -176,6 +179,9 @@ pDecls st acc = case peekKind st of
     pDecls st1 (Array.snoc acc d)
   TokInstance -> do
     Tuple d st1 <- pInstanceDecl st
+    pDecls st1 (Array.snoc acc d)
+  TokDerive -> do
+    Tuple d st1 <- pDeriveDecl st
     pDecls st1 (Array.snoc acc d)
   TokInfix -> do
     Tuple d st1 <- pFixityDecl InfixNone st
@@ -347,6 +353,25 @@ pInstanceDecl st0 = do
       Nothing -> headC.span
   Right (Tuple (DeclInstance (mergeSpan instTok.span endSp) finalName constraints headC.classMod headC.className headC.args methods) st5)
 
+pDeriveDecl :: P Decl
+pDeriveDecl st0 = do
+  Tuple dTok st1 <- expect TokDerive st0
+  Tuple _ st2 <- expect TokInstance st1
+  Tuple instName st3 <- case peekKind st2 of
+    TokLower n ->
+      case peekTokenAt st2 1 of
+        Just nextTok | nextTok.kind == TokDoubleColon ->
+          Right (Tuple n (advance (advance st2)))
+        _ -> Right (Tuple "" st2)
+    _ -> Right (Tuple "" st2)
+  Tuple constraints st4 <- pInstanceConstraints st3 []
+  Tuple headC st5 <- pSingleConstraint 2 st4
+  let
+    finalName =
+      if instName /= "" then instName
+      else "derived_" <> headC.className <> "_" <> show dTok.span.start.line
+  Right (Tuple (DeclDerive (mergeSpan dTok.span headC.span) finalName constraints headC.classMod headC.className headC.args) st5)
+
 pInstanceConstraints :: ParseState -> Array ConstraintExpr -> Either String (Tuple (Array ConstraintExpr) ParseState)
 pInstanceConstraints st acc =
   case pConstraintFatArrow 2 st of
@@ -390,7 +415,7 @@ pInstanceMethods memCol st acc = case peekToken st of
       Tuple whereBinds st5 <- pOptionalWhere (memCol + 1) st4
       let
         endSp = case Array.last whereBinds of
-          Just b -> b.span
+          Just b -> letBindingSpan b
           Nothing -> exprSpan body
         m = { span: mergeSpan nameTok.span endSp, name: nameTok.name, params, body, whereBinds }
       pInstanceMethods memCol st5 (Array.snoc acc m)
@@ -443,7 +468,7 @@ pValueOrSig st0 = do
       Tuple whereBinds st5 <- pOptionalWhere 2 st4
       let
         endSp = case Array.last whereBinds of
-          Just b -> b.span
+          Just b -> letBindingSpan b
           Nothing -> exprSpan body
       Right (Tuple (DeclValue (mergeSpan nameTok.span endSp) nameTok.name params body whereBinds) st5)
 
@@ -488,29 +513,46 @@ pSingleLocalBinding
   -> ParseState
   -> Maybe { name :: String, sig :: TypeExpr }
   -> Either String (Tuple (Maybe LetBinding) ParseState)
-pSingleLocalBinding bindCol st0 mPendingSig = do
-  Tuple nameTok st1 <- expectLower st0
-  case peekKind st1 of
-    TokDoubleColon -> do
-      Tuple _ st2 <- expect TokDoubleColon st1
-      Tuple ty st3 <- pType (bindCol + 1) st2
-      pSingleLocalBinding bindCol st3 (Just { name: nameTok.name, sig: ty })
+pSingleLocalBinding bindCol st0 mPendingSig =
+  case peekKind st0 of
+    TokLower _ | hasPendingSig mPendingSig || isSimpleValBindAhead st0 -> do
+      Tuple nameTok st1 <- expectLower st0
+      case peekKind st1 of
+        TokDoubleColon -> do
+          Tuple _ st2 <- expect TokDoubleColon st1
+          Tuple ty st3 <- pType (bindCol + 1) st2
+          pSingleLocalBinding bindCol st3 (Just { name: nameTok.name, sig: ty })
+        _ -> do
+          Tuple params st2 <- pBinderAtoms (bindCol + 1) st1 []
+          Tuple _ st3 <- expect TokEquals st2
+          Tuple val st4 <- pExpr (bindCol + 1) st3
+          let
+            sig = case mPendingSig of
+              Just ps | ps.name == nameTok.name -> Just ps.sig
+              _ -> Nothing
+            binding = LetVal
+              { span: mergeSpan nameTok.span (exprSpan val)
+              , name: nameTok.name
+              , params
+              , sig
+              , value: val
+              }
+          Right (Tuple (Just binding) st4)
     _ -> do
-      Tuple params st2 <- pBinderAtoms (bindCol + 1) st1 []
-      Tuple _ st3 <- expect TokEquals st2
-      Tuple val st4 <- pExpr (bindCol + 1) st3
-      let
-        sig = case mPendingSig of
-          Just ps | ps.name == nameTok.name -> Just ps.sig
-          _ -> Nothing
-        binding =
-          { span: mergeSpan nameTok.span (exprSpan val)
-          , name: nameTok.name
-          , params
-          , sig
-          , value: val
-          }
-      Right (Tuple (Just binding) st4)
+      Tuple pat st1 <- pBinder (bindCol + 1) st0
+      Tuple _ st2 <- expect TokEquals st1
+      Tuple val st3 <- pExpr (bindCol + 1) st2
+      Right (Tuple (Just (LetPat (mergeSpan (binderSpan pat) (exprSpan val)) pat val)) st3)
+
+hasPendingSig :: forall a. Maybe a -> Boolean
+hasPendingSig = case _ of
+  Just _ -> true
+  Nothing -> false
+
+isSimpleValBindAhead :: ParseState -> Boolean
+isSimpleValBindAhead st = case peekTokenAt st 1 of
+  Just t -> t.kind /= TokAt
+  Nothing -> false
 
 -- | Types: `forall a b. Type`, `C a => Type`, arrows, applications, records, atoms.
 pType :: Int -> P TypeExpr
@@ -653,7 +695,48 @@ pBinderAtom st = case peekToken st of
       Tuple inner st1 <- pBinder 1 (advance st)
       Tuple _ st2 <- expect TokRParen st1
       Right (Tuple inner st2)
+    TokLBracket ->
+      pArrayBinder tok.span (advance st)
+    TokLBrace ->
+      pRecordBinder tok.span (advance st)
     _ -> Left (spanErr tok.span "expected pattern")
+
+pArrayBinder :: SourceSpan -> P SurfaceBinder
+pArrayBinder startSpan st0 = case peekKind st0 of
+  TokRBracket -> do
+    Tuple endTok st1 <- expect TokRBracket st0
+    Right (Tuple (PatArray (mergeSpan startSpan endTok.span) []) st1)
+  _ -> loop [] st0
+  where
+  loop acc st = do
+    Tuple elem st1 <- pBinder 1 st
+    let acc' = Array.snoc acc elem
+    case peekKind st1 of
+      TokComma -> loop acc' (advance st1)
+      TokRBracket -> do
+        Tuple endTok st2 <- expect TokRBracket st1
+        Right (Tuple (PatArray (mergeSpan startSpan endTok.span) acc') st2)
+      _ -> Left (unexpectedErr st1 "`,` or `]` in array pattern")
+
+pRecordBinder :: SourceSpan -> P SurfaceBinder
+pRecordBinder startSpan st0 = case peekKind st0 of
+  TokRBrace -> do
+    Tuple endTok st1 <- expect TokRBrace st0
+    Right (Tuple (PatRecord (mergeSpan startSpan endTok.span) []) st1)
+  _ -> loop [] st0
+  where
+  loop acc st = do
+    Tuple labelTok st1 <- expectLower st
+    Tuple pat st2 <- case peekKind st1 of
+      TokColon -> pBinder 1 (advance st1)
+      _ -> Right (Tuple (PatVar labelTok.span labelTok.name) st1)
+    let acc' = Array.snoc acc (Tuple labelTok.name pat)
+    case peekKind st2 of
+      TokComma -> loop acc' (advance st2)
+      TokRBrace -> do
+        Tuple endTok st3 <- expect TokRBrace st2
+        Right (Tuple (PatRecord (mergeSpan startSpan endTok.span) acc') st3)
+      _ -> Left (unexpectedErr st2 "`,` or `}` in record pattern")
 
 isBinderAtomStart :: TokenKind -> Boolean
 isBinderAtomStart = case _ of
@@ -666,6 +749,8 @@ isBinderAtomStart = case _ of
   TokLower _ -> true
   TokUpper _ -> true
   TokLParen -> true
+  TokLBracket -> true
+  TokLBrace -> true
   _ -> false
 
 -- | Expressions: keywords, operator chains, application, access/record-update, atoms.
@@ -776,7 +861,7 @@ pDoStmts stmtCol st acc = case peekToken st of
           Just firstB -> do
             Tuple binds st2 <- pLayoutBindings firstB.span.start.column false st1 []
             let endSp = case Array.last binds of
-                  Just b -> b.span
+                  Just b -> letBindingSpan b
                   Nothing -> tok.span
             pDoStmts stmtCol st2 (Array.snoc acc (DoLet (mergeSpan tok.span endSp) binds))
       _ ->
@@ -904,11 +989,26 @@ pApp minCol st0 = do
   loop fn st1
   where
   loop acc st =
-    if peekCol st >= minCol && isExprAtomStart (peekKind st) then do
-      Tuple arg st1 <- pAccess st
-      loop (ExprApp (mergeSpan (exprSpan acc) (exprSpan arg)) acc arg) st1
+    if peekCol st >= minCol then
+      if isExprAtomStart (peekKind st) then do
+        Tuple arg st1 <- pAccess st
+        loop (ExprApp (mergeSpan (exprSpan acc) (exprSpan arg)) acc arg) st1
+      else if isBlockArgStart (peekKind st) then do
+        Tuple arg st1 <- pExpr minCol st
+        Right (Tuple (ExprApp (mergeSpan (exprSpan acc) (exprSpan arg)) acc arg) st1)
+      else
+        Right (Tuple acc st)
     else
       Right (Tuple acc st)
+
+isBlockArgStart :: TokenKind -> Boolean
+isBlockArgStart = case _ of
+  TokBackslash -> true
+  TokDo -> true
+  TokCase -> true
+  TokLet -> true
+  TokIf -> true
+  _ -> false
 
 -- | Postfix field access `r.x.y` and record update `r { x = 1, y = 2 }`.
 pAccess :: P SurfaceExpr
@@ -984,8 +1084,14 @@ pAtom st = case peekToken st of
 pParenExpr :: P SurfaceExpr
 pParenExpr st = do
   Tuple inner st1 <- pExpr 1 st
-  Tuple _ st2 <- expect TokRParen st1
-  Right (Tuple inner st2)
+  case peekKind st1 of
+    TokDoubleColon -> do
+      Tuple ty st2 <- pType 1 (advance st1)
+      Tuple endTok st3 <- expect TokRParen st2
+      Right (Tuple (ExprTyped (mergeSpan (exprSpan inner) endTok.span) inner ty) st3)
+    _ -> do
+      Tuple _ st2 <- expect TokRParen st1
+      Right (Tuple inner st2)
 
 pArrayLiteral :: SourceSpan -> P SurfaceExpr
 pArrayLiteral startSpan st0 = case peekKind st0 of
@@ -1201,6 +1307,13 @@ binderSpan = case _ of
   PatBool sp _ -> sp
   PatCtor sp _ _ _ -> sp
   PatNamed sp _ _ -> sp
+  PatArray sp _ -> sp
+  PatRecord sp _ -> sp
+
+letBindingSpan :: LetBinding -> SourceSpan
+letBindingSpan = case _ of
+  LetVal b -> b.span
+  LetPat sp _ _ -> sp
 
 doStmtSpan :: DoStmt -> SourceSpan
 doStmtSpan = case _ of
@@ -1227,3 +1340,4 @@ exprSpan = case _ of
   ExprDo sp _ -> sp
   ExprIf sp _ _ _ -> sp
   ExprCase sp _ _ -> sp
+  ExprTyped sp _ _ -> sp

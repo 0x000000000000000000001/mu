@@ -12,7 +12,7 @@ module Mu.Syntax.Ast
   , TypeExpr(..)
   , SurfaceBinder(..)
   , CaseBranch
-  , LetBinding
+  , LetBinding(..)
   , DoStmt(..)
   , OpSegment
   , SurfaceExpr(..)
@@ -37,6 +37,7 @@ data ExportItem
   | ExportOp String
   | ExportType String (Maybe (Array String)) -- Nothing = type only, Just [] = (..), Just xs = specific ctors
   | ExportClass String
+  | ExportModule ModuleName
 
 data ImportItem
   = ImportValue String
@@ -94,6 +95,7 @@ data Decl
   | DeclTypeSynonym SourceSpan String (Array String) TypeExpr
   | DeclClass SourceSpan (Array ConstraintExpr) String (Array String) (Array ClassMemberDecl)
   | DeclInstance SourceSpan String (Array ConstraintExpr) (Maybe ModuleName) String (Array TypeExpr) (Array InstanceMethodDecl)
+  | DeclDerive SourceSpan String (Array ConstraintExpr) (Maybe ModuleName) String (Array TypeExpr)
   | DeclFixity SourceSpan Associativity Int (Maybe ModuleName) String String
   | DeclTypeSig SourceSpan String TypeExpr
   | DeclValue SourceSpan String (Array SurfaceBinder) SurfaceExpr (Array LetBinding)
@@ -116,6 +118,8 @@ data SurfaceBinder
   | PatBool SourceSpan Boolean
   | PatCtor SourceSpan (Maybe ModuleName) String (Array SurfaceBinder)
   | PatNamed SourceSpan String SurfaceBinder
+  | PatArray SourceSpan (Array SurfaceBinder)
+  | PatRecord SourceSpan (Array (Tuple String SurfaceBinder))
 
 type CaseBranch =
   { span :: SourceSpan
@@ -124,13 +128,15 @@ type CaseBranch =
   , body :: Maybe SurfaceExpr                       -- Just expr if unguarded
   }
 
-type LetBinding =
-  { span :: SourceSpan
-  , name :: String
-  , params :: Array SurfaceBinder
-  , sig :: Maybe TypeExpr
-  , value :: SurfaceExpr
-  }
+data LetBinding
+  = LetVal
+      { span :: SourceSpan
+      , name :: String
+      , params :: Array SurfaceBinder
+      , sig :: Maybe TypeExpr
+      , value :: SurfaceExpr
+      }
+  | LetPat SourceSpan SurfaceBinder SurfaceExpr
 
 data DoStmt
   = DoBind SourceSpan SurfaceBinder SurfaceExpr
@@ -162,3 +168,4 @@ data SurfaceExpr
   | ExprDo SourceSpan (Array DoStmt)
   | ExprIf SourceSpan SurfaceExpr SurfaceExpr SurfaceExpr
   | ExprCase SourceSpan (Array SurfaceExpr) (Array CaseBranch)
+  | ExprTyped SourceSpan SurfaceExpr TypeExpr

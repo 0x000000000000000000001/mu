@@ -14,7 +14,7 @@ import Data.Maybe (Maybe(..))
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (SourceSpan)
 import Mu.Module.Interface (OpInfo)
-import Mu.Syntax.Ast (Associativity(..), CaseBranch, DoStmt(..), LetBinding, OpSegment, SurfaceBinder(..), SurfaceExpr(..))
+import Mu.Syntax.Ast (Associativity(..), CaseBranch, DoStmt(..), LetBinding(..), OpSegment, SurfaceBinder(..), SurfaceExpr(..))
 
 -- | Desugar operator chains (shunting-yard precedence/associativity), parenthesized
 -- | operator variables `(+)`, and `do` notation into plain function application / lambdas.
@@ -74,6 +74,9 @@ desugarExpr ops hasDiscard = go
     ExprDo sp stmts -> do
       stmts' <- traverseEither desugarDoStmt stmts
       desugarDoBlock sp hasDiscard stmts'
+    ExprTyped sp inner ty -> do
+      inner' <- go inner
+      Right (ExprTyped sp inner' ty)
 
   desugarBranch :: CaseBranch -> Either String CaseBranch
   desugarBranch br = do
@@ -93,9 +96,13 @@ desugarExpr ops hasDiscard = go
     DoExpr sp e -> map (DoExpr sp) (go e)
 
 desugarLetBinding :: Map String OpInfo -> Boolean -> LetBinding -> Either String LetBinding
-desugarLetBinding ops hasDiscard lb = do
-  val' <- desugarExpr ops hasDiscard lb.value
-  Right (lb { value = val' })
+desugarLetBinding ops hasDiscard = case _ of
+  LetVal lb -> do
+    val' <- desugarExpr ops hasDiscard lb.value
+    Right (LetVal (lb { value = val' }))
+  LetPat sp pat val -> do
+    val' <- desugarExpr ops hasDiscard val
+    Right (LetPat sp pat val')
 
 -- | Desugar `do` statements from right to left into `bind` / `discard` calls.
 desugarDoBlock :: SourceSpan -> Boolean -> Array DoStmt -> Either String SurfaceExpr

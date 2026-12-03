@@ -15,7 +15,7 @@ import Data.Maybe (Maybe(..))
 import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
-import Mu.Syntax.Ast (DoStmt(..), LetBinding, SurfaceBinder(..), SurfaceExpr(..))
+import Mu.Syntax.Ast (DoStmt(..), LetBinding(..), SurfaceBinder(..), SurfaceExpr(..))
 
 type DepNode =
   { name :: String
@@ -166,7 +166,7 @@ freeVarsExpr bound = go bound
       in go b' body
     ExprLet _ binds body ->
       let
-        b' = foldl (\acc lb -> Set.insert lb.name acc) b binds
+        b' = foldl (\acc lb -> Set.union acc (letBindingBoundVars lb)) b binds
         fromBinds = foldl (\acc lb -> Set.union acc (freeVarsLetBinding b' lb)) Set.empty binds
       in
         Set.union fromBinds (go b' body)
@@ -180,7 +180,7 @@ freeVarsExpr bound = go bound
             }
           DoLet _ bs ->
             let
-              b' = foldl (\acc lb -> Set.insert lb.name acc) st.b bs
+              b' = foldl (\acc lb -> Set.union acc (letBindingBoundVars lb)) st.b bs
               f' = foldl (\acc lb -> Set.union acc (freeVarsLetBinding b' lb)) st.free bs
             in
               { free: f', b: b' }
@@ -190,6 +190,7 @@ freeVarsExpr bound = go bound
       ).free
     ExprIf _ c t f ->
       Set.union (go b c) (Set.union (go b t) (go b f))
+    ExprTyped _ e _ -> go b e
     ExprCase _ scs branches ->
       let
         fromScs = foldl (\acc s -> Set.union acc (go b s)) Set.empty scs
@@ -210,10 +211,18 @@ freeVarsExpr bound = go bound
       in
         Set.union fromScs fromBranches
 
+letBindingBoundVars :: LetBinding -> Set String
+letBindingBoundVars = case _ of
+  LetVal lb -> Set.singleton lb.name
+  LetPat _ pat _ -> binderVars pat
+
 freeVarsLetBinding :: Set String -> LetBinding -> Set String
-freeVarsLetBinding bound lb =
-  let b' = foldl (\acc p -> Set.union acc (binderVars p)) bound lb.params
-  in freeVarsExpr b' lb.value
+freeVarsLetBinding bound = case _ of
+  LetVal lb ->
+    let b' = foldl (\acc p -> Set.union acc (binderVars p)) bound lb.params
+    in freeVarsExpr b' lb.value
+  LetPat _ _ val ->
+    freeVarsExpr bound val
 
 binderVars :: SurfaceBinder -> Set String
 binderVars = case _ of
@@ -225,3 +234,5 @@ binderVars = case _ of
   PatBool _ _ -> Set.empty
   PatCtor _ _ _ args -> foldl (\acc a -> Set.union acc (binderVars a)) Set.empty args
   PatNamed _ name inner -> Set.insert name (binderVars inner)
+  PatArray _ elems -> foldl (\acc a -> Set.union acc (binderVars a)) Set.empty elems
+  PatRecord _ fields -> foldl (\acc (Tuple _ a) -> Set.union acc (binderVars a)) Set.empty fields
