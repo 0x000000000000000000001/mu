@@ -17,13 +17,17 @@
 
 The name **$\mu$** evokes a **fixed point**. Using the compiler to rebuild itself should yield an equivalent compiler: μ -> μ.
 
-The global spirit is to keep software as close as possible to **pure mathematical concepts**, decoupled from hardware contingencies (memory management, diverse and future compute architectures, and low-level machine details), and let deterministic compilers handle the translation to specific targets. 
-
 The repo is the second step of a two-part question:
 
 1. **The backend question:** *"Can a PureScript-to-Go backend written in PureScript ([`gopurs`](https://github.com/0x000000000000000000001/gopurs)) match the performance of one written in Rust ([`googoo`](https://github.com/i-am-the-slime/iris-go-backend))?"*
    Based on [recent benchmarks](https://github.com/0x000000000000000000001/altbak.pub#focus-on-gopurs--googoo-where-compilation-works-on-both-sides), the answer looks like it may be yes.
 2. **The frontend question (`mu`):** *"Can a self-hosted PureScript frontend written in PureScript (compiled via `gopurs`, for example) offer the same developer experience as a Rust frontend like [Iris](https://github.com/purefunctor/purescript-iris), while taking on the fixed-point challenge of compiling itself?"*
+
+But why asking this question?
+
+Because the guiding philosophy is to keep software as close as possible to **pure mathematical concepts**, decoupled from hardware contingencies (memory management, diverse and future compute architectures, low-level machine details...), and let deterministic compilers handle the translation to specific targets. 
+
+So… the higher the share of PureScript in your codebase, the better. This engine will make that easier for compiler backends.
 
 In doing so, `mu` picks up the torch of an attempt first undertaken 12 years ago with [`purescript-in-purescript`](https://github.com/purescript/purescript-in-purescript), and revisited in several variations since (often split into separate pieces).
 
