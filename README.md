@@ -12,7 +12,7 @@
 
 ## Why `mu`?
 
-The name **$\mu$** evokes a **fixed point**, in type theory. By writing a PureScript compiler in PureScript, we are "tying the knot" (as we like to say in the Haskell community).
+In type theory, μ denotes a fixed point. Writing a PureScript compiler in PureScript is our way of "tying the knot" (as we like to say in the Haskell community).
 
 The repo is the second step of a two-part question:
 
