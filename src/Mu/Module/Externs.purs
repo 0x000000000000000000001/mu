@@ -22,16 +22,17 @@ import Data.Maybe (Maybe(..))
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (ConstructorType(..), Meta(..), ModuleName, Qualified(..))
 import Mu.FFI.Host as Host
-import Mu.Module.Interface (ClassFunDep, ClassInfo, CtorInfo, InstanceInfo, ModuleInterface, OpInfo, TypeSynInfo, VarBinding)
+import Mu.Module.Interface (ClassFunDep, ClassInfo, CtorInfo, InstanceInfo, ModuleInterface, NewtypeInfo, OpInfo, TypeSynInfo, VarBinding)
 import Mu.Syntax.Ast (Associativity(..))
 import Mu.Type.Types (Scheme, Ty(..), TyConstraint)
 
 formatVersion :: String
-formatVersion = "mu-externs-v1"
+formatVersion = "mu-externs-v2"
 
 type CachedInsts =
   { localClasses :: Array ClassInfo
   , localInstances :: Array InstanceInfo
+  , localNewtypes :: Array NewtypeInfo
   }
 
 type ManifestEntry =
@@ -509,12 +510,26 @@ decodeInterface raw = do
 
 -- | Public LocalClasses + LocalInstances codec (tiny file loaded for transitive global env)
 
-encodeLocalInsts :: Array ClassInfo -> Array InstanceInfo -> String
-encodeLocalInsts cs is =
+encNewtypeInfo :: NewtypeInfo -> Enc -> Enc
+encNewtypeInfo nt e =
+  encTy nt.fieldType
+    (emitArray emitStr nt.typeVars
+      (emitArray emitStr nt.fqn e))
+
+decNewtypeInfo :: Dec -> DecRes NewtypeInfo
+decNewtypeInfo d0 = do
+  Tuple fqn d1 <- decArray decStr d0
+  Tuple typeVars d2 <- decArray decStr d1
+  Tuple fieldType d3 <- decTy d2
+  Right (Tuple { fqn, typeVars, fieldType } d3)
+
+encodeLocalInsts :: Array ClassInfo -> Array InstanceInfo -> Array NewtypeInfo -> String
+encodeLocalInsts cs is nts =
   finishEnc
-    (emitArray encInstanceInfo is
-      (emitArray encClassInfo cs
-        (emit formatVersion emptyEnc)))
+    (emitArray encNewtypeInfo nts
+      (emitArray encInstanceInfo is
+        (emitArray encClassInfo cs
+          (emit formatVersion emptyEnc))))
 
 decodeLocalInsts :: String -> Either String CachedInsts
 decodeLocalInsts raw = do
@@ -523,8 +538,9 @@ decodeLocalInsts raw = do
   if ver /= formatVersion then Left ("insts version mismatch: " <> ver)
   else do
     Tuple localClasses d2 <- decArray decClassInfo d1
-    Tuple localInstances _ <- decArray decInstanceInfo d2
-    Right { localClasses, localInstances }
+    Tuple localInstances d3 <- decArray decInstanceInfo d2
+    Tuple localNewtypes _ <- decArray decNewtypeInfo d3
+    Right { localClasses, localInstances, localNewtypes }
 
 -- | Public Manifest codec
 

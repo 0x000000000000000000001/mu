@@ -30,7 +30,7 @@ import Mu.CoreFn.Types as CoreFn
 import Mu.Diagnostic (Diagnostic, diagnosticFromErrorString, formatDiagnosticText)
 import Mu.FFI.Host as Host
 import Mu.Module.Externs (ManifestEntry, decodeInterface, decodeLocalInsts, decodeManifest, encodeInterface, encodeLocalInsts, encodeManifest)
-import Mu.Module.Interface (ClassInfo, InstanceInfo, ModuleInterface)
+import Mu.Module.Interface (ClassInfo, InstanceInfo, ModuleInterface, NewtypeInfo)
 import Mu.Syntax.Ast (SurfaceModule)
 import Mu.Syntax.Lexer (tokenize)
 import Mu.Syntax.Parser (parseModule)
@@ -88,6 +88,7 @@ type LevelCompiled =
   , interface :: ModuleInterface
   , localClasses :: Array ClassInfo
   , localInstances :: Array InstanceInfo
+  , localNewtypes :: Array NewtypeInfo
   , warnings :: Array Diagnostic
   , ifaceStr :: String
   , ifaceHash :: String
@@ -213,7 +214,7 @@ compileModulesMem emitJson inputs = do
                 in
                   { out: pushBuf s.out mem
                   , ifaces: Map.insert r.moduleName r.interface s.ifaces
-                  , globalEnv: extendGlobalEnv r.localClasses r.localInstances s.globalEnv
+                  , globalEnv: extendGlobalEnv r.localClasses r.localInstances r.localNewtypes s.globalEnv
                   }
               )
               st
@@ -679,7 +680,7 @@ runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
                                               , loadedIfaces: Map.insert r.moduleName r.interface s.loadedIfaces
                                               , loadedIfaceKeys: Set.insert r.modKey s.loadedIfaceKeys
                                               , pendingCleanInsts: s.pendingCleanInsts
-                                              , globalEnv: extendGlobalEnv r.localClasses r.localInstances s.globalEnv
+                                              , globalEnv: extendGlobalEnv r.localClasses r.localInstances r.localNewtypes s.globalEnv
                                               , recompiled: recomp1
                                               , compiledMem: memBuf1
                                               , cachedKeys: s.cachedKeys
@@ -739,7 +740,7 @@ flushPendingInsts packPath instsKey pending globalEnv =
           case collectEither decoded of
             Left err -> pure (Left err)
             Right instsArr ->
-              pure (Right (foldl (\ge ci -> extendGlobalEnv ci.localClasses ci.localInstances ge) globalEnv instsArr))
+              pure (Right (foldl (\ge ci -> extendGlobalEnv ci.localClasses ci.localInstances ci.localNewtypes ge) globalEnv instsArr))
 
 loadInterfaces
   :: String
@@ -808,6 +809,7 @@ compileOnePure emitJson ifaces globalEnv p = do
     , interface: res.interface
     , localClasses: res.localClasses
     , localInstances: res.localInstances
+    , localNewtypes: res.localNewtypes
     , warnings: res.warnings
     , ifaceStr: ""
     , ifaceHash: ""
@@ -830,8 +832,8 @@ compileOneInc emitJson ifaces globalEnv curHashes job = do
     json = if emitJson then Just (moduleToJson res.coreModule) else Nothing
     ifaceStr = encodeInterface res.interface
     ifaceHash = Host.sha256Hex ifaceStr
-    hasInsts = not (Array.null res.localClasses) || not (Array.null res.localInstances)
-    instsStr = if hasInsts then encodeLocalInsts res.localClasses res.localInstances else ""
+    hasInsts = not (Array.null res.localClasses) || not (Array.null res.localInstances) || not (Array.null res.localNewtypes)
+    instsStr = if hasInsts then encodeLocalInsts res.localClasses res.localInstances res.localNewtypes else ""
     depHashes = computeDepHashes job.localDeps curHashes
     transInstHash = computeTransInstHash instsStr job.localDeps curHashes
   Right
@@ -843,6 +845,7 @@ compileOneInc emitJson ifaces globalEnv curHashes job = do
     , interface: res.interface
     , localClasses: res.localClasses
     , localInstances: res.localInstances
+    , localNewtypes: res.localNewtypes
     , warnings: res.warnings
     , ifaceStr
     , ifaceHash

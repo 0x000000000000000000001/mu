@@ -16,14 +16,15 @@ import Data.Map as Map
 import Data.Maybe (Maybe(..))
 import Data.Set (Set)
 import Data.Set as Set
+import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
 import Mu.Check.Exhaustivity (checkModuleExhaustivity)
-import Mu.Check.SCC (SCC(..), computeSCCs, freeVarsExpr)
+import Mu.Check.SCC (SCC(..), computeSCCs, freeVarsExpr, freeVarsExprIn)
 import Mu.Check.Warnings (checkModuleWarnings)
 import Mu.CoreFn.Optimize (optimizeCoreFnDecls)
-import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ClassDecl, ConstructorType(..), CoreFnType(..), DataConstructor, DataDecl, Expr(..), Literal(..), Meta(..), Module, ModuleName, Qualified(..), SourceSpan, emptyAnn, typedAnn)
+import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ClassDecl, ConstructorType(..), CoreFnType(..), DataConstructor, DataDecl, Expr(..), Literal(..), Meta(..), Module, ModuleName, NewtypeCFInfo, Qualified(..), SourceSpan, emptyAnn, typedAnn, unwrapNewtypesInModule)
 import Mu.Diagnostic (Diagnostic, diagnosticFromErrorString)
-import Mu.Module.Interface (ClassFunDep, ClassInfo, CtorInfo, InstanceInfo, ModuleInterface, OpInfo, TypeSynInfo, VarBinding)
+import Mu.Module.Interface (ClassFunDep, ClassInfo, CtorInfo, InstanceInfo, ModuleInterface, NewtypeInfo, OpInfo, TypeSynInfo, VarBinding)
 import Mu.Syntax.Ast (Associativity, CaseBranch, ClassMemberDecl, ConstraintExpr, DataCtorDecl, Decl(..), ExportItem(..), FunDep, ImportDecl, ImportItem(..), InstanceMethodDecl, LetBinding(..), SurfaceBinder(..), SurfaceExpr(..), SurfaceModule, TypeExpr(..))
 import Mu.Syntax.Desugar (desugarBinder, desugarExpr, desugarLetBinding)
 import Mu.Type.Entailment (DictCache, GivenDict, InstanceIndex, appendInstances, emptyDictCache, finishDictCache, improveConstraints, prependInstances, solveConstraintCached)
@@ -35,12 +36,14 @@ type CheckOutput =
   , interface :: ModuleInterface
   , localClasses :: Array ClassInfo
   , localInstances :: Array InstanceInfo
+  , localNewtypes :: Array NewtypeInfo
   , warnings :: Array Diagnostic
   }
 
 type GlobalEnv =
   { classes :: Map (Array String) ClassInfo
   , instances :: InstanceIndex
+  , newtypes :: Map (Array String) NewtypeCFInfo
   }
 
 emptyGlobalEnv :: GlobalEnv
@@ -50,12 +53,25 @@ emptyGlobalEnv =
   in
     { classes: Map.insert primPartial.fqn primPartial primAllClassesByFqn
     , instances: Map.empty
+    , newtypes: Map.empty
     }
 
-extendGlobalEnv :: Array ClassInfo -> Array InstanceInfo -> GlobalEnv -> GlobalEnv
-extendGlobalEnv localClasses localInstances ge =
+extendGlobalEnv :: Array ClassInfo -> Array InstanceInfo -> Array NewtypeInfo -> GlobalEnv -> GlobalEnv
+extendGlobalEnv localClasses localInstances localNewtypes ge =
   { classes: foldl (\m c -> Map.insert c.fqn c m) ge.classes localClasses
   , instances: appendInstances ge.instances localInstances
+  , newtypes:
+      foldl
+        (\m nt ->
+          Map.insert nt.fqn
+            { fqn: nt.fqn
+            , typeVars: nt.typeVars
+            , body: tyToCoreFn emptySubst Map.empty nt.fieldType
+            }
+            m
+        )
+        ge.newtypes
+        localNewtypes
   }
 
 -- | Intermediate typed AST carrying internal inference `Ty`, pending `TypeApp`s,
@@ -159,12 +175,26 @@ checkModule depIfaces globalEnv modulePath surf =
         else
           let
             lintWarns = checkModuleWarnings surf.name modulePath surf raw.coreModule depIfaces
+            allNewtypesCF =
+              foldl
+                (\m nt ->
+                  Map.insert nt.fqn
+                    { fqn: nt.fqn
+                    , typeVars: nt.typeVars
+                    , body: tyToCoreFn emptySubst Map.empty nt.fieldType
+                    }
+                    m
+                )
+                globalEnv.newtypes
+                raw.localNewtypes
+            unwrappedCore = unwrapNewtypesInModule allNewtypesCF raw.coreModule
           in
             Right
-              { coreModule: raw.coreModule
+              { coreModule: unwrappedCore
               , interface: raw.interface
               , localClasses: raw.localClasses
               , localInstances: raw.localInstances
+              , localNewtypes: raw.localNewtypes
               , warnings: exh.warnings <> lintWarns
               }
 
@@ -178,6 +208,7 @@ checkModuleCore
        , interface :: ModuleInterface
        , localClasses :: Array ClassInfo
        , localInstances :: Array InstanceInfo
+       , localNewtypes :: Array NewtypeInfo
        , localCtorMap :: Map String CtorInfo
        , checkedBinds :: Array Bind
        }
@@ -312,6 +343,15 @@ checkModuleCore depIfaces globalEnv modulePath surf = do
     localTypeCtorsExact =
       foldl (\m r -> Map.insert r.dataDecl.name (map (\c -> c.name) r.dataDecl.constructors) m)
         localTypeCtors
+        ntResults
+
+    localNewtypeInfos :: Array NewtypeInfo
+    localNewtypeInfos =
+      Array.mapMaybe
+        (\r -> case Array.head r.ctorInfo.fieldTypes of
+          Just ft -> Just { fqn: Array.snoc surf.name r.dataDecl.name, typeVars: r.ctorInfo.typeVars, fieldType: ft }
+          Nothing -> Nothing
+        )
         ntResults
 
     localCtorMap = foldl (\m c -> Map.insert (qualifiedIdent c.ctorName) c m) Map.empty localCtorInfos
@@ -464,7 +504,7 @@ checkModuleCore depIfaces globalEnv modulePath surf = do
   -- Pass 3: compute topological SCCs and typecheck top-level value declarations
   let
     valMap = foldl (\m v -> Map.insert v.name v m) Map.empty desugaredVals
-    depNodes = map (\v -> { name: v.name, deps: freeVarsValueDecl v }) desugaredVals
+    depNodes = map (\v -> { name: v.name, deps: freeVarsValueDecl surf.name v }) desugaredVals
     sccs = computeSCCs depNodes
 
   Tuple3 valueBinds ctxAfterVals cacheAfterVals <- checkTopSCCs baseCtx sigSchemes valMap sccs (emptyDictCache surf.name)
@@ -535,6 +575,7 @@ checkModuleCore depIfaces globalEnv modulePath surf = do
     , interface: exported.interface
     , localClasses: localClassInfos
     , localInstances
+    , localNewtypes: localNewtypeInfos
     , localCtorMap
     , checkedBinds: valueBinds <> instBinds
     }
@@ -2688,8 +2729,8 @@ insertCtorBinding env c =
       }
       env
 
-freeVarsValueDecl :: ValueDeclInfo -> Set String
-freeVarsValueDecl v = freeVarsExpr Set.empty (wrapDeclExpr v)
+freeVarsValueDecl :: ModuleName -> ValueDeclInfo -> Set String
+freeVarsValueDecl modName v = freeVarsExprIn (Just modName) Set.empty (wrapDeclExpr v)
 
 wrapDeclExpr :: ValueDeclInfo -> SurfaceExpr
 wrapDeclExpr v =
@@ -3965,9 +4006,16 @@ zonkExpr zctx = go
   zAnn :: TAnn -> Ann
   zAnn a = typedAnn a.span (tyToCoreFn zctx.subst zctx.metaNames a.ty) a.meta
 
+  isPgFailIdent :: String -> Boolean
+  isPgFailIdent name = SCU.take 8 name == "$pgfail_"
+
   go expr cache = case expr of
+    TVar ann q@(Qualified Nothing name) | isPgFailIdent name ->
+      Right (Tuple (Var (emptyAnn ann.span) q) cache)
     TVar ann q ->
       Right (Tuple (Var (zAnn ann) q) cache)
+    TInstVar ann q@(Qualified Nothing name) _ _ | isPgFailIdent name ->
+      Right (Tuple (Var (emptyAnn ann.span) q) cache)
     TInstVar ann q scheme typeArgs ->
       Right (Tuple (zonkInstVar zctx.subst zctx.metaNames ann q scheme typeArgs) cache)
     TDictApp ann inner constraint -> do
@@ -4038,9 +4086,12 @@ zonkExpr zctx = go
     TNonRec ann mScheme localMetas ident e -> do
       let
         merged = Map.union localMetas zctx.metaNames
-        bindAnn = case mScheme of
-          Just sc -> typedAnn ann.span (schemeToCoreFn zctx.subst merged sc) ann.meta
-          Nothing -> typedAnn ann.span (tyToCoreFn zctx.subst merged ann.ty) ann.meta
+        bindAnn =
+          if isPgFailIdent ident then
+            emptyAnn ann.span
+          else case mScheme of
+            Just sc -> typedAnn ann.span (schemeToCoreFn zctx.subst merged sc) ann.meta
+            Nothing -> typedAnn ann.span (tyToCoreFn zctx.subst merged ann.ty) ann.meta
       Tuple e' cache1 <- zonkExpr (zctx { metaNames = merged }) e cache
       Right (Tuple (NonRec bindAnn ident e') cache1)
     TRec bs -> do
@@ -4318,13 +4369,129 @@ lowerTypeExpr tctx visited rigids = go
             case tryHigherOrderSynExpr sp argExprMap eff.bodyTy of
               Just reducedExpr ->
                 go (foldl (TyApp sp) reducedExpr extraExprs)
-              Nothing -> do
-                argTys <- traverseEither go argExprs
-                let
-                  sub = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip eff.vars (Array.take nVars argTys))
-                  expanded = substRigid sub eff.bodyTy
-                  extra = Array.drop nVars argTys
-                Right (applyExtraTyArgs expanded extra)
+              Nothing ->
+                case traverseEither go argExprs of
+                  Right argTys ->
+                    let
+                      sub = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip eff.vars (Array.take nVars argTys))
+                      expanded = substRigid sub eff.bodyTy
+                      extra = Array.drop nVars argTys
+                    in
+                      Right (applyExtraTyArgs expanded extra)
+                  Left _ -> do
+                    expanded <- substHigherOrderTy sp argExprMap eff.bodyTy
+                    extra <- traverseEither go extraExprs
+                    Right (applyExtraTyArgs expanded extra)
+
+  -- | Hygienically substitute `TypeExpr` synonym arguments (which may themselves be
+  -- | partially-applied type synonyms like `PureRewrite e` inside `OnPureScript (PureRewrite e)`)
+  -- | into an already-lowered synonym body `Ty`, preserving all resolved `fqn`s.
+  substHigherOrderTy :: SourceSpan -> Map String TypeExpr -> Ty -> Either String Ty
+  substHigherOrderTy sp argMap = goSub argMap
+    where
+    goSub am = case _ of
+      TRigid v -> case Map.lookup v am of
+        Just expr -> go expr
+        Nothing -> Right (TRigid v)
+      TArray t -> map TArray (goSub am t)
+      TAdt fqn args -> map (mkAdtApp fqn) (traverseEither (goSub am) args)
+      TApp (TRigid v) args -> do
+        args' <- traverseEither (goSub am) args
+        case Map.lookup v am of
+          Just expr -> lowerExprWithExtraTys sp expr args'
+          Nothing -> Right (TApp (TRigid v) args')
+      TApp h args -> do
+        h' <- goSub am h
+        args' <- traverseEither (goSub am) args
+        Right (applyExtraTyArgs h' args')
+      TFunc a b -> do
+        a' <- goSub am a
+        b' <- goSub am b
+        Right (TFunc a' b')
+      TRecord r -> map TRecord (goSub am r)
+      TRow fs mTail -> do
+        fs' <- traverseEither (\(Tuple k v) -> map (Tuple k) (goSub am v)) fs
+        mTail' <- case mTail of
+          Nothing -> Right Nothing
+          Just tl -> map Just (goSub am tl)
+        Right (TRow fs' mTail')
+      TForall vs b ->
+        let am' = foldl (\m v -> Map.delete v m) am vs
+        in map (TForall vs) (goSub am' b)
+      TConstrained cs b -> do
+        cs' <- traverseEither (\c -> map (\as -> c { args = as }) (traverseEither (goSub am) c.args)) cs
+        b' <- goSub am b
+        Right (TConstrained cs' b')
+      other -> Right other
+
+  lowerExprWithExtraTys :: SourceSpan -> TypeExpr -> Array Ty -> Either String Ty
+  lowerExprWithExtraTys sp expr extraTys =
+    let
+      Tuple headTy exprArgs = unwindTypeApp expr []
+    in
+      case headTy of
+        TyCon _ mMod name ->
+          case lookupSyn tctx mMod name of
+            Just syn -> expandLoweredSynWithTys sp name syn exprArgs extraTys
+            Nothing -> case mMod of
+              Nothing -> case Map.lookup name tctx.rawLocalSyns of
+                Just raw -> expandRawSynWithTys sp name raw exprArgs extraTys
+                Nothing -> do
+                  argTys <- traverseEither go exprArgs
+                  let allArgs = argTys <> extraTys
+                  case name of
+                    "Array" -> case allArgs of
+                      [ e ] -> Right (TArray e)
+                      _ -> Left (typeErr sp "Array expects 1 type argument")
+                    _ -> Right (resolveTypeCon tctx Nothing name allArgs)
+              Just _ -> do
+                argTys <- traverseEither go exprArgs
+                Right (resolveTypeCon tctx mMod name (argTys <> extraTys))
+        _ -> do
+          hTy <- go expr
+          Right (applyExtraTyArgs hTy extraTys)
+
+  expandLoweredSynWithTys :: SourceSpan -> String -> TypeSynInfo -> Array TypeExpr -> Array Ty -> Either String Ty
+  expandLoweredSynWithTys sp name syn exprArgs extraTys = do
+    argTys <- traverseEither go exprArgs
+    let
+      allArgs = argTys <> extraTys
+      nVars0 = Array.length syn.vars
+      mEff =
+        if Array.length allArgs < nVars0 then
+          etaReduceSyn syn.vars syn.bodyTy (Array.length allArgs)
+        else
+          Just { vars: syn.vars, bodyTy: syn.bodyTy }
+    case mEff of
+      Nothing ->
+        Left (typeErr sp ("type synonym " <> name <> " expects " <> show nVars0 <> " argument(s)"))
+      Just eff ->
+        let
+          nVars = Array.length eff.vars
+          sub = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip eff.vars (Array.take nVars allArgs))
+          expanded = substRigid sub eff.bodyTy
+          remArgs = Array.drop nVars allArgs
+        in
+          Right (applyExtraTyArgs expanded remArgs)
+
+  expandRawSynWithTys :: SourceSpan -> String -> { vars :: Array String, body :: TypeExpr } -> Array TypeExpr -> Array Ty -> Either String Ty
+  expandRawSynWithTys sp name raw exprArgs extraTys =
+    if Set.member name visited then
+      Left (typeErr sp ("cyclic type synonym: " <> name))
+    else do
+      argTys <- traverseEither go exprArgs
+      let
+        allArgs = argTys <> extraTys
+        nVars = Array.length raw.vars
+      if Array.length allArgs < nVars then
+        Left (typeErr sp ("type synonym " <> name <> " expects " <> show nVars <> " argument(s)"))
+      else do
+        bodyTy <- lowerTypeExpr tctx (Set.insert name visited) (Set.union rigids (Set.fromFoldable raw.vars)) raw.body
+        let
+          sub = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip raw.vars (Array.take nVars allArgs))
+          expanded = substRigid sub bodyTy
+          remArgs = Array.drop nVars allArgs
+        Right (applyExtraTyArgs expanded remArgs)
 
   tryHigherOrderSynExpr :: SourceSpan -> Map String TypeExpr -> Ty -> Maybe TypeExpr
   tryHigherOrderSynExpr sp argMap = case _ of
@@ -4355,13 +4522,22 @@ lowerTypeExpr tctx visited rigids = go
       else if Array.length argExprs < nVars then
         Left (typeErr sp ("type synonym " <> name <> " expects " <> show nVars <> " argument(s)"))
       else do
-        argTys <- traverseEither go argExprs
         bodyTy <- lowerTypeExpr tctx (Set.insert name visited) (Set.union rigids (Set.fromFoldable raw.vars)) raw.body
-        let
-          sub = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip raw.vars (Array.take nVars argTys))
-          expanded = substRigid sub bodyTy
-          extra = Array.drop nVars argTys
-        Right (applyExtraTyArgs expanded extra)
+        case traverseEither go argExprs of
+          Right argTys ->
+            let
+              sub = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip raw.vars (Array.take nVars argTys))
+              expanded = substRigid sub bodyTy
+              extra = Array.drop nVars argTys
+            in
+              Right (applyExtraTyArgs expanded extra)
+          Left _ -> do
+            let
+              argExprMap = foldl (\m (Tuple v e) -> Map.insert v e m) Map.empty (Array.zip raw.vars (Array.take nVars argExprs))
+              extraExprs = Array.drop nVars argExprs
+            expanded <- substHigherOrderTy sp argExprMap bodyTy
+            extra <- traverseEither go extraExprs
+            Right (applyExtraTyArgs expanded extra)
 
   applyExtraTyArgs :: Ty -> Array Ty -> Ty
   applyExtraTyArgs ty extra =

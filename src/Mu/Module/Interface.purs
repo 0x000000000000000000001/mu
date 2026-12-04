@@ -5,6 +5,7 @@ module Mu.Module.Interface
   , ClassFunDep
   , ClassInfo
   , InstanceInfo
+  , NewtypeInfo
   , OpInfo
   , ModuleInterface
   , emptyInterface
@@ -64,6 +65,12 @@ type InstanceInfo =
   , typeVars :: Array String     -- universally quantified vars of the instance
   , constraints :: Array TyConstraint
   , args :: Array Ty             -- head type arguments, using TRigid for typeVars
+  }
+
+type NewtypeInfo =
+  { fqn :: Array String
+  , typeVars :: Array String
+  , fieldType :: Ty
   }
 
 type OpInfo =

@@ -25,7 +25,7 @@ import (
 var cpuProfFile *os.File
 
 func init() {
-	if os.Getenv("GOGC") == "" {
+	if os.Getenv("GOGC") == "" && os.Getenv("GOMEMLIMIT") == "" {
 		debug.SetGCPercent(400)
 	}
 	if p := os.Getenv("MU_CPUPROF"); p != "" {
@@ -772,23 +772,35 @@ func ExpandGlobs(patterns []string) []string {
 				prefix = "."
 			}
 			suffix := strings.TrimPrefix(pat[idx+2:], "/")
+			walkRoot := prefix
+			if fi, lerr := os.Lstat(prefix); lerr == nil && (fi.Mode()&os.ModeSymlink) != 0 {
+				if resolved, rerr := filepath.EvalSymlinks(prefix); rerr == nil {
+					walkRoot = resolved
+				}
+			}
 			var matched []string
-			_ = filepath.WalkDir(prefix, func(path string, d fs.DirEntry, err error) error {
+			_ = filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, err error) error {
 				if err != nil || d.IsDir() {
 					return nil
 				}
+				relPath := path
+				if walkRoot != prefix {
+					if rel, rerr := filepath.Rel(walkRoot, path); rerr == nil {
+						relPath = filepath.Join(prefix, rel)
+					}
+				}
 				if suffix == "" {
-					matched = append(matched, path)
+					matched = append(matched, relPath)
 					return nil
 				}
 				target := d.Name()
 				if strings.Contains(suffix, "/") {
-					if rel, rerr := filepath.Rel(prefix, path); rerr == nil {
+					if rel, rerr := filepath.Rel(prefix, relPath); rerr == nil {
 						target = filepath.ToSlash(rel)
 					}
 				}
 				if ok, _ := filepath.Match(suffix, target); ok {
-					matched = append(matched, path)
+					matched = append(matched, relPath)
 				}
 				return nil
 			})

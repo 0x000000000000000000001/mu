@@ -135,23 +135,23 @@ Objectif : faire de `mu` (frontend PureScript self-hosted en PureScript émettan
 ## Milestone 8 — Parité DX PureScript 0.15 (abandon du fork Haskell `purs` TAST)
 
 ### M8.1 — Parité complète des passes CoreFn & exécution `b8x` 287/287
-- [ ] Auditer et compléter `Mu.CoreFn.Optimize` par rapport à `Language.PureScript.CoreFn.Optimizer` : `optimizeDataFunctionApply`, `optimizeCommonSubexpressions` (CSE complet), `bindingUsage` / élimination des bindings locaux inutilisés, normalisation des `newtype` et binders.
-- [ ] Aligner la parité d'exécution `b8x` à **287/287 tests PASS en `--dev` ET en Release** (diagnostiquer et résoudre les 29 tests `Util.Debug.Stash.Stash.Test.Unsafe*` en mode Release sur la chaîne `mu + pbo + gopurs`).
+- [x] Auditer et compléter `Mu.CoreFn.Optimize` par rapport à `Language.PureScript.CoreFn.Optimizer` : `optimizeDataFunctionApply`, `optimizeCommonSubexpressions` (CSE complet), `Mu.CoreFn.Usage` (`bindingUsage` / `variableUse` / `lastLocalUse`), normalisation des `newtype` et binders.
+- [x] Aligner la parité d'exécution `b8x` à **287/287 tests PASS en `--dev` ET en Release** (résolu les 29 tests `Util.Debug.Stash.Stash.Test.Unsafe*` en mode Release via `hasEagerUnsafeEffect` dans `PureScript.Backend.Optimizer.Semantics.shouldInlineLet`, vérifié 287/287 PASS en 10.98 s sur la chaîne `mu + pbo + gopurs` Release).
 
 ### M8.2 — Vérification d'exhaustivité & redondance de pattern matching
-- [ ] Implémenter `Mu.Check.Exhaustivity` :
-  - [ ] Couverture exhaustive des `case` et clauses de fonctions multi-équations (constructeurs ADT, `Boolean`, `Int`, `Char`, `String`, `Array`, records, binders imbriqués, gardes).
-  - [ ] Détection des branches redondantes / inaccessibles (warning `RedundantPattern`).
-  - [ ] Intégration avec la contrainte `Partial` (autorise les motifs partiels uniquement sous contrainte `Partial`).
+- [x] Implémenter `Mu.Check.Exhaustivity` :
+  - [x] Couverture exhaustive des `case` et clauses de fonctions multi-équations (constructeurs ADT, `Boolean`, `Int`, `Char`, `String`, `Array`, records, binders imbriqués, gardes + lowering multi-clauses avec pattern guards et `otherwise` dans `Mu.Syntax.Parser`).
+  - [x] Détection des branches redondantes / inaccessibles (warning `RedundantPattern`).
+  - [x] Intégration avec la contrainte `Partial` (`Partial =>` / `unsafePartial` / `unsafePartialBecause`). Validé sur `AppAll` (414/414) et `b8x` (2 710/2 710, 0 erreur).
 
 ### M8.3 — Diagnostics de qualité, warnings essentiels & `--json-errors` pour `spago`
-- [ ] Propager des spans source précis (`file`, `startLine`, `startCol`, `endLine`, `endCol`) dans `Ast`, `Check`, `Unify`, `Entailment` et `Exhaustivity`.
-- [ ] Pretty-printer de types dédié aux diagnostics (sucre `->`, `{ ... }`, `forall`, alias locaux, affichage lisible attendu vs trouvé, chaîne de contraintes non résolues).
-- [ ] Implémenter les warnings essentiels alignés sur les codes `purs` : `UnusedImport`, `UnusedExplicitImport`, `UnusedDctorExplicitImport`, `DuplicateImport`, `ShadowedName`, `UnusedVar`, `RedundantPattern`, `WildcardInferredType`.
-- [ ] Émettre `--json-errors` strictement conforme au schéma JSON de `purs` (testé en intégration directe avec `spago build` sur `altbak.pub` et `b8x`).
+- [x] Propager des spans source précis (`file`, `startLine`, `startCol`, `endLine`, `endCol`) et `Array Diagnostic` structurés dans `Diagnostic`, `Check`, `Unify`, `Entailment`, `Exhaustivity`, `Driver`, `Api` et `Cli`.
+- [x] Pretty-printer de types dédié aux diagnostics (`Mu.Type.Types.showTy` / `showConstraint` : sucre `->`, `{ ... }`, `forall`, `Prim.Symbol`, parenthésage propre des arguments de contraintes et tableaux).
+- [x] Implémenter les warnings essentiels alignés sur les codes `purs` (`Mu.Check.Warnings`) : `UnusedImport`, `UnusedExplicitImport`, `UnusedDctorExplicitImport`, `DuplicateImport`, `DuplicateSelectiveImport`, `ShadowedName`, `UnusedName`, `RedundantPattern`, `WildcardInferredType`, plus filtrage `--censor-codes` / `--strict`. Validé 0 warning sur `mu` et `AppAll` (414/414).
+- [x] Émettre `--json-errors` strictement conforme au schéma JSON de `purs` (JSON pur sur stdout, progression sur stderr ; testé en intégration directe avec `spago build` via `tools/mu-purs-shim`).
 
 ### M8.4 — Stratégie IDE / LSP (zéro fork Haskell)
-- [ ] Valider le workflow éditeur sans fork : `purs` **upstream officiel** (non forké) pour `purs ide` / `purescript-language-server` dans l'IDE, et `mu` / `gopurs` pour toute la compilation AOT.
+- [x] Valider le workflow éditeur sans fork : `purs` **upstream officiel** (`0.15.15`, `/opt/homebrew/bin/purs ide server`) pour `purs ide` / `purescript-language-server` dans l'IDE, et `mu` / `gopurs` pour toute la compilation AOT.
 - [ ] *(Optionnel / phase ultérieure)* : concevoir un mode IDE/LSP léger directement dans `mu` réutilisant ses interfaces et types en mémoire.
 
 ---

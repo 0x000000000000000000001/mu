@@ -297,6 +297,9 @@ foreign import addInt :: Int -> Int -> Int
 
 data MaybeInt = NoInt | SomeInt Int
 
+newtype Label = Label String
+data TagBox = TagBox Label
+
 class Wrap a where
   wrapVal :: a -> Int
 
@@ -338,8 +341,13 @@ for name, doc in [("Base", base), ("User", user)]:
     for k in required_top:
         assert k in doc, f"{name} missing {k}"
 
-# dataDecls & classDecls (TAST v1/v2)
+# dataDecls & classDecls (TAST v1/v2) + newtype unwrapping (TAST parity with Haskell simplifyType)
 assert any(d["name"] == "MaybeInt" and len(d["constructors"]) == 2 for d in base["dataDecls"]), "missing MaybeInt in dataDecls"
+tagbox = next((d for d in base["dataDecls"] if d["name"] == "TagBox"), None)
+assert tagbox is not None and len(tagbox["constructors"]) == 1, "missing TagBox in dataDecls"
+tag_field_idx = tagbox["constructors"][0]["fields"][0]
+tag_field_ty = base["typeTable"][tag_field_idx] if isinstance(tag_field_idx, int) else tag_field_idx
+assert tag_field_ty == {"type": "String"}, f"expected newtype Label field to unwrap to String, got {tag_field_ty}"
 assert any(c["name"] == "Wrap" and len(c["methods"]) == 1 for c in base["classDecls"]), "missing Wrap in classDecls"
 assert "addInt" in base["foreign"] and "addInt" in base["foreignAnnotations"], "missing foreignAnnotations"
 

@@ -13,6 +13,7 @@ import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
 import Data.Set as Set
+import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ConstructorType(..), CoreFnType(..), DataDecl, Expr(..), Literal(..), ModuleName, Qualified(..), SourceSpan)
 import Mu.Diagnostic (Diagnostic, mkErrorAt, mkWarningAt)
@@ -282,14 +283,133 @@ checkExpr ctx hasPartial acc = case _ of
           in checkExpr ctx hasPartial a1 arg
   TypeApp _ e _ -> checkExpr ctx hasPartial acc e
   Let _ binds body ->
-    let a1 = foldl (checkBind ctx hasPartial) acc binds
-    in checkExpr ctx hasPartial a1 body
+    case unwrapPgFailChain ctx binds body of
+      Just unwrapped ->
+        let
+          a1 = foldl (checkExpr ctx hasPartial) acc unwrapped.scrs
+          a2 = checkCaseRows ctx hasPartial unwrapped.caseAnn unwrapped.scrs unwrapped.rows a1
+        in
+          foldl (\a r -> checkAltBodies ctx hasPartial a r.alt) a2 unwrapped.rows
+      Nothing ->
+        let a1 = foldl (checkBind ctx hasPartial) acc binds
+        in checkExpr ctx hasPartial a1 body
   Case ann scrs alts ->
     let
       a1 = foldl (checkExpr ctx hasPartial) acc scrs
-      a2 = checkCaseAlts ctx hasPartial ann scrs alts a1
+      rows = map (\alt -> { alt, unconditional: altIsUnconditional alt }) alts
+      a2 = checkCaseRows ctx hasPartial ann scrs rows a1
     in
       foldl (checkAltBodies ctx hasPartial) a2 alts
+
+isPgFailName :: String -> Boolean
+isPgFailName n = SCU.take 8 n == "$pgfail_"
+
+isPgFailCall :: Maybe String -> Expr -> Boolean
+isPgFailCall mTarget = case _ of
+  App _ fn _ -> isPgFailVar mTarget fn
+  _ -> false
+  where
+  isPgFailVar mt = case _ of
+    Var _ (Qualified Nothing name) -> case mt of
+      Just t -> name == t
+      Nothing -> isPgFailName name
+    TypeApp _ e _ -> isPgFailVar mt e
+    _ -> false
+
+isSyntheticPgFailFallback :: CaseAlternative -> Boolean
+isSyntheticPgFailFallback (CaseAlternative binders rhs) =
+  case rhs of
+    Right e ->
+      Array.all isWildBinder binders && isPgFailCall Nothing e
+    Left _ -> false
+  where
+  isWildBinder = case _ of
+    NullBinder _ -> true
+    VarBinder _ _ -> true
+    _ -> false
+
+-- | Unwrap a pattern-guard `$pgfail_N` chain produced by `Parser.desugarParsedCase` back into
+-- | a single logical `Case` matrix so earlier covered branches aren't falsely reported missing
+-- | inside `$pgfail_N`, and irrefutable pattern guards (`BackendAnalysis { args } <- ...`) stay
+-- | recognized as unconditional.
+unwrapPgFailChain
+  :: CheckCtx
+  -> Array Bind
+  -> Expr
+  -> Maybe { caseAnn :: Ann, scrs :: Array Expr, rows :: Array { alt :: CaseAlternative, unconditional :: Boolean } }
+unwrapPgFailChain ctx binds body = case binds, body of
+  [ NonRec _ failName (Abs _ _ failBody) ], Case caseAnn scrs outerAlts | isPgFailName failName ->
+    case Array.unsnoc outerAlts of
+      Just { init: outerInit, last: lastAlt } | isFallthroughTo failName lastAlt ->
+        let
+          outerRows =
+            map
+              (\alt ->
+                { alt
+                , unconditional: altIsUnconditional alt && not (altCanReachPgFail ctx failName alt)
+                }
+              )
+              outerInit
+          tailRows = extractTailRows failBody
+        in
+          map (\tr -> { caseAnn, scrs, rows: outerRows <> tr }) tailRows
+      _ -> Nothing
+  _, _ -> Nothing
+  where
+  isFallthroughTo target (CaseAlternative binders rhs) = case rhs of
+    Right e -> isPgFailCall (Just target) e && Array.all isWild binders
+    Left _ -> false
+
+  isWild = case _ of
+    NullBinder _ -> true
+    VarBinder _ _ -> true
+    _ -> false
+
+  extractTailRows = case _ of
+    Case _ _ alts ->
+      Just (map (\alt -> { alt, unconditional: altIsUnconditional alt }) alts)
+    Let _ innerBinds innerBody ->
+      map (\u -> u.rows) (unwrapPgFailChain ctx innerBinds innerBody)
+    _ -> Nothing
+
+altCanReachPgFail :: CheckCtx -> String -> CaseAlternative -> Boolean
+altCanReachPgFail ctx failName (CaseAlternative _ rhs) = case rhs of
+  Right e -> exprCanReachPgFail ctx failName e
+  Left gs -> Array.any (\(Tuple g e) -> exprCanReachPgFail ctx failName g || exprCanReachPgFail ctx failName e) gs
+
+exprCanReachPgFail :: CheckCtx -> String -> Expr -> Boolean
+exprCanReachPgFail ctx failName = go
+  where
+  go = case _ of
+    Var _ (Qualified Nothing n) -> n == failName
+    TypeApp _ e _ -> go e
+    Accessor _ _ e -> go e
+    Abs _ _ b -> go b
+    App _ f x -> go f || go x
+    ObjectUpdate _ e _ upds -> go e || Array.any (\(Tuple _ v) -> go v) upds
+    Literal _ lit -> case lit of
+      ArrayLiteral xs -> Array.any go xs
+      ObjectLiteral fs -> Array.any (\(Tuple _ v) -> go v) fs
+      _ -> false
+    Let _ bs b ->
+      Array.any goBind bs || go b
+    Case _ scrs alts ->
+      if Array.any go scrs then true
+      else case alts of
+        [ CaseAlternative bs (Right body), CaseAlternative _ (Right fall) ] | isPgFailCall (Just failName) fall ->
+          let
+            patRow = map (simplifyBinder ctx.modKey) bs
+            wildRow = map (\_ -> PWild) bs
+            irrefutable = not (isUseful ctx.ctorEnv 128 [ patRow ] wildRow)
+          in
+            if irrefutable then go body else true
+        _ ->
+          Array.any (altCanReachPgFail ctx failName) alts
+    _ -> false
+
+  goBind = case _ of
+    NonRec _ _ e -> go e
+    Rec bs -> Array.any (\b -> go b.expr) bs
 
 checkAltBodies :: CheckCtx -> Boolean -> ExhaustivityResult -> CaseAlternative -> ExhaustivityResult
 checkAltBodies ctx hasPartial acc (CaseAlternative _ rhs) = case rhs of
@@ -339,26 +459,27 @@ exprType = case _ of
   Case ann _ _ -> ann.typ
   Let ann _ _ -> ann.typ
 
-checkCaseAlts
+checkCaseRows
   :: CheckCtx
   -> Boolean
   -> Ann
   -> Array Expr
-  -> Array CaseAlternative
+  -> Array { alt :: CaseAlternative, unconditional :: Boolean }
   -> ExhaustivityResult
   -> ExhaustivityResult
-checkCaseAlts ctx hasPartial caseAnn scrs alts acc0 =
+checkCaseRows ctx hasPartial caseAnn scrs rows acc0 =
   let
     nCols = Array.length scrs
     scrTys = map exprType scrs
 
     -- 1. Check each alternative sequentially for redundancy against prior unconditional rows,
     --    and accumulate the unconditional coverage matrix.
-    step st alt@(CaseAlternative binders _) =
+    step st item =
       let
+        alt@(CaseAlternative binders _) = item.alt
         row = map (simplifyBinder ctx.modKey) binders
         redundant =
-          if Array.length row /= nCols then false
+          if Array.length row /= nCols || isSyntheticPgFailFallback alt then false
           else not (isUseful ctx.ctorEnv 512 st.matrix row)
         warns1 =
           if redundant then
@@ -368,14 +489,14 @@ checkCaseAlts ctx hasPartial caseAnn scrs alts acc0 =
           else
             st.warnings
         matrix1 =
-          if altIsUnconditional alt && Array.length row == nCols then
+          if item.unconditional && Array.length row == nCols then
             Array.snoc st.matrix row
           else
             st.matrix
       in
         { matrix: matrix1, warnings: warns1 }
 
-    scanned = foldl step { matrix: [], warnings: acc0.warnings } alts
+    scanned = foldl step { matrix: [], warnings: acc0.warnings } rows
     acc1 = acc0 { warnings = scanned.warnings }
   in
     if hasPartial || nCols == 0 then

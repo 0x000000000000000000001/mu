@@ -3,6 +3,7 @@ module Mu.Check.SCC
   , SCC(..)
   , computeSCCs
   , freeVarsExpr
+  , freeVarsExprIn
   ) where
 
 import Prelude
@@ -15,6 +16,7 @@ import Data.Maybe (Maybe(..))
 import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
+import Mu.CoreFn.Types (ModuleName)
 import Mu.Syntax.Ast (DoStmt(..), LetBinding(..), SurfaceBinder(..), SurfaceExpr(..))
 
 type DepNode =
@@ -139,9 +141,13 @@ lookupOr fallback k m = case Map.lookup k m of
   Nothing -> fallback
   Just v -> v
 
--- | Collect free value variable references in an expression (same-module qualified or unqualified).
+-- | Collect free unqualified value variable references in an expression (for local `let`/`where` SCCs).
 freeVarsExpr :: Set String -> SurfaceExpr -> Set String
-freeVarsExpr bound = go bound
+freeVarsExpr = freeVarsExprIn Nothing
+
+-- | Collect free value variable references in an expression belonging to `mSelfMod` (or unqualified).
+freeVarsExprIn :: Maybe ModuleName -> Set String -> SurfaceExpr -> Set String
+freeVarsExprIn mSelfMod bound = go bound
   where
   go b = case _ of
     ExprInt _ _ -> Set.empty
@@ -152,8 +158,13 @@ freeVarsExpr bound = go bound
     ExprWildcard _ -> Set.empty
     ExprNegate _ e -> Set.insert "negate" (go b e)
     ExprCtor _ _ _ -> Set.empty
-    ExprVar _ _ name ->
-      if Set.member name b then Set.empty else Set.singleton name
+    ExprVar _ mMod name ->
+      case mMod of
+        Nothing ->
+          if Set.member name b then Set.empty else Set.singleton name
+        Just mn ->
+          if mSelfMod == Just mn && not (Set.member name b) then Set.singleton name
+          else Set.empty
     ExprArray _ xs ->
       foldl (\acc x -> Set.union acc (go b x)) Set.empty xs
     ExprRecord _ fs ->
@@ -180,7 +191,7 @@ freeVarsExpr bound = go bound
     ExprLet _ binds body ->
       let
         b' = foldl (\acc lb -> Set.union acc (letBindingBoundVars lb)) b binds
-        fromBinds = foldl (\acc lb -> Set.union acc (freeVarsLetBinding b' lb)) Set.empty binds
+        fromBinds = foldl (\acc lb -> Set.union acc (freeVarsLetBinding mSelfMod b' lb)) Set.empty binds
       in
         Set.union fromBinds (go b' body)
     ExprDo _ _ stmts ->
@@ -194,7 +205,7 @@ freeVarsExpr bound = go bound
           DoLet _ bs ->
             let
               b' = foldl (\acc lb -> Set.union acc (letBindingBoundVars lb)) st.b bs
-              f' = foldl (\acc lb -> Set.union acc (freeVarsLetBinding b' lb)) st.free bs
+              f' = foldl (\acc lb -> Set.union acc (freeVarsLetBinding mSelfMod b' lb)) st.free bs
             in
               { free: f', b: b' }
         )
@@ -214,7 +225,7 @@ freeVarsExpr bound = go bound
               DoLet _ bs ->
                 let
                   b' = foldl (\a lb -> Set.union a (letBindingBoundVars lb)) acc.b bs
-                  f' = foldl (\a lb -> Set.union a (freeVarsLetBinding b' lb)) acc.free bs
+                  f' = foldl (\a lb -> Set.union a (freeVarsLetBinding mSelfMod b' lb)) acc.free bs
                 in
                   { free: f', b: b' }
             )
@@ -251,13 +262,13 @@ letBindingBoundVars = case _ of
   LetVal lb -> Set.singleton lb.name
   LetPat _ pat _ -> binderVars pat
 
-freeVarsLetBinding :: Set String -> LetBinding -> Set String
-freeVarsLetBinding bound = case _ of
+freeVarsLetBinding :: Maybe ModuleName -> Set String -> LetBinding -> Set String
+freeVarsLetBinding mSelfMod bound = case _ of
   LetVal lb ->
     let b' = foldl (\acc p -> Set.union acc (binderVars p)) bound lb.params
-    in freeVarsExpr b' lb.value
+    in freeVarsExprIn mSelfMod b' lb.value
   LetPat _ _ val ->
-    freeVarsExpr bound val
+    freeVarsExprIn mSelfMod bound val
 
 binderVars :: SurfaceBinder -> Set String
 binderVars = case _ of
