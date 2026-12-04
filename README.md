@@ -2,6 +2,7 @@
   <img src="assets/mu-logo-badge.png" alt="mu logo" width="160" />
 </p>
 
+<h1 align="center">💫</h1>
 <h1 align="center">μ (mu)</h1>
 
 <p align="center">
