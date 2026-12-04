@@ -8,298 +8,274 @@ import Prelude
 import Data.Array as Array
 import Data.Either (Either(..))
 import Data.Foldable (foldl)
-import Data.Map (Map)
-import Data.Map as Map
 import Data.Maybe (Maybe(..))
 import Data.String.CodeUnits as CU
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ClassDecl, ConstructorType(..), CoreFnType(..), DataConstructor, DataDecl, Expr(..), Literal(..), Meta(..), Module, ModuleName, Qualified(..), SourceSpan)
 import Mu.FFI.Host as Host
 
-data StrChunks
-  = SCNil
-  | SCCons (Array String) StrChunks
-
-type TypeTable =
-  { ids :: Map String Int
-  , ptrIds :: Map Int Int
-  , chunks :: StrChunks
-  , cur :: Array String
-  , nextId :: Int
-  }
-
-emptyTypeTable :: TypeTable
-emptyTypeTable =
-  { ids: Map.empty
-  , ptrIds: Map.empty
-  , chunks: SCNil
-  , cur: []
-  , nextId: 0
-  }
-
-finishTableEntries :: TypeTable -> Array String
-finishTableEntries st =
-  if st.nextId == 0 then []
-  else Array.concat (rev (SCCons st.cur st.chunks) [])
-  where
-  rev cs out = case cs of
-    SCNil -> out
-    SCCons c rest -> rev rest (Array.cons c out)
-
-traverseTT :: forall a. (a -> TypeTable -> Tuple String TypeTable) -> Array a -> TypeTable -> Tuple (Array String) TypeTable
-traverseTT f xs st0 =
-  let
-    res =
-      foldl
-        (\acc x ->
-          case f x acc.st of
-            Tuple s st' ->
-              if Array.length acc.cur >= 64 then
-                { chunks: SCCons acc.cur acc.chunks, cur: [ s ], st: st' }
-              else
-                { chunks: acc.chunks, cur: Array.snoc acc.cur s, st: st' }
-        )
-        { chunks: SCNil, cur: [], st: st0 }
-        xs
-    arr =
-      if Array.null res.cur then
-        case res.chunks of
-          SCNil -> []
-          _ -> Array.concat (rev res.chunks [])
-      else
-        case res.chunks of
-          SCNil -> res.cur
-          _ -> Array.concat (rev (SCCons res.cur res.chunks) [])
-  in
-    Tuple arr res.st
-  where
-  rev cs out = case cs of
-    SCNil -> out
-    SCCons c rest -> rev rest (Array.cons c out)
-
-traverseIntTT :: forall a. (a -> TypeTable -> Tuple Int TypeTable) -> Array a -> TypeTable -> Tuple (Array String) TypeTable
-traverseIntTT f xs st0 =
-  traverseTT (\x st -> case f x st of Tuple n st' -> Tuple (show n) st') xs st0
-
-internJsonStr :: String -> TypeTable -> Tuple Int TypeTable
-internJsonStr json st =
-  case Map.lookup json st.ids of
-    Just tid -> Tuple tid st
-    Nothing ->
-      let
-        tid = st.nextId
-        ids' = Map.insert json tid st.ids
-      in
-        if Array.length st.cur >= 64 then
-          Tuple tid (st { ids = ids', chunks = SCCons st.cur st.chunks, cur = [ json ], nextId = tid + 1 })
-        else
-          Tuple tid (st { ids = ids', cur = Array.snoc st.cur json, nextId = tid + 1 })
-
--- | Intern a CoreFnType bottom-up by its canonical shallow JSON key (`Map String Int`),
--- | with an O(1) pointer-identity memo cache (`ptrIds`) for shared subtrees.
-internType :: CoreFnType -> TypeTable -> Tuple Int TypeTable
-internType ty st = case ty of
-  CFInt -> internJsonStr "{\"type\":\"Int\"}" st
-  CFNumber -> internJsonStr "{\"type\":\"Number\"}" st
-  CFString -> internJsonStr "{\"type\":\"String\"}" st
-  CFBoolean -> internJsonStr "{\"type\":\"Boolean\"}" st
-  CFChar -> internJsonStr "{\"type\":\"Char\"}" st
-  CFUnit -> internJsonStr "{\"type\":\"Unit\"}" st
-  CFAny -> internJsonStr "{\"type\":\"Any\"}" st
+-- | Intern a CoreFnType bottom-up using a per-module Go-backed TypeTableBuf
+-- | (O(1) pointer memoization + O(1) canonical JSON string deduplication).
+internType :: Host.TypeTableBuf -> CoreFnType -> Int
+internType tb ty = case ty of
+  CFInt -> Host.ttIntern tb ty "{\"type\":\"Int\"}"
+  CFNumber -> Host.ttIntern tb ty "{\"type\":\"Number\"}"
+  CFString -> Host.ttIntern tb ty "{\"type\":\"String\"}"
+  CFBoolean -> Host.ttIntern tb ty "{\"type\":\"Boolean\"}"
+  CFChar -> Host.ttIntern tb ty "{\"type\":\"Char\"}"
+  CFUnit -> Host.ttIntern tb ty "{\"type\":\"Unit\"}"
+  CFAny -> Host.ttIntern tb ty "{\"type\":\"Any\"}"
   CFTypeLevelString s ->
-    internJsonStr ("{\"type\":\"TypeLevelString\",\"value\":" <> jsonString s <> "}") st
+    Host.ttIntern tb ty ("{\"type\":\"TypeLevelString\",\"value\":" <> jsonString s <> "}")
   CFTypeVar name ->
-    internJsonStr ("{\"type\":\"TypeVar\",\"name\":" <> jsonString name <> "}") st
+    Host.ttIntern tb ty ("{\"type\":\"TypeVar\",\"name\":" <> jsonString name <> "}")
   _ ->
-    let p = Host.ptrId ty
+    let cached = Host.ttLookupPtr tb ty
     in
-      case if p /= 0 then Map.lookup p st.ptrIds else Nothing of
-        Just tid -> Tuple tid st
-        Nothing ->
-          case internCompound ty st of
-            Tuple tid st1 ->
-              if p /= 0 then Tuple tid (st1 { ptrIds = Map.insert p tid st1.ptrIds })
-              else Tuple tid st1
+      if cached >= 0 then cached
+      else internCompound tb ty
 
-internCompound :: CoreFnType -> TypeTable -> Tuple Int TypeTable
-internCompound ty st = case ty of
+internCompound :: Host.TypeTableBuf -> CoreFnType -> Int
+internCompound tb ty = case ty of
   CFArray elemTy ->
-    case internType elemTy st of
-      Tuple eid st1 ->
-        internJsonStr ("{\"type\":\"Array\",\"element\":" <> show eid <> "}") st1
+    let eid = internType tb elemTy
+    in Host.ttIntern tb ty ("{\"type\":\"Array\",\"element\":" <> show eid <> "}")
   CFAdt fqn args ->
-    case traverseIntTT internType args st of
-      Tuple argIds st1 ->
-        internJsonStr ("{\"type\":\"Adt\",\"fqn\":" <> jsonStringArray fqn <> ",\"args\":" <> jsonRawArray argIds <> "}") st1
+    let argIds = map (internType tb) args
+    in Host.ttIntern tb ty ("{\"type\":\"Adt\",\"fqn\":" <> jsonStringArray fqn <> ",\"args\":" <> jsonIntArray argIds <> "}")
   CFTypeApp ctor args ->
-    case internType ctor st of
-      Tuple cid st1 ->
-        case traverseIntTT internType args st1 of
-          Tuple argIds st2 ->
-            internJsonStr ("{\"type\":\"TypeApp\",\"constructor\":" <> show cid <> ",\"args\":" <> jsonRawArray argIds <> "}") st2
+    let
+      cid = internType tb ctor
+      argIds = map (internType tb) args
+    in
+      Host.ttIntern tb ty ("{\"type\":\"TypeApp\",\"constructor\":" <> show cid <> ",\"args\":" <> jsonIntArray argIds <> "}")
   CFFunc args ret ->
-    case traverseIntTT internType args st of
-      Tuple argIds st1 ->
-        case internType ret st1 of
-          Tuple retId st2 ->
-            internJsonStr ("{\"type\":\"Func\",\"args\":" <> jsonRawArray argIds <> ",\"ret\":" <> show retId <> "}") st2
+    let
+      argIds = map (internType tb) args
+      retId = internType tb ret
+    in
+      Host.ttIntern tb ty ("{\"type\":\"Func\",\"args\":" <> jsonIntArray argIds <> ",\"ret\":" <> show retId <> "}")
   CFRow fields mTail ->
-    case traverseTT rowFieldToJson fields st of
-      Tuple fieldsJson st1 ->
-        case mTail of
-          Nothing ->
-            internJsonStr ("{\"type\":\"Row\",\"fields\":" <> jsonRawArray fieldsJson <> ",\"tail\":null}") st1
-          Just t ->
-            case internType t st1 of
-              Tuple tid st2 ->
-                internJsonStr ("{\"type\":\"Row\",\"fields\":" <> jsonRawArray fieldsJson <> ",\"tail\":" <> show tid <> "}") st2
-    where
-    rowFieldToJson (Tuple label fty) s =
-      case internType fty s of
-        Tuple tid s1 ->
-          Tuple ("{\"label\":" <> jsonString label <> ",\"type\":" <> show tid <> "}") s1
+    let
+      fieldsJson = map (\(Tuple label fty) -> "{\"label\":" <> jsonString label <> ",\"type\":" <> show (internType tb fty) <> "}") fields
+      tailJson = case mTail of
+        Nothing -> "null"
+        Just t -> show (internType tb t)
+    in
+      Host.ttIntern tb ty ("{\"type\":\"Row\",\"fields\":" <> jsonRawArray fieldsJson <> ",\"tail\":" <> tailJson <> "}")
   CFRecord row ->
-    case internType row st of
-      Tuple rid st1 ->
-        internJsonStr ("{\"type\":\"Record\",\"row\":" <> show rid <> "}") st1
+    let rid = internType tb row
+    in Host.ttIntern tb ty ("{\"type\":\"Record\",\"row\":" <> show rid <> "}")
   CFForAll vars body ->
-    case internType body st of
-      Tuple bid st1 ->
-        internJsonStr ("{\"type\":\"ForAll\",\"vars\":" <> jsonStringArray vars <> ",\"body\":" <> show bid <> "}") st1
+    let bid = internType tb body
+    in Host.ttIntern tb ty ("{\"type\":\"ForAll\",\"vars\":" <> jsonStringArray vars <> ",\"body\":" <> show bid <> "}")
   CFConstrainedType constraints body ->
-    case traverseTT constraintToJson constraints st of
-      Tuple csJson st1 ->
-        case internType body st1 of
-          Tuple bid st2 ->
-            internJsonStr ("{\"type\":\"ConstrainedType\",\"constraints\":" <> jsonRawArray csJson <> ",\"body\":" <> show bid <> "}") st2
-  _ -> internType ty st
+    let
+      csJson = map (constraintToJson tb) constraints
+      bid = internType tb body
+    in
+      Host.ttIntern tb ty ("{\"type\":\"ConstrainedType\",\"constraints\":" <> jsonRawArray csJson <> ",\"body\":" <> show bid <> "}")
+  _ -> internType tb ty
+
+-- | Deterministically pre-intern all CoreFnTypes in canonical traversal order
+-- | via data-dependent `ttSeq` threading, ensuring bit-for-bit identical
+-- | `typeTable` indices regardless of backend/optimizer evaluation order.
+preInternModule :: Host.TypeTableBuf -> Module -> Host.TypeTableBuf
+preInternModule tb0 mod =
+  let
+    tb1 = foldl preInternBind tb0 mod.decls
+    tb2 = foldl (\tb (Tuple ann _) -> preInternAnn tb ann) tb1 mod.foreigns
+    tb3 = foldl preInternDataDecl tb2 mod.dataDecls
+    tb4 = foldl preInternClassDecl tb3 mod.classDecls
+  in
+    tb4
+
+preInternAnn :: Host.TypeTableBuf -> Ann -> Host.TypeTableBuf
+preInternAnn tb ann = case ann.typ of
+  Nothing -> tb
+  Just ty -> Host.ttSeq tb (internType tb ty)
+
+preInternBind :: Host.TypeTableBuf -> Bind -> Host.TypeTableBuf
+preInternBind tb = case _ of
+  NonRec ann _ expr -> preInternExpr (preInternAnn tb ann) expr
+  Rec binds -> foldl (\t b -> preInternExpr (preInternAnn t b.ann) b.expr) tb binds
+
+preInternExpr :: Host.TypeTableBuf -> Expr -> Host.TypeTableBuf
+preInternExpr tb0 = case _ of
+  Var ann _ -> preInternAnn tb0 ann
+  Literal ann lit ->
+    let tb1 = preInternAnn tb0 ann
+    in case lit of
+      ArrayLiteral xs -> foldl preInternExpr tb1 xs
+      ObjectLiteral fs -> foldl (\t (Tuple _ e) -> preInternExpr t e) tb1 fs
+      _ -> tb1
+  Constructor ann _ _ _ -> preInternAnn tb0 ann
+  Accessor ann _ e -> preInternExpr (preInternAnn tb0 ann) e
+  ObjectUpdate ann e _ updates ->
+    let
+      tb1 = preInternAnn tb0 ann
+      tb2 = preInternExpr tb1 e
+    in
+      foldl (\t (Tuple _ v) -> preInternExpr t v) tb2 updates
+  Abs ann _ body -> preInternExpr (preInternAnn tb0 ann) body
+  App ann fn arg ->
+    let
+      tb1 = preInternAnn tb0 ann
+      tb2 = preInternExpr tb1 fn
+    in
+      preInternExpr tb2 arg
+  TypeApp ann e ty ->
+    let
+      tb1 = preInternAnn tb0 ann
+      tb2 = preInternExpr tb1 e
+    in
+      Host.ttSeq tb2 (internType tb2 ty)
+  Case ann exprs alts ->
+    let
+      tb1 = preInternAnn tb0 ann
+      tb2 = foldl preInternExpr tb1 exprs
+    in
+      foldl preInternCaseAlt tb2 alts
+  Let ann binds body ->
+    let
+      tb1 = preInternAnn tb0 ann
+      tb2 = foldl preInternBind tb1 binds
+    in
+      preInternExpr tb2 body
+
+preInternCaseAlt :: Host.TypeTableBuf -> CaseAlternative -> Host.TypeTableBuf
+preInternCaseAlt tb0 (CaseAlternative binders res) =
+  let
+    tb1 = foldl preInternBinder tb0 binders
+  in
+    case res of
+      Left gs -> foldl (\t (Tuple g e) -> preInternExpr (preInternExpr t g) e) tb1 gs
+      Right e -> preInternExpr tb1 e
+
+preInternBinder :: Host.TypeTableBuf -> Binder -> Host.TypeTableBuf
+preInternBinder tb0 = case _ of
+  NullBinder ann -> preInternAnn tb0 ann
+  VarBinder ann _ -> preInternAnn tb0 ann
+  NamedBinder ann _ b -> preInternBinder (preInternAnn tb0 ann) b
+  ConstructorBinder ann _ _ bs -> foldl preInternBinder (preInternAnn tb0 ann) bs
+  LiteralBinder ann lit ->
+    let tb1 = preInternAnn tb0 ann
+    in case lit of
+      ArrayLiteral bs -> foldl preInternBinder tb1 bs
+      ObjectLiteral fs -> foldl (\t (Tuple _ b) -> preInternBinder t b) tb1 fs
+      _ -> tb1
+
+preInternDataDecl :: Host.TypeTableBuf -> DataDecl -> Host.TypeTableBuf
+preInternDataDecl tb0 dd =
+  foldl (\t c -> foldl (\t' fty -> Host.ttSeq t' (internType t' fty)) t c.fields) tb0 dd.constructors
+
+preInternClassDecl :: Host.TypeTableBuf -> ClassDecl -> Host.TypeTableBuf
+preInternClassDecl tb0 cd =
+  let
+    tb1 = foldl (\t (Tuple _ args) -> foldl (\t' a -> Host.ttSeq t' (internType t' a)) t args) tb0 cd.superclasses
+  in
+    foldl (\t (Tuple _ mty) -> Host.ttSeq t (internType t mty)) tb1 cd.methods
 
 -- | Serialize a full typed CoreFn module (`tcorefn`) into JSON.
 moduleToJson :: Module -> String
 moduleToJson mod =
-  case traverseTT bindToJson mod.decls emptyTypeTable of
-    Tuple declsJson st1 ->
-      case traverseTT foreignAnnToJson mod.foreigns st1 of
-        Tuple foreignAnnsJson st2 ->
-          case traverseTT importToJson mod.imports st2 of
-            Tuple importsJson st3 ->
-              case traverseTT dataDeclToJson mod.dataDecls st3 of
-                Tuple dataDeclsJson st4 ->
-                  case traverseTT classDeclToJson mod.classDecls st4 of
-                    Tuple classDeclsJson st5 ->
-                      let
-                        typeTableEntries = finishTableEntries st5
-                        foreignNames = map (\(Tuple _ name) -> jsonString name) mod.foreigns
-                        reExportsEntries =
-                          map
-                            (\(Tuple mn idents) ->
-                              jsonString (Host.joinStrings "." mn) <> ":" <> jsonStringArray idents
-                            )
-                            mod.reExports
-                      in
-                        "{\"builtWith\":" <> jsonString mod.builtWith
-                          <> ",\"classDecls\":" <> jsonRawArray classDeclsJson
-                          <> ",\"comments\":[]"
-                          <> ",\"dataDecls\":" <> jsonRawArray dataDeclsJson
-                          <> ",\"decls\":" <> jsonRawArray declsJson
-                          <> ",\"exports\":" <> jsonStringArray mod.exports
-                          <> ",\"foreign\":" <> jsonRawArray foreignNames
-                          <> ",\"foreignAnnotations\":{" <> Host.joinStrings "," foreignAnnsJson <> "}"
-                          <> ",\"imports\":" <> jsonRawArray importsJson
-                          <> ",\"moduleName\":" <> jsonStringArray mod.moduleName
-                          <> ",\"modulePath\":" <> jsonString mod.modulePath
-                          <> ",\"reExports\":{" <> Host.joinStrings "," reExportsEntries <> "}"
-                          <> ",\"sourceSpan\":" <> sourceSpanToJson mod.sourceSpan
-                          <> ",\"typeTable\":" <> jsonRawArray typeTableEntries
-                          <> "}"
+  let
+    tb = preInternModule (Host.newTypeTable 64) mod
+    declsJson = map (bindToJson tb) mod.decls
+    foreignAnnsJson = map (foreignAnnToJson tb) mod.foreigns
+    importsJson = map (importToJson tb) mod.imports
+    dataDeclsJson = map (dataDeclToJson tb) mod.dataDecls
+    classDeclsJson = map (classDeclToJson tb) mod.classDecls
+    foreignNames = map (\(Tuple _ name) -> jsonString name) mod.foreigns
+    reExportsEntries =
+      map
+        (\(Tuple mn idents) ->
+          jsonString (Host.joinStrings "." mn) <> ":" <> jsonStringArray idents
+        )
+        mod.reExports
+    -- Evaluate all section JSONs before finalizing typeTable so all types are interned first!
+    bodyPrefix =
+      "{\"builtWith\":" <> jsonString mod.builtWith
+        <> ",\"classDecls\":" <> jsonRawArray classDeclsJson
+        <> ",\"comments\":[]"
+        <> ",\"dataDecls\":" <> jsonRawArray dataDeclsJson
+        <> ",\"decls\":" <> jsonRawArray declsJson
+        <> ",\"exports\":" <> jsonStringArray mod.exports
+        <> ",\"foreign\":" <> jsonRawArray foreignNames
+        <> ",\"foreignAnnotations\":{" <> Host.joinStrings "," foreignAnnsJson <> "}"
+        <> ",\"imports\":" <> jsonRawArray importsJson
+        <> ",\"moduleName\":" <> jsonStringArray mod.moduleName
+        <> ",\"modulePath\":" <> jsonString mod.modulePath
+        <> ",\"reExports\":{" <> Host.joinStrings "," reExportsEntries <> "}"
+        <> ",\"sourceSpan\":" <> sourceSpanToJson mod.sourceSpan
+        <> ",\"typeTable\":"
+  in
+    bodyPrefix <> Host.ttEntriesJson tb <> "}"
 
-foreignAnnToJson :: Tuple Ann String -> TypeTable -> Tuple String TypeTable
-foreignAnnToJson (Tuple ann ident) st =
-  case annToJson ann st of
-    Tuple annJson st1 -> Tuple (jsonString ident <> ":" <> annJson) st1
+foreignAnnToJson :: Host.TypeTableBuf -> Tuple Ann String -> String
+foreignAnnToJson tb (Tuple ann ident) =
+  jsonString ident <> ":" <> annToJson tb ann
 
-importToJson :: Tuple Ann ModuleName -> TypeTable -> Tuple String TypeTable
-importToJson (Tuple ann mn) st =
-  case annToJson ann st of
-    Tuple annJson st1 ->
-      Tuple ("{\"annotation\":" <> annJson <> ",\"moduleName\":" <> jsonStringArray mn <> "}") st1
+importToJson :: Host.TypeTableBuf -> Tuple Ann ModuleName -> String
+importToJson tb (Tuple ann mn) =
+  "{\"annotation\":" <> annToJson tb ann <> ",\"moduleName\":" <> jsonStringArray mn <> "}"
 
-dataDeclToJson :: DataDecl -> TypeTable -> Tuple String TypeTable
-dataDeclToJson decl st =
-  case traverseTT dataConstructorToJson decl.constructors st of
-    Tuple ctorsJson st1 ->
-      let
-        nameStr = jsonString decl.name
-        varsStr = jsonStringArray decl.typeVars
-      in
-        Tuple
-          ("{\"name\":" <> nameStr
-            <> ",\"typeName\":" <> nameStr
-            <> ",\"vars\":" <> varsStr
-            <> ",\"typeVars\":" <> varsStr
-            <> ",\"constructors\":" <> jsonRawArray ctorsJson
-            <> "}"
-          )
-          st1
+dataDeclToJson :: Host.TypeTableBuf -> DataDecl -> String
+dataDeclToJson tb decl =
+  let
+    ctorsJson = map (dataConstructorToJson tb) decl.constructors
+    nameStr = jsonString decl.name
+    varsStr = jsonStringArray decl.typeVars
+  in
+    "{\"name\":" <> nameStr
+      <> ",\"typeName\":" <> nameStr
+      <> ",\"vars\":" <> varsStr
+      <> ",\"typeVars\":" <> varsStr
+      <> ",\"constructors\":" <> jsonRawArray ctorsJson
+      <> "}"
 
-dataConstructorToJson :: DataConstructor -> TypeTable -> Tuple String TypeTable
-dataConstructorToJson ctor st =
-  case traverseIntTT internType ctor.fields st of
-    Tuple fieldIds st1 ->
-      let
-        nameStr = jsonString ctor.name
-        arr = jsonRawArray fieldIds
-      in
-        Tuple
-          ("{\"name\":" <> nameStr
-            <> ",\"constructorName\":" <> nameStr
-            <> ",\"fields\":" <> arr
-            <> ",\"fieldTypes\":" <> arr
-            <> "}"
-          )
-          st1
+dataConstructorToJson :: Host.TypeTableBuf -> DataConstructor -> String
+dataConstructorToJson tb ctor =
+  let
+    fieldIds = map (internType tb) ctor.fields
+    nameStr = jsonString ctor.name
+    arr = jsonIntArray fieldIds
+  in
+    "{\"name\":" <> nameStr
+      <> ",\"constructorName\":" <> nameStr
+      <> ",\"fields\":" <> arr
+      <> ",\"fieldTypes\":" <> arr
+      <> "}"
 
-classDeclToJson :: ClassDecl -> TypeTable -> Tuple String TypeTable
-classDeclToJson cls st =
-  case traverseTT constraintToJson cls.superclasses st of
-    Tuple supersJson st1 ->
-      case traverseTT methodToJson cls.methods st1 of
-        Tuple methodsJson st2 ->
-          Tuple
-            ("{\"name\":" <> jsonString cls.name
-              <> ",\"vars\":" <> jsonStringArray cls.typeVars
-              <> ",\"superclasses\":" <> jsonRawArray supersJson
-              <> ",\"methods\":" <> jsonRawArray methodsJson
-              <> "}"
-            )
-            st2
-  where
-  methodToJson (Tuple name ty) s =
-    case internType ty s of
-      Tuple tid s1 ->
-        Tuple ("{\"name\":" <> jsonString name <> ",\"type\":" <> show tid <> "}") s1
+classDeclToJson :: Host.TypeTableBuf -> ClassDecl -> String
+classDeclToJson tb cls =
+  let
+    supersJson = map (constraintToJson tb) cls.superclasses
+    methodsJson = map (\(Tuple name ty) -> "{\"name\":" <> jsonString name <> ",\"type\":" <> show (internType tb ty) <> "}") cls.methods
+  in
+    "{\"name\":" <> jsonString cls.name
+      <> ",\"vars\":" <> jsonStringArray cls.typeVars
+      <> ",\"superclasses\":" <> jsonRawArray supersJson
+      <> ",\"methods\":" <> jsonRawArray methodsJson
+      <> "}"
 
-constraintToJson :: Tuple (Array String) (Array CoreFnType) -> TypeTable -> Tuple String TypeTable
-constraintToJson (Tuple fqn args) st =
-  case traverseIntTT internType args st of
-    Tuple argIds st1 ->
-      Tuple ("{\"fqn\":" <> jsonStringArray fqn <> ",\"args\":" <> jsonRawArray argIds <> "}") st1
+constraintToJson :: Host.TypeTableBuf -> Tuple (Array String) (Array CoreFnType) -> String
+constraintToJson tb (Tuple fqn args) =
+  let argIds = map (internType tb) args
+  in "{\"fqn\":" <> jsonStringArray fqn <> ",\"args\":" <> jsonIntArray argIds <> "}"
 
-annToJson :: Ann -> TypeTable -> Tuple String TypeTable
-annToJson ann st =
+annToJson :: Host.TypeTableBuf -> Ann -> String
+annToJson tb ann =
   let
     metaStr = case ann.meta of
       Nothing -> "null"
       Just m -> metaToJson m
     spStr = sourceSpanToJson ann.sourceSpan
+    tyStr = case ann.typ of
+      Nothing -> "null"
+      Just ty -> show (internType tb ty)
   in
-    case ann.typ of
-      Nothing ->
-        Tuple ("{\"meta\":" <> metaStr <> ",\"sourceSpan\":" <> spStr <> ",\"type\":null}") st
-      Just ty ->
-        case internType ty st of
-          Tuple tid st1 ->
-            Tuple ("{\"meta\":" <> metaStr <> ",\"sourceSpan\":" <> spStr <> ",\"type\":" <> show tid <> "}") st1
+    "{\"meta\":" <> metaStr <> ",\"sourceSpan\":" <> spStr <> ",\"type\":" <> tyStr <> "}"
 
 metaToJson :: Meta -> String
 metaToJson = case _ of
@@ -328,228 +304,191 @@ qualifiedToJson (Qualified mMod ident) = case mMod of
   Just mn ->
     "{\"identifier\":" <> jsonString ident <> ",\"moduleName\":" <> jsonStringArray mn <> "}"
 
-bindToJson :: Bind -> TypeTable -> Tuple String TypeTable
-bindToJson bind st = case bind of
+bindToJson :: Host.TypeTableBuf -> Bind -> String
+bindToJson tb = case _ of
   NonRec ann ident expr ->
-    case annToJson ann st of
-      Tuple annJson st1 ->
-        case exprToJson expr st1 of
-          Tuple exprJson st2 ->
-            Tuple
-              ("{\"annotation\":" <> annJson
-                <> ",\"bindType\":\"NonRec\",\"expression\":" <> exprJson
-                <> ",\"identifier\":" <> jsonString ident
-                <> "}"
-              )
-              st2
+    let
+      annJson = annToJson tb ann
+      exprJson = exprToJson tb expr
+    in
+      "{\"annotation\":" <> annJson
+        <> ",\"bindType\":\"NonRec\",\"expression\":" <> exprJson
+        <> ",\"identifier\":" <> jsonString ident
+        <> "}"
   Rec binds ->
-    case traverseTT recItem binds st of
-      Tuple bsJson st1 ->
-        Tuple ("{\"bindType\":\"Rec\",\"binds\":" <> jsonRawArray bsJson <> "}") st1
-    where
-    recItem b s =
-      case annToJson b.ann s of
-        Tuple annJson s1 ->
-          case exprToJson b.expr s1 of
-            Tuple exprJson s2 ->
-              Tuple
-                ("{\"annotation\":" <> annJson
-                  <> ",\"expression\":" <> exprJson
-                  <> ",\"identifier\":" <> jsonString b.ident
-                  <> "}"
-                )
-                s2
-
-literalToJson :: forall a. (a -> TypeTable -> Tuple String TypeTable) -> Literal a -> TypeTable -> Tuple String TypeTable
-literalToJson f lit st = case lit of
-  IntLiteral n ->
-    Tuple ("{\"literalType\":\"IntLiteral\",\"value\":" <> show n <> "}") st
-  NumberLiteral n ->
-    Tuple ("{\"literalType\":\"NumberLiteral\",\"value\":" <> show n <> "}") st
-  StringLiteral s ->
-    Tuple ("{\"literalType\":\"StringLiteral\",\"value\":" <> jsonString s <> "}") st
-  CharLiteral c ->
-    Tuple ("{\"literalType\":\"CharLiteral\",\"value\":" <> jsonString (CU.singleton c) <> "}") st
-  BooleanLiteral b ->
-    Tuple (if b then "{\"literalType\":\"BooleanLiteral\",\"value\":true}" else "{\"literalType\":\"BooleanLiteral\",\"value\":false}") st
-  ArrayLiteral xs ->
-    case traverseTT f xs st of
-      Tuple xsJson st1 ->
-        Tuple ("{\"literalType\":\"ArrayLiteral\",\"value\":" <> jsonRawArray xsJson <> "}") st1
-  ObjectLiteral fs ->
-    case traverseTT pairJson fs st of
-      Tuple fsJson st1 ->
-        Tuple ("{\"literalType\":\"ObjectLiteral\",\"value\":" <> jsonRawArray fsJson <> "}") st1
-    where
-    pairJson (Tuple k v) s =
-      case f v s of
-        Tuple vJson s1 -> Tuple ("[" <> jsonString k <> "," <> vJson <> "]") s1
-
-exprToJson :: Expr -> TypeTable -> Tuple String TypeTable
-exprToJson expr st = case expr of
-  Var ann q ->
-    case annToJson ann st of
-      Tuple annJson st1 ->
-        Tuple ("{\"annotation\":" <> annJson <> ",\"type\":\"Var\",\"value\":" <> qualifiedToJson q <> "}") st1
-  Literal ann lit ->
-    case annToJson ann st of
-      Tuple annJson st1 ->
-        case literalToJson exprToJson lit st1 of
-          Tuple litJson st2 ->
-            Tuple ("{\"annotation\":" <> annJson <> ",\"type\":\"Literal\",\"value\":" <> litJson <> "}") st2
-  Constructor ann typeName ctorName fields ->
-    case annToJson ann st of
-      Tuple annJson st1 ->
-        let
-          fs = jsonStringArray fields
-          cnStr = jsonString ctorName
-        in
-          Tuple
-            ("{\"annotation\":" <> annJson
-              <> ",\"constructorName\":" <> cnStr
-              <> ",\"fieldNames\":" <> fs
-              <> ",\"fields\":" <> fs
-              <> ",\"name\":" <> cnStr
-              <> ",\"type\":\"Constructor\",\"typeName\":" <> jsonString typeName
-              <> "}"
-            )
-            st1
-  Accessor ann field e ->
-    case annToJson ann st of
-      Tuple annJson st1 ->
-        case exprToJson e st1 of
-          Tuple exprJson st2 ->
-            Tuple ("{\"annotation\":" <> annJson <> ",\"expression\":" <> exprJson <> ",\"fieldName\":" <> jsonString field <> ",\"type\":\"Accessor\"}") st2
-  ObjectUpdate ann e mCopy updates ->
-    case annToJson ann st of
-      Tuple annJson st1 ->
-        case exprToJson e st1 of
-          Tuple exprJson st2 ->
-            case traverseTT (\(Tuple k v) s -> case exprToJson v s of Tuple vj s1 -> Tuple ("[" <> jsonString k <> "," <> vj <> "]") s1) updates st2 of
-              Tuple updatesJson st3 ->
-                let
-                  copyStr = case mCopy of
-                    Nothing -> "null"
-                    Just ks -> jsonStringArray ks
-                in
-                  Tuple
-                    ("{\"annotation\":" <> annJson
-                      <> ",\"copy\":" <> copyStr
-                      <> ",\"expression\":" <> exprJson
-                      <> ",\"type\":\"ObjectUpdate\",\"updates\":" <> jsonRawArray updatesJson
-                      <> "}"
-                    )
-                    st3
-  Abs ann arg body ->
-    case annToJson ann st of
-      Tuple annJson st1 ->
-        case exprToJson body st1 of
-          Tuple bodyJson st2 ->
-            Tuple ("{\"annotation\":" <> annJson <> ",\"argument\":" <> jsonString arg <> ",\"body\":" <> bodyJson <> ",\"type\":\"Abs\"}") st2
-  App ann fn arg ->
-    case annToJson ann st of
-      Tuple annJson st1 ->
-        case exprToJson fn st1 of
-          Tuple fnJson st2 ->
-            case exprToJson arg st2 of
-              Tuple argJson st3 ->
-                Tuple ("{\"abstraction\":" <> fnJson <> ",\"annotation\":" <> annJson <> ",\"argument\":" <> argJson <> ",\"type\":\"App\"}") st3
-  TypeApp ann e ty ->
-    case annToJson ann st of
-      Tuple annJson st1 ->
-        case exprToJson e st1 of
-          Tuple exprJson st2 ->
-            case internType ty st2 of
-              Tuple tid st3 ->
-                Tuple ("{\"annotation\":" <> annJson <> ",\"expression\":" <> exprJson <> ",\"type\":\"TypeApp\",\"typeArgument\":" <> show tid <> "}") st3
-  Case ann exprs alts ->
-    case annToJson ann st of
-      Tuple annJson st1 ->
-        case traverseTT exprToJson exprs st1 of
-          Tuple exprsJson st2 ->
-            case traverseTT caseAlternativeToJson alts st2 of
-              Tuple altsJson st3 ->
-                Tuple
-                  ("{\"annotation\":" <> annJson
-                    <> ",\"caseAlternatives\":" <> jsonRawArray altsJson
-                    <> ",\"caseExpressions\":" <> jsonRawArray exprsJson
-                    <> ",\"type\":\"Case\"}"
-                  )
-                  st3
-  Let ann binds body ->
-    case annToJson ann st of
-      Tuple annJson st1 ->
-        case traverseTT bindToJson binds st1 of
-          Tuple bindsJson st2 ->
-            case exprToJson body st2 of
-              Tuple bodyJson st3 ->
-                Tuple
-                  ("{\"annotation\":" <> annJson
-                    <> ",\"binds\":" <> jsonRawArray bindsJson
-                    <> ",\"expression\":" <> bodyJson
-                    <> ",\"type\":\"Let\"}"
-                  )
-                  st3
-
-caseAlternativeToJson :: CaseAlternative -> TypeTable -> Tuple String TypeTable
-caseAlternativeToJson (CaseAlternative binders result) st =
-  case traverseTT binderToJson binders st of
-    Tuple bindersJson st1 ->
-      case result of
-        Left guards ->
-          case traverseTT guardToJson guards st1 of
-            Tuple gsJson st2 ->
-              Tuple ("{\"binders\":" <> jsonRawArray bindersJson <> ",\"expressions\":" <> jsonRawArray gsJson <> ",\"isGuarded\":true}") st2
-          where
-          guardToJson (Tuple g e) s =
-            case exprToJson g s of
-              Tuple gJson s1 ->
-                case exprToJson e s1 of
-                  Tuple eJson s2 ->
-                    Tuple ("{\"expression\":" <> eJson <> ",\"guard\":" <> gJson <> "}") s2
-        Right e ->
-          case exprToJson e st1 of
-            Tuple eJson st2 ->
-              Tuple ("{\"binders\":" <> jsonRawArray bindersJson <> ",\"expression\":" <> eJson <> ",\"isGuarded\":false}") st2
-
-binderToJson :: Binder -> TypeTable -> Tuple String TypeTable
-binderToJson binder st = case binder of
-  NullBinder ann ->
-    case annToJson ann st of
-      Tuple annJson st1 ->
-        Tuple ("{\"annotation\":" <> annJson <> ",\"binderType\":\"NullBinder\"}") st1
-  VarBinder ann ident ->
-    case annToJson ann st of
-      Tuple annJson st1 ->
-        Tuple ("{\"annotation\":" <> annJson <> ",\"binderType\":\"VarBinder\",\"identifier\":" <> jsonString ident <> "}") st1
-  LiteralBinder ann lit ->
-    case annToJson ann st of
-      Tuple annJson st1 ->
-        case literalToJson binderToJson lit st1 of
-          Tuple litJson st2 ->
-            Tuple ("{\"annotation\":" <> annJson <> ",\"binderType\":\"LiteralBinder\",\"literal\":" <> litJson <> "}") st2
-  ConstructorBinder ann typeName ctorName binders ->
-    case annToJson ann st of
-      Tuple annJson st1 ->
-        case traverseTT binderToJson binders st1 of
-          Tuple bsJson st2 ->
-            let cq = qualifiedToJson ctorName
+    let
+      bsJson =
+        map
+          (\b ->
+            let
+              annJson = annToJson tb b.ann
+              exprJson = exprToJson tb b.expr
             in
-              Tuple
-                ("{\"annotation\":" <> annJson
-                  <> ",\"binderType\":\"ConstructorBinder\",\"binders\":" <> jsonRawArray bsJson
-                  <> ",\"constructorName\":" <> cq
-                  <> ",\"name\":" <> cq
-                  <> ",\"typeName\":" <> qualifiedToJson typeName
-                  <> "}"
-                )
-                st2
+              "{\"annotation\":" <> annJson
+                <> ",\"expression\":" <> exprJson
+                <> ",\"identifier\":" <> jsonString b.ident
+                <> "}"
+          )
+          binds
+    in
+      "{\"bindType\":\"Rec\",\"binds\":" <> jsonRawArray bsJson <> "}"
+
+literalToJson :: forall a. (a -> String) -> Literal a -> String
+literalToJson f = case _ of
+  IntLiteral n ->
+    "{\"literalType\":\"IntLiteral\",\"value\":" <> show n <> "}"
+  NumberLiteral n ->
+    "{\"literalType\":\"NumberLiteral\",\"value\":" <> show n <> "}"
+  StringLiteral s ->
+    "{\"literalType\":\"StringLiteral\",\"value\":" <> jsonString s <> "}"
+  CharLiteral c ->
+    "{\"literalType\":\"CharLiteral\",\"value\":" <> jsonString (CU.singleton c) <> "}"
+  BooleanLiteral b ->
+    if b then "{\"literalType\":\"BooleanLiteral\",\"value\":true}"
+    else "{\"literalType\":\"BooleanLiteral\",\"value\":false}"
+  ArrayLiteral xs ->
+    "{\"literalType\":\"ArrayLiteral\",\"value\":" <> jsonRawArray (map f xs) <> "}"
+  ObjectLiteral fs ->
+    let fsJson = map (\(Tuple k v) -> "[" <> jsonString k <> "," <> f v <> "]") fs
+    in "{\"literalType\":\"ObjectLiteral\",\"value\":" <> jsonRawArray fsJson <> "}"
+
+exprToJson :: Host.TypeTableBuf -> Expr -> String
+exprToJson tb = case _ of
+  Var ann q ->
+    "{\"annotation\":" <> annToJson tb ann <> ",\"type\":\"Var\",\"value\":" <> qualifiedToJson q <> "}"
+  Literal ann lit ->
+    let
+      annJson = annToJson tb ann
+      litJson = literalToJson (exprToJson tb) lit
+    in
+      "{\"annotation\":" <> annJson <> ",\"type\":\"Literal\",\"value\":" <> litJson <> "}"
+  Constructor ann typeName ctorName fields ->
+    let
+      annJson = annToJson tb ann
+      fs = jsonStringArray fields
+      cnStr = jsonString ctorName
+    in
+      "{\"annotation\":" <> annJson
+        <> ",\"constructorName\":" <> cnStr
+        <> ",\"fieldNames\":" <> fs
+        <> ",\"fields\":" <> fs
+        <> ",\"name\":" <> cnStr
+        <> ",\"type\":\"Constructor\",\"typeName\":" <> jsonString typeName
+        <> "}"
+  Accessor ann field e ->
+    let
+      annJson = annToJson tb ann
+      exprJson = exprToJson tb e
+    in
+      "{\"annotation\":" <> annJson <> ",\"expression\":" <> exprJson <> ",\"fieldName\":" <> jsonString field <> ",\"type\":\"Accessor\"}"
+  ObjectUpdate ann e mCopy updates ->
+    let
+      annJson = annToJson tb ann
+      exprJson = exprToJson tb e
+      updatesJson = map (\(Tuple k v) -> "[" <> jsonString k <> "," <> exprToJson tb v <> "]") updates
+      copyStr = case mCopy of
+        Nothing -> "null"
+        Just ks -> jsonStringArray ks
+    in
+      "{\"annotation\":" <> annJson
+        <> ",\"copy\":" <> copyStr
+        <> ",\"expression\":" <> exprJson
+        <> ",\"type\":\"ObjectUpdate\",\"updates\":" <> jsonRawArray updatesJson
+        <> "}"
+  Abs ann arg body ->
+    let
+      annJson = annToJson tb ann
+      bodyJson = exprToJson tb body
+    in
+      "{\"annotation\":" <> annJson <> ",\"argument\":" <> jsonString arg <> ",\"body\":" <> bodyJson <> ",\"type\":\"Abs\"}"
+  App ann fn arg ->
+    let
+      annJson = annToJson tb ann
+      fnJson = exprToJson tb fn
+      argJson = exprToJson tb arg
+    in
+      "{\"abstraction\":" <> fnJson <> ",\"annotation\":" <> annJson <> ",\"argument\":" <> argJson <> ",\"type\":\"App\"}"
+  TypeApp ann e ty ->
+    let
+      annJson = annToJson tb ann
+      exprJson = exprToJson tb e
+      tid = internType tb ty
+    in
+      "{\"annotation\":" <> annJson <> ",\"expression\":" <> exprJson <> ",\"type\":\"TypeApp\",\"typeArgument\":" <> show tid <> "}"
+  Case ann exprs alts ->
+    let
+      annJson = annToJson tb ann
+      exprsJson = map (exprToJson tb) exprs
+      altsJson = map (caseAlternativeToJson tb) alts
+    in
+      "{\"annotation\":" <> annJson
+        <> ",\"caseAlternatives\":" <> jsonRawArray altsJson
+        <> ",\"caseExpressions\":" <> jsonRawArray exprsJson
+        <> ",\"type\":\"Case\"}"
+  Let ann binds body ->
+    let
+      annJson = annToJson tb ann
+      bindsJson = map (bindToJson tb) binds
+      bodyJson = exprToJson tb body
+    in
+      "{\"annotation\":" <> annJson
+        <> ",\"binds\":" <> jsonRawArray bindsJson
+        <> ",\"expression\":" <> bodyJson
+        <> ",\"type\":\"Let\"}"
+
+caseAlternativeToJson :: Host.TypeTableBuf -> CaseAlternative -> String
+caseAlternativeToJson tb (CaseAlternative binders result) =
+  let bindersJson = map (binderToJson tb) binders
+  in
+    case result of
+      Left guards ->
+        let
+          gsJson =
+            map
+              (\(Tuple g e) ->
+                let
+                  gJson = exprToJson tb g
+                  eJson = exprToJson tb e
+                in
+                  "{\"expression\":" <> eJson <> ",\"guard\":" <> gJson <> "}"
+              )
+              guards
+        in
+          "{\"binders\":" <> jsonRawArray bindersJson <> ",\"expressions\":" <> jsonRawArray gsJson <> ",\"isGuarded\":true}"
+      Right e ->
+        let eJson = exprToJson tb e
+        in "{\"binders\":" <> jsonRawArray bindersJson <> ",\"expression\":" <> eJson <> ",\"isGuarded\":false}"
+
+binderToJson :: Host.TypeTableBuf -> Binder -> String
+binderToJson tb = case _ of
+  NullBinder ann ->
+    "{\"annotation\":" <> annToJson tb ann <> ",\"binderType\":\"NullBinder\"}"
+  VarBinder ann ident ->
+    "{\"annotation\":" <> annToJson tb ann <> ",\"binderType\":\"VarBinder\",\"identifier\":" <> jsonString ident <> "}"
+  LiteralBinder ann lit ->
+    let
+      annJson = annToJson tb ann
+      litJson = literalToJson (binderToJson tb) lit
+    in
+      "{\"annotation\":" <> annJson <> ",\"binderType\":\"LiteralBinder\",\"literal\":" <> litJson <> "}"
+  ConstructorBinder ann typeName ctorName binders ->
+    let
+      annJson = annToJson tb ann
+      bsJson = map (binderToJson tb) binders
+      cq = qualifiedToJson ctorName
+    in
+      "{\"annotation\":" <> annJson
+        <> ",\"binderType\":\"ConstructorBinder\",\"binders\":" <> jsonRawArray bsJson
+        <> ",\"constructorName\":" <> cq
+        <> ",\"name\":" <> cq
+        <> ",\"typeName\":" <> qualifiedToJson typeName
+        <> "}"
   NamedBinder ann ident b ->
-    case annToJson ann st of
-      Tuple annJson st1 ->
-        case binderToJson b st1 of
-          Tuple bJson st2 ->
-            Tuple ("{\"annotation\":" <> annJson <> ",\"binder\":" <> bJson <> ",\"binderType\":\"NamedBinder\",\"identifier\":" <> jsonString ident <> "}") st2
+    let
+      annJson = annToJson tb ann
+      bJson = binderToJson tb b
+    in
+      "{\"annotation\":" <> annJson <> ",\"binder\":" <> bJson <> ",\"binderType\":\"NamedBinder\",\"identifier\":" <> jsonString ident <> "}"
 
 -- | Pure JSON primitives.
 
@@ -557,6 +496,11 @@ jsonRawArray :: Array String -> String
 jsonRawArray xs =
   if Array.null xs then "[]"
   else "[" <> Host.joinStrings "," xs <> "]"
+
+jsonIntArray :: Array Int -> String
+jsonIntArray xs =
+  if Array.null xs then "[]"
+  else "[" <> Host.joinInts "," xs <> "]"
 
 jsonStringArray :: Array String -> String
 jsonStringArray xs =

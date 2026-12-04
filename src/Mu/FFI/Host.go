@@ -808,6 +808,82 @@ func ExpandGlobs(patterns []string) []string {
 	return out
 }
 
-func PtrId(v gopurs_runtime.Value) int64 {
-	return int64(uintptr(v.UnsafePtr))
+func JoinInts(sep string, xs []int64) string {
+	n := len(xs)
+	if n == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.Grow(n * 4)
+	sb.WriteString(strconv.FormatInt(xs[0], 10))
+	for i := 1; i < n; i++ {
+		sb.WriteString(sep)
+		sb.WriteString(strconv.FormatInt(xs[i], 10))
+	}
+	return sb.String()
+}
+
+type TypeTableBuf struct {
+	byJson map[string]int64
+	byPtr  map[uintptr]int64
+	items  []string
+}
+
+func NewTypeTable(capHint int64) *TypeTableBuf {
+	if capHint < 16 {
+		capHint = 16
+	}
+	return &TypeTableBuf{
+		byJson: make(map[string]int64, capHint),
+		byPtr:  make(map[uintptr]int64, capHint),
+		items:  make([]string, 0, capHint),
+	}
+}
+
+func TtLookupPtr(tb *TypeTableBuf, v gopurs_runtime.Value) int64 {
+	if v.UnsafePtr == nil {
+		return -1
+	}
+	if id, ok := tb.byPtr[uintptr(v.UnsafePtr)]; ok {
+		return id
+	}
+	return -1
+}
+
+func TtIntern(tb *TypeTableBuf, v gopurs_runtime.Value, json string) int64 {
+	id, ok := tb.byJson[json]
+	if !ok {
+		id = int64(len(tb.items))
+		tb.byJson[json] = id
+		tb.items = append(tb.items, json)
+	}
+	if v.UnsafePtr != nil {
+		tb.byPtr[uintptr(v.UnsafePtr)] = id
+	}
+	return id
+}
+
+func TtSeq(tb *TypeTableBuf, _ int64) *TypeTableBuf {
+	return tb
+}
+
+func TtEntriesJson(tb *TypeTableBuf) string {
+	if len(tb.items) == 0 {
+		return "[]"
+	}
+	var sb strings.Builder
+	total := 2 + len(tb.items) - 1
+	for _, s := range tb.items {
+		total += len(s)
+	}
+	sb.Grow(total)
+	sb.WriteByte('[')
+	for i, s := range tb.items {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(s)
+	}
+	sb.WriteByte(']')
+	return sb.String()
 }

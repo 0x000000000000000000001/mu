@@ -1,0 +1,1036 @@
+module Mu.CoreFn.Optimize
+  ( optimizeCoreFnDecls
+  ) where
+
+import Prelude
+
+import Data.Array as Array
+import Data.Char as Char
+import Data.Either (Either(..))
+import Data.Foldable (foldl)
+import Data.Map (Map)
+import Data.Map as Map
+import Data.Maybe (Maybe(..))
+import Data.Set (Set)
+import Data.Set as Set
+import Data.String.CodeUnits as SCU
+import Data.Tuple (Tuple(..))
+import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ConstructorType(..), CoreFnType(..), Expr(..), Literal(..), Meta(..), ModuleName, Qualified(..), emptySpan)
+import Mu.FFI.Host as Host
+
+-- | CoreFn optimization pass matching PureScript's CoreFn.Optimizer + CoreFn.CSE:
+-- | 1. Eliminate `Data.Function.apply` ($) and `Data.Function.applyFlipped` (#).
+-- | 2. Inline single-use / dead `$dict_N` bindings emitted by DictCache so only
+-- |    genuinely shared dicts remain top-level before CSE.
+-- | 3. Float `IsSyntheticApp` dictionary applications to their minimal enclosing
+-- |    binding scope (top-level or directly under the dict-binding `Abs`),
+-- |    deduplicating repeated applications and reinlining single-use non-plural ones.
+optimizeCoreFnDecls :: ModuleName -> Array Bind -> Array Bind
+optimizeCoreFnDecls modName decls =
+  let
+    applied = map optBindApply decls
+    inlined = inlineSingleUseDicts modName applied
+  in
+    optimizeCSE modName inlined
+
+--------------------------------------------------------------------------------
+-- 1. Data.Function.apply / applyFlipped elimination
+--------------------------------------------------------------------------------
+
+optBindApply :: Bind -> Bind
+optBindApply = case _ of
+  NonRec ann ident expr -> NonRec ann ident (optExprApply expr)
+  Rec binds -> Rec (map (\b -> b { expr = optExprApply b.expr }) binds)
+
+optExprApply :: Expr -> Expr
+optExprApply = case _ of
+  Var ann q -> Var ann q
+  Constructor ann tn cn fields -> Constructor ann tn cn fields
+  Literal ann lit -> Literal ann (optLitApply lit)
+  Accessor ann field e -> Accessor ann field (optExprApply e)
+  ObjectUpdate ann e copy fields ->
+    ObjectUpdate ann (optExprApply e) copy (map (\(Tuple k v) -> Tuple k (optExprApply v)) fields)
+  Abs ann arg body -> Abs ann arg (optExprApply body)
+  TypeApp ann e ty -> TypeApp ann (optExprApply e) ty
+  Case ann scrs alts -> Case ann (map optExprApply scrs) (map optAltApply alts)
+  Let ann binds body -> Let ann (map optBindApply binds) (optExprApply body)
+  App ann fn arg ->
+    let
+      fn' = optExprApply fn
+      arg' = optExprApply arg
+    in
+      case fn' of
+        App _ innerFn x ->
+          case stripTypeApps innerFn of
+            Var _ (Qualified (Just [ "Data", "Function" ]) "apply") ->
+              App ann x arg'
+            Var _ (Qualified (Just [ "Data", "Function" ]) "applyFlipped") ->
+              App ann arg' x
+            _ -> App ann fn' arg'
+        _ -> App ann fn' arg'
+
+optLitApply :: Literal Expr -> Literal Expr
+optLitApply = case _ of
+  ArrayLiteral xs -> ArrayLiteral (map optExprApply xs)
+  ObjectLiteral fs -> ObjectLiteral (map (\(Tuple k v) -> Tuple k (optExprApply v)) fs)
+  other -> other
+
+optAltApply :: CaseAlternative -> CaseAlternative
+optAltApply (CaseAlternative binders rhs) =
+  CaseAlternative binders case rhs of
+    Right body -> Right (optExprApply body)
+    Left guards -> Left (map (\(Tuple g b) -> Tuple (optExprApply g) (optExprApply b)) guards)
+
+stripTypeApps :: Expr -> Expr
+stripTypeApps = case _ of
+  TypeApp _ e _ -> stripTypeApps e
+  other -> other
+
+--------------------------------------------------------------------------------
+-- 2. Inline single-use / dead `$dict_N` top-level bindings before CSE
+--------------------------------------------------------------------------------
+
+isDictIdent :: String -> Boolean
+isDictIdent s = SCU.length s >= 6 && SCU.take 6 s == "$dict_"
+
+inlineSingleUseDicts :: ModuleName -> Array Bind -> Array Bind
+inlineSingleUseDicts modName decls =
+  let
+    dictDefs :: Map String Expr
+    dictDefs =
+      foldl
+        (\acc b -> case b of
+          NonRec _ ident expr | isDictIdent ident -> Map.insert ident expr acc
+          _ -> acc
+        )
+        Map.empty
+        decls
+  in
+    if Map.size dictDefs == 0 then
+      decls
+    else
+      let
+        counts :: Map String Int
+        counts = foldl (countDictBind modName dictDefs) Map.empty decls
+
+        -- Inline every `$dict_` used at most once (0 = dead, 1 = single-use).
+        -- Since a single-use binding has totalUses == 1 across the entire module,
+        -- inlining it never duplicates any AST node and lets CSE decide whether
+        -- the enclosing synthetic app actually crosses an Abs or is plural.
+        inlineMap :: Map String Expr
+        inlineMap =
+          foldl
+            (\acc (Tuple ident expr) ->
+              let
+                c = case Map.lookup ident counts of
+                  Just n -> n
+                  Nothing -> 0
+              in
+                if c <= 1 then Map.insert ident expr acc else acc
+            )
+            Map.empty
+            (Map.toUnfoldable dictDefs :: Array (Tuple String Expr))
+      in
+        if Map.size inlineMap == 0 then
+          decls
+        else
+          let
+            kept =
+              Array.filter
+                (\b -> case b of
+                  NonRec _ ident _ -> not (Map.member ident inlineMap)
+                  Rec _ -> true
+                )
+                decls
+          in
+            map (replaceLocalsBind modName inlineMap) kept
+
+countDictBind :: ModuleName -> Map String Expr -> Map String Int -> Bind -> Map String Int
+countDictBind modName dictDefs acc = case _ of
+  NonRec _ _ e -> countDictExpr modName dictDefs acc e
+  Rec bs -> foldl (\m b -> countDictExpr modName dictDefs m b.expr) acc bs
+
+countDictExpr :: ModuleName -> Map String Expr -> Map String Int -> Expr -> Map String Int
+countDictExpr modName dictDefs = go
+  where
+  go acc = case _ of
+    Var _ (Qualified mbMod ident)
+      | isSelf mbMod && Map.member ident dictDefs ->
+          let
+            prev = case Map.lookup ident acc of
+              Just n -> n
+              Nothing -> 0
+          in
+            Map.insert ident (prev + 1) acc
+    Var _ _ -> acc
+    Constructor _ _ _ _ -> acc
+    Literal _ (ArrayLiteral xs) -> foldl go acc xs
+    Literal _ (ObjectLiteral fs) -> foldl (\m (Tuple _ v) -> go m v) acc fs
+    Literal _ _ -> acc
+    Accessor _ _ e -> go acc e
+    ObjectUpdate _ e _ fs -> foldl (\m (Tuple _ v) -> go m v) (go acc e) fs
+    Abs _ _ body -> go acc body
+    App _ fn arg -> go (go acc fn) arg
+    TypeApp _ e _ -> go acc e
+    Case _ scrs alts ->
+      let
+        a1 = foldl go acc scrs
+      in
+        foldl goAlt a1 alts
+    Let _ bs body ->
+      let
+        a1 = foldl (countDictBind modName dictDefs) acc bs
+      in
+        go a1 body
+
+  isSelf = case _ of
+    Nothing -> true
+    Just mn -> mn == modName
+
+  goAlt acc (CaseAlternative _ rhs) = case rhs of
+    Right body -> go acc body
+    Left gs -> foldl (\m (Tuple g b) -> go (go m g) b) acc gs
+
+--------------------------------------------------------------------------------
+-- 3. CoreFn CSE (synthetic dictionary application floating)
+--------------------------------------------------------------------------------
+
+type BoundInfo =
+  { depth :: Int
+  , isRec :: Boolean
+  }
+
+type CSEEnv =
+  { modName :: ModuleName
+  , tb :: Host.TypeTableBuf
+  , depth :: Int
+  , deepestTopLevel :: Int
+  , topBound :: Map String BoundInfo
+  , localBound :: Map String BoundInfo
+  }
+
+type FloatEntry =
+  { ident :: String
+  , plurality :: Map String Boolean
+  , expr :: Expr
+  }
+
+data FloatList
+  = FLNil
+  | FLCons FloatEntry FloatList
+
+data BindList
+  = BLNil
+  | BLCons Bind BindList
+  | BLAppend BindList BindList
+
+type CSEState =
+  { nextId :: Int
+  , seen :: Map Int (Map String String)
+  , newBindings :: Map Int FloatList
+  , toBeReinlined :: Map String Expr
+  }
+
+type CSESummary =
+  { scopesUsed :: Set Int
+  , noFloatWithin :: Maybe Int
+  , plurality :: Map String Boolean
+  }
+
+type CSERes a =
+  { val :: a
+  , summary :: CSESummary
+  , state :: CSEState
+  }
+
+emptySummary :: CSESummary
+emptySummary =
+  { scopesUsed: Set.empty
+  , noFloatWithin: Nothing
+  , plurality: Map.empty
+  }
+
+mergeSummary :: CSESummary -> CSESummary -> CSESummary
+mergeSummary a b =
+  { scopesUsed:
+      if Set.isEmpty a.scopesUsed then b.scopesUsed
+      else if Set.isEmpty b.scopesUsed then a.scopesUsed
+      else Set.union a.scopesUsed b.scopesUsed
+  , noFloatWithin:
+      case a.noFloatWithin, b.noFloatWithin of
+        Nothing, y -> y
+        x, Nothing -> x
+        Just x, Just y -> Just (if x <= y then x else y)
+  , plurality: mergePlurality a.plurality b.plurality
+  }
+
+-- | Smaller-into-larger union setting colliding keys to `true` (plural).
+mergePlurality :: Map String Boolean -> Map String Boolean -> Map String Boolean
+mergePlurality a b
+  | Map.size a == 0 = b
+  | Map.size b == 0 = a
+  | Map.size a <= Map.size b =
+      foldl
+        (\acc (Tuple k v) ->
+          if Map.member k acc then Map.insert k true acc
+          else Map.insert k v acc
+        )
+        b
+        (Map.toUnfoldable a :: Array (Tuple String Boolean))
+  | otherwise =
+      foldl
+        (\acc (Tuple k v) ->
+          if Map.member k acc then Map.insert k true acc
+          else Map.insert k v acc
+        )
+        a
+        (Map.toUnfoldable b :: Array (Tuple String Boolean))
+
+markAllPlural :: Map String Boolean -> Map String Boolean
+markAllPlural m
+  | Map.size m == 0 = m
+  | otherwise =
+      foldl
+        (\acc (Tuple k _) -> Map.insert k true acc)
+        Map.empty
+        (Map.toUnfoldable m :: Array (Tuple String Boolean))
+
+-- | Every deeper scope `> d` already removed itself on exit, so removing `d`
+-- | leaves strictly `{ x | x < d }` in O(log |S|) with zero allocation on miss.
+filterSummaryToDepth :: Int -> CSESummary -> CSESummary
+filterSummaryToDepth d s =
+  let
+    hasD = Set.member d s.scopesUsed
+    dropNoFloat = case s.noFloatWithin of
+      Just x -> x >= d
+      Nothing -> false
+  in
+    if not hasD && not dropNoFloat then s
+    else
+      { scopesUsed: if hasD then Set.delete d s.scopesUsed else s.scopesUsed
+      , noFloatWithin: if dropNoFloat then Nothing else s.noFloatWithin
+      , plurality: s.plurality
+      }
+
+maxScopeUsed :: Set Int -> Int
+maxScopeUsed s =
+  if Set.isEmpty s then 0
+  else foldl (\acc x -> if x > acc then x else acc) 0 s
+
+addBoundIdents :: Boolean -> Array String -> BoundInfo -> CSEEnv -> CSEEnv
+addBoundIdents isTopLevel idents info env =
+  if isTopLevel then
+    env { topBound = foldl (\m k -> Map.insert k info m) env.topBound idents }
+  else
+    env { localBound = foldl (\m k -> Map.insert k info m) env.localBound idents }
+
+enterScope :: Boolean -> CSEEnv -> CSEEnv
+enterScope isTopLevel env =
+  let
+    d' = env.depth + 1
+  in
+    if isTopLevel then
+      env { depth = d', deepestTopLevel = d' }
+    else
+      env { depth = d' }
+
+extractExprAnn :: Expr -> Ann
+extractExprAnn = case _ of
+  Var ann _ -> ann
+  Literal ann _ -> ann
+  Constructor ann _ _ _ -> ann
+  Accessor ann _ _ -> ann
+  ObjectUpdate ann _ _ _ -> ann
+  Abs ann _ _ -> ann
+  App ann _ _ -> ann
+  TypeApp ann _ _ -> ann
+  Case ann _ _ -> ann
+  Let ann _ _ -> ann
+
+generatedAnn :: Expr -> Ann
+generatedAnn e =
+  let
+    ann = extractExprAnn e
+  in
+    { sourceSpan: emptySpan
+    , typ: ann.typ
+    , meta: Nothing
+    }
+
+shouldFloatExpr :: Expr -> Boolean
+shouldFloatExpr = case _ of
+  App ann fn _ | ann.meta == Just IsSyntheticApp -> isSimpleExpr fn
+  _ -> false
+
+isSimpleExpr :: Expr -> Boolean
+isSimpleExpr = case _ of
+  Var _ _ -> true
+  Accessor _ _ e -> isSimpleExpr e
+  TypeApp _ e _ -> isSimpleExpr e
+  _ -> false
+
+optimizeCSE :: ModuleName -> Array Bind -> Array Bind
+optimizeCSE modName decls =
+  let
+    initEnv :: CSEEnv
+    initEnv =
+      { modName
+      , tb: Host.newTypeTable 64
+      , depth: 0
+      , deepestTopLevel: 0
+      , topBound: Map.empty
+      , localBound: Map.empty
+      }
+    initState :: CSEState
+    initState =
+      { nextId: 0
+      , seen: Map.empty
+      , newBindings: Map.empty
+      , toBeReinlined: Map.empty
+      }
+    res0 = handleTopBinds initEnv decls 0 (Array.length decls) initState
+    res1 = popScopeBinds initEnv res0
+    allBinds = flattenBindList (BLAppend res1.val.floated res1.val.rest)
+  in
+    if Map.size res1.state.toBeReinlined == 0 then
+      allBinds
+    else
+      map (replaceLocalsBind modName res1.state.toBeReinlined) allBinds
+
+handleTopBinds :: CSEEnv -> Array Bind -> Int -> Int -> CSEState -> CSERes BindList
+handleTopBinds env decls idx len st
+  | idx >= len = { val: BLNil, summary: emptySummary, state: st }
+  | otherwise =
+      case Array.index decls idx of
+        Nothing -> { val: BLNil, summary: emptySummary, state: st }
+        Just (NonRec ann ident expr) ->
+          let
+            rExpr = handleExpr env expr st
+            innerEnv = addBoundIdents true [ ident ] { depth: env.depth + 1, isRec: false } (enterScope true env)
+            rInnerRaw = handleTopBinds innerEnv decls (idx + 1) len rExpr.state
+            rInnerPopped = popScopeBinds innerEnv rInnerRaw
+            innerSummary = filterSummaryToDepth innerEnv.depth rInnerPopped.summary
+          in
+            { val: BLCons (NonRec ann ident rExpr.val) (BLAppend rInnerPopped.val.floated rInnerPopped.val.rest)
+            , summary: mergeSummary rExpr.summary innerSummary
+            , state: rInnerPopped.state
+            }
+        Just (Rec binds) ->
+          let
+            recEnv0 = enterScope true env
+            d = recEnv0.depth
+            idents = map (\b -> b.ident) binds
+            recEnvRec = addBoundIdents true idents { depth: d, isRec: true } recEnv0
+            rRec = handleRecBindExprs recEnvRec binds st
+            recEnvNonRec = addBoundIdents true idents { depth: d, isRec: false } recEnv0
+            rInnerRaw = handleTopBinds recEnvNonRec decls (idx + 1) len rRec.state
+            rInnerPopped = popScopeBinds recEnvNonRec rInnerRaw
+            combinedSummary = filterSummaryToDepth d (mergeSummary rRec.summary rInnerPopped.summary)
+          in
+            { val: BLCons (Rec rRec.val) (BLAppend rInnerPopped.val.floated rInnerPopped.val.rest)
+            , summary: combinedSummary
+            , state: rInnerPopped.state
+            }
+
+handleLetBinds :: CSEEnv -> Array Bind -> Int -> Int -> Expr -> CSEState -> CSERes { binds :: BindList, body :: Expr }
+handleLetBinds env decls idx len body st
+  | idx >= len =
+      let
+        rBody = handleExpr env body st
+      in
+        { val: { binds: BLNil, body: rBody.val }
+        , summary: rBody.summary
+        , state: rBody.state
+        }
+  | otherwise =
+      case Array.index decls idx of
+        Nothing ->
+          let
+            rBody = handleExpr env body st
+          in
+            { val: { binds: BLNil, body: rBody.val }
+            , summary: rBody.summary
+            , state: rBody.state
+            }
+        Just (NonRec ann ident expr) ->
+          let
+            rExpr = handleExpr env expr st
+            innerEnv = addBoundIdents false [ ident ] { depth: env.depth + 1, isRec: false } (enterScope false env)
+            rInnerRaw = handleLetBinds innerEnv decls (idx + 1) len body rExpr.state
+            rInnerPopped = popScopeBinds innerEnv rInnerRaw
+            innerSummary = filterSummaryToDepth innerEnv.depth rInnerPopped.summary
+          in
+            { val:
+                { binds: BLCons (NonRec ann ident rExpr.val) (BLAppend rInnerPopped.val.floated rInnerPopped.val.rest.binds)
+                , body: rInnerPopped.val.rest.body
+                }
+            , summary: mergeSummary rExpr.summary innerSummary
+            , state: rInnerPopped.state
+            }
+        Just (Rec binds) ->
+          let
+            recEnv0 = enterScope false env
+            d = recEnv0.depth
+            idents = map (\b -> b.ident) binds
+            recEnvRec = addBoundIdents false idents { depth: d, isRec: true } recEnv0
+            rRec = handleRecBindExprs recEnvRec binds st
+            recEnvNonRec = addBoundIdents false idents { depth: d, isRec: false } recEnv0
+            rInnerRaw = handleLetBinds recEnvNonRec decls (idx + 1) len body rRec.state
+            rInnerPopped = popScopeBinds recEnvNonRec rInnerRaw
+            combinedSummary = filterSummaryToDepth d (mergeSummary rRec.summary rInnerPopped.summary)
+          in
+            { val:
+                { binds: BLCons (Rec rRec.val) (BLAppend rInnerPopped.val.floated rInnerPopped.val.rest.binds)
+                , body: rInnerPopped.val.rest.body
+                }
+            , summary: combinedSummary
+            , state: rInnerPopped.state
+            }
+
+handleRecBindExprs
+  :: CSEEnv
+  -> Array { ann :: Ann, ident :: String, expr :: Expr }
+  -> CSEState
+  -> CSERes (Array { ann :: Ann, ident :: String, expr :: Expr })
+handleRecBindExprs env binds st0 =
+  go 0 (Array.length binds) [] emptySummary st0
+  where
+  go i len acc sum st
+    | i >= len = { val: acc, summary: sum, state: st }
+    | otherwise =
+        case Array.index binds i of
+          Nothing -> { val: acc, summary: sum, state: st }
+          Just b ->
+            let
+              r = handleExpr env b.expr st
+            in
+              go (i + 1) len (Array.snoc acc (b { expr = r.val })) (mergeSummary sum r.summary) r.state
+
+popScopeBinds :: forall a. CSEEnv -> CSERes a -> CSERes { floated :: BindList, rest :: a }
+popScopeBinds env res =
+  let
+    d = env.depth
+    st1 = if Map.member d res.state.seen then res.state { seen = Map.delete d res.state.seen } else res.state
+  in
+    case Map.lookup d st1.newBindings of
+      Nothing ->
+        { val: { floated: BLNil, rest: res.val }
+        , summary: res.summary
+        , state: st1
+        }
+      Just fl ->
+        let
+          st2 = st1 { newBindings = Map.delete d st1.newBindings }
+          stepped = processFloats fl BLNil res.summary.plurality st2.toBeReinlined
+        in
+          { val: { floated: stepped.binds, rest: res.val }
+          , summary: res.summary { plurality = stepped.plurality }
+          , state: st2 { toBeReinlined = stepped.reinline }
+          }
+  where
+  processFloats
+    :: FloatList
+    -> BindList
+    -> Map String Boolean
+    -> Map String Expr
+    -> { binds :: BindList, plurality :: Map String Boolean, reinline :: Map String Expr }
+  processFloats fl binds plur reinline = case fl of
+    FLNil -> { binds, plurality: plur, reinline }
+    FLCons entry rest ->
+      let
+        isPlural = case Map.lookup entry.ident plur of
+          Just true -> true
+          _ -> false
+        plur' = mergePlurality plur entry.plurality
+      in
+        if isPlural then
+          processFloats rest (BLCons (NonRec (generatedAnn entry.expr) entry.ident entry.expr) binds) plur' reinline
+        else
+          processFloats rest binds plur' (Map.insert entry.ident entry.expr reinline)
+
+handleAndWrapExpr :: CSEEnv -> Expr -> CSEState -> CSERes Expr
+handleAndWrapExpr env expr st =
+  let
+    r0 = handleExpr env expr st
+    r1 = popScopeBinds env r0
+    wrapped = case r1.val.floated of
+      BLNil -> r1.val.rest
+      _ ->
+        let
+          bs = flattenBindList r1.val.floated
+        in
+          case r1.val.rest of
+            Let ann bs' body' -> Let ann (bs <> bs') body'
+            other -> Let (generatedAnn other) bs other
+  in
+    { val: wrapped, summary: r1.summary, state: r1.state }
+
+handleExpr :: CSEEnv -> Expr -> CSEState -> CSERes Expr
+handleExpr env expr st =
+  let
+    r = handleExprInner env expr st
+  in
+    if shouldFloatExpr r.val then
+      floatExpr env r
+    else
+      r
+
+handleExprInner :: CSEEnv -> Expr -> CSEState -> CSERes Expr
+handleExprInner env expr st = case expr of
+  Var ann qname ->
+    { val: Var ann qname
+    , summary: summarizeVar env qname
+    , state: st
+    }
+  Constructor ann tn cn fs ->
+    { val: Constructor ann tn cn fs
+    , summary: emptySummary
+    , state: st
+    }
+  Literal ann lit ->
+    let
+      r = handleLiteral env lit st
+    in
+      { val: Literal ann r.val, summary: r.summary, state: r.state }
+  Accessor ann field e ->
+    let
+      r = handleExpr env e st
+    in
+      { val: Accessor ann field r.val, summary: r.summary, state: r.state }
+  ObjectUpdate ann e copy fields ->
+    let
+      rE = handleExpr env e st
+      rFs = handleFieldExprs env fields rE.state
+    in
+      { val: ObjectUpdate ann rE.val copy rFs.val
+      , summary: mergeSummary rE.summary rFs.summary
+      , state: rFs.state
+      }
+  Abs ann arg body ->
+    let
+      innerEnv = addBoundIdents false [ arg ] { depth: env.depth + 1, isRec: false } (enterScope false env)
+      rBody = handleAndWrapExpr innerEnv body st
+      s0 = filterSummaryToDepth innerEnv.depth rBody.summary
+      s1 = s0 { plurality = markAllPlural s0.plurality }
+    in
+      { val: Abs ann arg rBody.val
+      , summary: s1
+      , state: rBody.state
+      }
+  App ann fn arg ->
+    let
+      rFn = handleExpr env fn st
+      rArg = handleExpr env arg rFn.state
+    in
+      { val: App ann rFn.val rArg.val
+      , summary: mergeSummary rFn.summary rArg.summary
+      , state: rArg.state
+      }
+  TypeApp ann e ty ->
+    let
+      r = handleExpr env e st
+    in
+      { val: TypeApp ann r.val ty, summary: r.summary, state: r.state }
+  Case ann scrs alts ->
+    let
+      rScrs = handleExprArray env scrs st
+      rAlts = handleCaseAlts env alts rScrs.state
+    in
+      { val: Case ann rScrs.val rAlts.val
+      , summary: mergeSummary rScrs.summary rAlts.summary
+      , state: rAlts.state
+      }
+  Let ann binds body ->
+    let
+      r = handleLetBinds env binds 0 (Array.length binds) body st
+    in
+      { val: Let ann (flattenBindList r.val.binds) r.val.body
+      , summary: r.summary
+      , state: r.state
+      }
+
+handleLiteral :: CSEEnv -> Literal Expr -> CSEState -> CSERes (Literal Expr)
+handleLiteral env lit st = case lit of
+  ArrayLiteral xs ->
+    let
+      r = handleExprArray env xs st
+    in
+      { val: ArrayLiteral r.val, summary: r.summary, state: r.state }
+  ObjectLiteral fs ->
+    let
+      r = handleFieldExprs env fs st
+    in
+      { val: ObjectLiteral r.val, summary: r.summary, state: r.state }
+  other ->
+    { val: other, summary: emptySummary, state: st }
+
+handleExprArray :: CSEEnv -> Array Expr -> CSEState -> CSERes (Array Expr)
+handleExprArray env xs st0 = go 0 (Array.length xs) [] emptySummary st0
+  where
+  go i len acc sum st
+    | i >= len = { val: acc, summary: sum, state: st }
+    | otherwise = case Array.index xs i of
+        Nothing -> { val: acc, summary: sum, state: st }
+        Just e ->
+          let
+            r = handleExpr env e st
+          in
+            go (i + 1) len (Array.snoc acc r.val) (mergeSummary sum r.summary) r.state
+
+handleFieldExprs :: CSEEnv -> Array (Tuple String Expr) -> CSEState -> CSERes (Array (Tuple String Expr))
+handleFieldExprs env fs st0 = go 0 (Array.length fs) [] emptySummary st0
+  where
+  go i len acc sum st
+    | i >= len = { val: acc, summary: sum, state: st }
+    | otherwise = case Array.index fs i of
+        Nothing -> { val: acc, summary: sum, state: st }
+        Just (Tuple k e) ->
+          let
+            r = handleExpr env e st
+          in
+            go (i + 1) len (Array.snoc acc (Tuple k r.val)) (mergeSummary sum r.summary) r.state
+
+handleCaseAlts :: CSEEnv -> Array CaseAlternative -> CSEState -> CSERes (Array CaseAlternative)
+handleCaseAlts env alts st0 = go 0 (Array.length alts) [] emptySummary st0
+  where
+  go i len acc sum st
+    | i >= len = { val: acc, summary: sum, state: st }
+    | otherwise = case Array.index alts i of
+        Nothing -> { val: acc, summary: sum, state: st }
+        Just (CaseAlternative binders rhs) ->
+          let
+            idents = collectBinderIdents binders
+            innerEnv = addBoundIdents false idents { depth: env.depth + 1, isRec: false } (enterScope false env)
+          in
+            case rhs of
+              Right body ->
+                let
+                  rb = handleAndWrapExpr innerEnv body st
+                  sFiltered = filterSummaryToDepth innerEnv.depth rb.summary
+                in
+                  go (i + 1) len (Array.snoc acc (CaseAlternative binders (Right rb.val))) (mergeSummary sum sFiltered) rb.state
+              Left guards ->
+                let
+                  rg = handleGuards innerEnv guards st
+                  sFiltered = filterSummaryToDepth innerEnv.depth rg.summary
+                in
+                  go (i + 1) len (Array.snoc acc (CaseAlternative binders (Left rg.val))) (mergeSummary sum sFiltered) rg.state
+
+handleGuards :: CSEEnv -> Array (Tuple Expr Expr) -> CSEState -> CSERes (Array (Tuple Expr Expr))
+handleGuards env guards st0 = go 0 (Array.length guards) [] emptySummary st0
+  where
+  go i len acc sum st
+    | i >= len = { val: acc, summary: sum, state: st }
+    | otherwise = case Array.index guards i of
+        Nothing -> { val: acc, summary: sum, state: st }
+        Just (Tuple g b) ->
+          let
+            rG = handleAndWrapExpr env g st
+            rB = handleAndWrapExpr env b rG.state
+          in
+            go (i + 1) len (Array.snoc acc (Tuple rG.val rB.val)) (mergeSummary sum (mergeSummary rG.summary rB.summary)) rB.state
+
+collectBinderIdents :: Array Binder -> Array String
+collectBinderIdents binders = foldl go [] binders
+  where
+  go acc = case _ of
+    NullBinder _ -> acc
+    VarBinder _ v -> Array.snoc acc v
+    NamedBinder _ v inner -> go (Array.snoc acc v) inner
+    ConstructorBinder _ _ _ args -> foldl go acc args
+    LiteralBinder _ (ArrayLiteral xs) -> foldl go acc xs
+    LiteralBinder _ (ObjectLiteral fs) -> foldl (\a (Tuple _ b) -> go a b) acc fs
+    LiteralBinder _ _ -> acc
+
+summarizeVar :: CSEEnv -> Qualified String -> CSESummary
+summarizeVar env (Qualified mbMod ident) =
+  let
+    info = case mbMod of
+      Nothing ->
+        case Map.lookup ident env.localBound of
+          Just b -> b
+          Nothing ->
+            case Map.lookup ident env.topBound of
+              Just b -> b
+              Nothing -> { depth: 0, isRec: false }
+      Just mn | mn == env.modName ->
+        case Map.lookup ident env.topBound of
+          Just b -> b
+          Nothing -> { depth: 0, isRec: false }
+      Just _ ->
+        { depth: 0, isRec: false }
+  in
+    if info.depth == 0 then emptySummary
+    else
+      { scopesUsed: Set.singleton info.depth
+      , noFloatWithin: if info.isRec then Just info.depth else Nothing
+      , plurality: Map.empty
+      }
+
+floatExpr :: CSEEnv -> CSERes Expr -> CSERes Expr
+floatExpr env res = case res.summary.noFloatWithin of
+  Just _ -> res
+  Nothing ->
+    let
+      deepest = maxScopeUsed res.summary.scopesUsed
+      key = exprCseKey env.tb res.val
+      scopeMap = case Map.lookup deepest res.state.seen of
+        Just m -> m
+        Nothing -> Map.empty
+      lookupRes = case Map.lookup key scopeMap of
+        Just existingIdent ->
+          { isNew: false, ident: existingIdent, st: res.state }
+        Nothing ->
+          let
+            ident = "$cse_" <> show res.state.nextId
+            scopeMap' = Map.insert key ident scopeMap
+            st' = res.state
+              { nextId = res.state.nextId + 1
+              , seen = Map.insert deepest scopeMap' res.state.seen
+              }
+          in
+            { isNew: true, ident, st: st' }
+      stFinal =
+        if lookupRes.isNew then
+          let
+            prev = case Map.lookup deepest lookupRes.st.newBindings of
+              Just fl -> fl
+              Nothing -> FLNil
+            entry =
+              { ident: lookupRes.ident
+              , plurality: res.summary.plurality
+              , expr: res.val
+              }
+          in
+            lookupRes.st { newBindings = Map.insert deepest (FLCons entry prev) lookupRes.st.newBindings }
+        else
+          lookupRes.st
+      qname =
+        if deepest > env.deepestTopLevel then
+          Qualified Nothing lookupRes.ident
+        else
+          Qualified (Just env.modName) lookupRes.ident
+      summary' =
+        res.summary { plurality = Map.insert lookupRes.ident false Map.empty }
+    in
+      { val: Var (generatedAnn res.val) qname
+      , summary: summary'
+      , state: stFinal
+      }
+
+--------------------------------------------------------------------------------
+-- Reinlining pass for non-plural floated identifiers / single-use `$dict_`s
+--------------------------------------------------------------------------------
+
+replaceLocalsBind :: ModuleName -> Map String Expr -> Bind -> Bind
+replaceLocalsBind modName repl = case _ of
+  NonRec ann ident expr -> NonRec ann ident (replaceLocalsExpr modName repl expr)
+  Rec binds -> Rec (map (\b -> b { expr = replaceLocalsExpr modName repl b.expr }) binds)
+
+replaceLocalsExpr :: ModuleName -> Map String Expr -> Expr -> Expr
+replaceLocalsExpr modName repl = go
+  where
+  go e = case e of
+    Var _ (Qualified mbMod ident)
+      | isLocalOrSelf mbMod ->
+          case Map.lookup ident repl of
+            Just target -> go target
+            Nothing -> e
+    Var _ _ -> e
+    Constructor _ _ _ _ -> e
+    Literal ann lit -> Literal ann (goLit lit)
+    Accessor ann f inner -> Accessor ann f (go inner)
+    ObjectUpdate ann inner copy fs ->
+      ObjectUpdate ann (go inner) copy (map (\(Tuple k v) -> Tuple k (go v)) fs)
+    Abs ann arg body -> Abs ann arg (go body)
+    App ann fn arg -> App ann (go fn) (go arg)
+    TypeApp ann inner ty -> TypeApp ann (go inner) ty
+    Case ann scrs alts -> Case ann (map go scrs) (map goAlt alts)
+    Let ann binds body -> Let ann (map (replaceLocalsBind modName repl) binds) (go body)
+
+  isLocalOrSelf = case _ of
+    Nothing -> true
+    Just mn -> mn == modName
+
+  goLit = case _ of
+    ArrayLiteral xs -> ArrayLiteral (map go xs)
+    ObjectLiteral fs -> ObjectLiteral (map (\(Tuple k v) -> Tuple k (go v)) fs)
+    other -> other
+
+  goAlt (CaseAlternative binders rhs) =
+    CaseAlternative binders case rhs of
+      Right body -> Right (go body)
+      Left guards -> Left (map (\(Tuple g b) -> Tuple (go g) (go b)) guards)
+
+--------------------------------------------------------------------------------
+-- Structural CSE key with O(1) pointer-memoized CoreFnType interning
+--------------------------------------------------------------------------------
+
+internTyId :: Host.TypeTableBuf -> CoreFnType -> Int
+internTyId tb ty = case ty of
+  CFInt -> Host.ttIntern tb ty "I"
+  CFNumber -> Host.ttIntern tb ty "N"
+  CFString -> Host.ttIntern tb ty "S"
+  CFBoolean -> Host.ttIntern tb ty "B"
+  CFChar -> Host.ttIntern tb ty "C"
+  CFUnit -> Host.ttIntern tb ty "U"
+  CFAny -> Host.ttIntern tb ty "?"
+  CFTypeLevelString s -> Host.ttIntern tb ty ("\"" <> show (SCU.length s) <> ":" <> s)
+  CFTypeVar v -> Host.ttIntern tb ty ("'" <> v)
+  _ ->
+    let
+      cached = Host.ttLookupPtr tb ty
+    in
+      if cached >= 0 then cached
+      else internCompoundTy tb ty
+
+internCompoundTy :: Host.TypeTableBuf -> CoreFnType -> Int
+internCompoundTy tb ty = case ty of
+  CFArray t ->
+    Host.ttIntern tb ty ("[" <> show (internTyId tb t) <> "]")
+  CFAdt fqn args ->
+    Host.ttIntern tb ty ("D(" <> Host.joinStrings "." fqn <> ":" <> Host.joinInts "," (map (internTyId tb) args) <> ")")
+  CFTypeApp c args ->
+    Host.ttIntern tb ty ("T(" <> show (internTyId tb c) <> ":" <> Host.joinInts "," (map (internTyId tb) args) <> ")")
+  CFFunc args ret ->
+    Host.ttIntern tb ty ("F(" <> Host.joinInts "," (map (internTyId tb) args) <> "->" <> show (internTyId tb ret) <> ")")
+  CFRow fs tail ->
+    let
+      fKeys = map (\(Tuple k t) -> k <> ":" <> show (internTyId tb t)) fs
+      tStr = case tail of
+        Nothing -> ""
+        Just t -> "|" <> show (internTyId tb t)
+    in
+      Host.ttIntern tb ty ("R(" <> Host.joinStrings "," fKeys <> tStr <> ")")
+  CFRecord r ->
+    Host.ttIntern tb ty ("{" <> show (internTyId tb r) <> "}")
+  CFForAll vs b ->
+    Host.ttIntern tb ty ("Q(" <> Host.joinStrings "," vs <> "." <> show (internTyId tb b) <> ")")
+  CFConstrainedType cs b ->
+    let
+      cKeys = map (\(Tuple fqn args) -> Host.joinStrings "." fqn <> ":" <> Host.joinInts "," (map (internTyId tb) args)) cs
+    in
+      Host.ttIntern tb ty ("C(" <> Host.joinStrings ";" cKeys <> "=>" <> show (internTyId tb b) <> ")")
+  _ -> internTyId tb ty
+
+annCseKey :: Host.TypeTableBuf -> Ann -> String
+annCseKey tb ann =
+  let
+    t = case ann.typ of
+      Nothing -> "_"
+      Just ty -> show (internTyId tb ty)
+    m = case ann.meta of
+      Nothing -> "_"
+      Just meta -> metaKey meta
+  in
+    t <> "|" <> m
+
+metaKey :: Meta -> String
+metaKey = case _ of
+  IsConstructor ProductType fs -> "CP:" <> Host.joinStrings "," fs
+  IsConstructor SumType fs -> "CS:" <> Host.joinStrings "," fs
+  IsNewtype -> "N"
+  IsTypeClassConstructor -> "C"
+  IsForeign -> "F"
+  IsWhere -> "W"
+  IsSyntheticApp -> "A"
+
+qnameKey :: Qualified String -> String
+qnameKey (Qualified mbMod ident) = case mbMod of
+  Nothing -> ident
+  Just mn -> Host.joinStrings "." mn <> "." <> ident
+
+exprCseKey :: Host.TypeTableBuf -> Expr -> String
+exprCseKey tb = go
+  where
+  go = case _ of
+    Var ann q -> "V(" <> annCseKey tb ann <> ";" <> qnameKey q <> ")"
+    Constructor ann tn cn fs -> "K(" <> annCseKey tb ann <> ";" <> tn <> ";" <> cn <> ";" <> Host.joinStrings "," fs <> ")"
+    Accessor ann f e -> "G(" <> annCseKey tb ann <> ";" <> f <> ";" <> go e <> ")"
+    TypeApp ann e ty -> "Y(" <> annCseKey tb ann <> ";" <> go e <> ";" <> show (internTyId tb ty) <> ")"
+    App ann fn arg -> "A(" <> annCseKey tb ann <> ";" <> go fn <> ";" <> go arg <> ")"
+    Abs ann arg body -> "L(" <> annCseKey tb ann <> ";" <> arg <> ";" <> go body <> ")"
+    ObjectUpdate ann e copy fs ->
+      "U(" <> annCseKey tb ann <> ";" <> go e <> ";"
+        <> (case copy of
+              Nothing -> "_"
+              Just cs -> Host.joinStrings "," cs)
+        <> ";" <> Host.joinStrings "," (map (\(Tuple k v) -> k <> "=" <> go v) fs) <> ")"
+    Literal ann lit -> "X(" <> annCseKey tb ann <> ";" <> goLit lit <> ")"
+    Case ann scrs alts ->
+      "C(" <> annCseKey tb ann <> ";" <> Host.joinStrings "," (map go scrs)
+        <> ";" <> Host.joinStrings ";" (map goAlt alts) <> ")"
+    Let ann binds body ->
+      "E(" <> annCseKey tb ann <> ";" <> Host.joinStrings ";" (map goBind binds) <> ";" <> go body <> ")"
+
+  goLit = case _ of
+    IntLiteral i -> "i" <> show i
+    NumberLiteral n -> "n" <> show n
+    StringLiteral s -> "s" <> show (SCU.length s) <> ":" <> s
+    CharLiteral c -> "c" <> show (Char.toCharCode c)
+    BooleanLiteral b -> if b then "bt" else "bf"
+    ArrayLiteral xs -> "a[" <> Host.joinStrings "," (map go xs) <> "]"
+    ObjectLiteral fs -> "o{" <> Host.joinStrings "," (map (\(Tuple k v) -> k <> "=" <> go v) fs) <> "}"
+
+  goBind = case _ of
+    NonRec ann ident e -> "NR(" <> annCseKey tb ann <> ";" <> ident <> ";" <> go e <> ")"
+    Rec bs -> "RC(" <> Host.joinStrings ";" (map (\b -> annCseKey tb b.ann <> ":" <> b.ident <> "=" <> go b.expr) bs) <> ")"
+
+  goAlt (CaseAlternative binders rhs) =
+    Host.joinStrings "," (map binderCseKey binders) <> "->" <> case rhs of
+      Right b -> go b
+      Left gs -> Host.joinStrings "|" (map (\(Tuple g b) -> go g <> "=>" <> go b) gs)
+
+binderCseKey :: Binder -> String
+binderCseKey = case _ of
+  NullBinder _ -> "_"
+  VarBinder _ v -> "v" <> v
+  NamedBinder _ v b -> v <> "@" <> binderCseKey b
+  ConstructorBinder _ tn cn args -> "k" <> qnameKey tn <> ":" <> qnameKey cn <> "(" <> Host.joinStrings "," (map binderCseKey args) <> ")"
+  LiteralBinder _ lit -> case lit of
+    IntLiteral i -> "i" <> show i
+    NumberLiteral n -> "n" <> show n
+    StringLiteral s -> "s" <> show (SCU.length s) <> ":" <> s
+    CharLiteral c -> "c" <> show (Char.toCharCode c)
+    BooleanLiteral b -> if b then "bt" else "bf"
+    ArrayLiteral xs -> "a[" <> Host.joinStrings "," (map binderCseKey xs) <> "]"
+    ObjectLiteral fs -> "o{" <> Host.joinStrings "," (map (\(Tuple k v) -> k <> "=" <> binderCseKey v) fs) <> "}"
+
+--------------------------------------------------------------------------------
+-- O(N) BindList flattening via 64-element batching
+--------------------------------------------------------------------------------
+
+flattenBindList :: BindList -> Array Bind
+flattenBindList root =
+  let
+    res = go [ root ] [] []
+  in
+    Array.concat (if Array.length res.curr > 0 then Array.snoc res.chunks res.curr else res.chunks)
+  where
+  go stack chunks curr =
+    case Array.unsnoc stack of
+      Nothing -> { chunks, curr }
+      Just { init: rest, last: item } ->
+        case item of
+          BLNil -> go rest chunks curr
+          BLCons b tl ->
+            let
+              curr' = Array.snoc curr b
+              rest' = case tl of
+                BLNil -> rest
+                _ -> Array.snoc rest tl
+            in
+              if Array.length curr' >= 64 then
+                go rest' (Array.snoc chunks curr') []
+              else
+                go rest' chunks curr'
+          BLAppend l r ->
+            let
+              s1 = case r of
+                BLNil -> rest
+                _ -> Array.snoc rest r
+              s2 = case l of
+                BLNil -> s1
+                _ -> Array.snoc s1 l
+            in
+              go s2 chunks curr

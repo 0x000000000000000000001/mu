@@ -18,11 +18,12 @@ import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Mu.Check.SCC (SCC(..), computeSCCs, freeVarsExpr)
+import Mu.CoreFn.Optimize (optimizeCoreFnDecls)
 import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ClassDecl, ConstructorType(..), CoreFnType(..), DataConstructor, DataDecl, Expr(..), Literal(..), Meta(..), Module, ModuleName, Qualified(..), SourceSpan, emptyAnn, typedAnn)
 import Mu.Module.Interface (ClassFunDep, ClassInfo, CtorInfo, InstanceInfo, ModuleInterface, OpInfo, TypeSynInfo, VarBinding)
 import Mu.Syntax.Ast (Associativity, CaseBranch, ClassMemberDecl, ConstraintExpr, DataCtorDecl, Decl(..), ExportItem(..), FunDep, ImportDecl, ImportItem(..), InstanceMethodDecl, LetBinding(..), SurfaceBinder(..), SurfaceExpr(..), SurfaceModule, TypeExpr(..))
 import Mu.Syntax.Desugar (desugarBinder, desugarExpr, desugarLetBinding)
-import Mu.Type.Entailment (GivenDict, InstanceIndex, appendInstances, improveConstraints, prependInstances, solveConstraint)
+import Mu.Type.Entailment (DictCache, GivenDict, InstanceIndex, appendInstances, emptyDictCache, finishDictCache, improveConstraints, prependInstances, solveConstraintCached)
 import Mu.Type.Types (TyConstraint, Scheme, Subst, Ty(..), applySubst, emptySubst, freeMetas, freeRigidVars, mkAdtApp, monoScheme, schemeToCoreFn, substRigid, substRigidConstraint, tyToCoreFn)
 import Mu.Type.Unify (UnifyState, emptyUnifyState, freshMeta, freshName, generalize, instantiate, instantiateWithArgs, unify)
 
@@ -135,6 +136,7 @@ type ZonkCtx =
   , classMap :: Map (Array String) ClassInfo
   , givens :: Array GivenDict
   , instances :: InstanceIndex
+  , forbidNames :: Set String
   }
 
 -- | Full Milestone-2 module checker:
@@ -428,10 +430,13 @@ checkModule depIfaces globalEnv modulePath surf = do
     depNodes = map (\v -> { name: v.name, deps: freeVarsValueDecl v }) desugaredVals
     sccs = computeSCCs depNodes
 
-  Tuple valueBinds ctxAfterVals <- checkTopSCCs baseCtx sigSchemes valMap sccs
+  Tuple3 valueBinds ctxAfterVals cacheAfterVals <- checkTopSCCs baseCtx sigSchemes valMap sccs (emptyDictCache surf.name)
 
   -- Pass 4: typecheck instance declarations and build dictionary records + superclass thunks
-  instBinds <- traverseEither (checkInstanceDecl ctxAfterVals) desugaredInsts
+  let
+    localInstNames = Set.fromFoldable (map (\i -> i.name) localInstances)
+  Tuple instBinds cacheFinal <-
+    traverseStateEither (checkInstanceDecl ctxAfterVals localInstNames) desugaredInsts cacheAfterVals
 
   -- Pass 5: build exports & ModuleInterface
   let
@@ -461,8 +466,8 @@ checkModule depIfaces globalEnv modulePath surf = do
         localInstances
         localOps
 
-    sortedValInstBinds = topoSortCoreBinds surf.name (instBinds <> valueBinds)
-    allDecls = classBinds <> ctorBinds <> sortedValInstBinds
+    sortedValInstBinds = topoSortCoreBinds surf.name (finishDictCache cacheFinal <> instBinds <> valueBinds)
+    allDecls = optimizeCoreFnDecls surf.name (classBinds <> ctorBinds <> sortedValInstBinds)
     explicitImports =
       [ Tuple (emptyAnn surf.span) [ "Prim" ] ]
         <> map (\imp -> Tuple (emptyAnn imp.span) imp.moduleName) surf.imports
@@ -2206,9 +2211,11 @@ lowerInstanceHeader tctx raw = do
 -- | Check an instance declaration, emitting its dictionary constructor application + superclass thunks.
 checkInstanceDecl
   :: CheckCtx
+  -> Set String
   -> { raw :: RawInstanceDecl, info :: InstanceInfo, cls :: ClassInfo }
-  -> Either String Bind
-checkInstanceDecl ctx { raw, info, cls } = do
+  -> DictCache
+  -> Either String (Tuple Bind DictCache)
+checkInstanceDecl ctx localInstNames { raw, info, cls } cache0 = do
   let
     varMap = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip cls.typeVars info.args)
     instHeadTy = TAdt cls.fqn info.args
@@ -2239,6 +2246,7 @@ checkInstanceDecl ctx { raw, info, cls } = do
       , classMap: ctx.allClassesByFqn
       , givens
       , instances: ctx.instances
+      , forbidNames: localInstNames
       }
 
   if raw.isNewtypeDerive then do
@@ -2249,20 +2257,20 @@ checkInstanceDecl ctx { raw, info, cls } = do
       Nothing -> Left (typeErr raw.span ("derive newtype instance requires at least 1 class argument"))
     underlyingTy <- unwrapNewtypeArg raw.span ctx.newtypes lastArg
     let underlyingC = { classFqn: info.classFqn, args: Array.snoc initArgs underlyingTy }
-    dictExpr <- solveConstraint raw.span emptySubst Map.empty ctx.allClassesByFqn givens ctx.instances underlyingC
+    Tuple dictExpr cache1 <- solveConstraintCached raw.span emptySubst Map.empty ctx.allClassesByFqn givens ctx.instances localInstNames underlyingC cache0
     let
       instHeadCfTy = tyToCoreFn emptySubst Map.empty instHeadTy
       fullExpr = wrapConstraintLambdas raw.span info.constraints instHeadCfTy dictExpr
       bindAnn = typedAnn raw.span instCoreTy Nothing
     if exprMentionsIdent ctx.modName raw.name fullExpr then
-      Right (Rec [ { ann: bindAnn, ident: raw.name, expr: fullExpr } ])
+      Right (Tuple (Rec [ { ann: bindAnn, ident: raw.name, expr: fullExpr } ]) cache1)
     else
-      Right (NonRec bindAnn raw.name fullExpr)
+      Right (Tuple (NonRec bindAnn raw.name fullExpr) cache1)
   else do
     -- Check every required method of the class
     let methodImplMap = foldl (\m im -> Map.insert im.name im m) Map.empty raw.methods
-    methodCoreFields <- traverseEither
-      (\(Tuple mName mRawTy) ->
+    Tuple methodCoreFields cache1 <- traverseStateEither
+      (\(Tuple mName mRawTy) c ->
         case Map.lookup mName methodImplMap of
           Nothing ->
             Left (typeErr raw.span ("missing method `" <> mName <> "` in instance " <> raw.name))
@@ -2272,12 +2280,12 @@ checkInstanceDecl ctx { raw, info, cls } = do
               expectedSc = flattenTopScheme expectedFull
               methodGivens =
                 Array.mapWithIndex
-                  (\i c ->
+                  (\i sc ->
                     let
                       dName = "mdict_" <> show i
-                      dTy = CFAdt c.classFqn (map (tyToCoreFn emptySubst Map.empty) c.args)
+                      dTy = CFAdt sc.classFqn (map (tyToCoreFn emptySubst Map.empty) sc.args)
                     in
-                      { constraint: c
+                      { constraint: sc
                       , expr: Var (typedAnn impl.span dTy Nothing) (Qualified Nothing dName)
                       }
                   )
@@ -2286,17 +2294,18 @@ checkInstanceDecl ctx { raw, info, cls } = do
             Tuple tExpr st2 <- checkExpr ctx impl.span wrapped expectedSc.ty emptyUnifyState
             let allMethodGivens = givens <> methodGivens
             st3 <- improveConstraints impl.span ctx.allClassesByFqn allMethodGivens ctx.instances (collectTExprConstraints tExpr) st2
-            coreE0 <- zonkExpr (zctx { subst = st3.subst, nextMeta = st3.nextMeta, givens = allMethodGivens }) tExpr
+            Tuple coreE0 c' <- zonkExpr (zctx { subst = st3.subst, nextMeta = st3.nextMeta, givens = allMethodGivens }) tExpr c
             let
               innerCfTy = tyToCoreFn st3.subst Map.empty expectedSc.ty
               coreE = wrapConstraintLambdasNamed "mdict_" impl.span expectedSc.constraints innerCfTy coreE0
-            Right (Tuple mName coreE)
+            Right (Tuple (Tuple mName coreE) c')
       )
       cls.methods
+      cache0
 
     -- Resolve every superclass dictionary and wrap in `\$__unused -> superDict`
-    superCoreFields <- traverseEither
-      (\(Tuple idx sc) -> do
+    Tuple superCoreFields cache2 <- traverseStateEither
+      (\(Tuple idx sc) c -> do
         let
           instSuper = substRigidConstraint varMap sc
           superShort = case Array.last sc.classFqn of
@@ -2305,11 +2314,12 @@ checkInstanceDecl ctx { raw, info, cls } = do
           fieldName = superShort <> show idx
           superDictCfTy = CFAdt instSuper.classFqn (map (tyToCoreFn emptySubst Map.empty) instSuper.args)
           thunkTy = CFFunc [ CFUnit ] superDictCfTy
-        superExpr <- solveConstraint raw.span emptySubst Map.empty ctx.allClassesByFqn givens ctx.instances instSuper
+        Tuple superExpr c' <- solveConstraintCached raw.span emptySubst Map.empty ctx.allClassesByFqn givens ctx.instances localInstNames instSuper c
         let thunk = Abs (typedAnn raw.span thunkTy Nothing) "$__unused" superExpr
-        Right (Tuple fieldName thunk)
+        Right (Tuple (Tuple fieldName thunk) c')
       )
       (Array.mapWithIndex Tuple cls.superclasses)
+      cache1
 
     -- Build `App (TypeApp... (Var Mod.Class$Dict) info.args...) (ObjectLiteral fields)`
     let
@@ -2373,9 +2383,9 @@ checkInstanceDecl ctx { raw, info, cls } = do
 
     -- Use `Rec` if the instance references itself (e.g. `Eq (List a)`), else `NonRec`
     if exprMentionsIdent ctx.modName raw.name fullExpr then
-      Right (Rec [ { ann: bindAnn, ident: raw.name, expr: fullExpr } ])
+      Right (Tuple (Rec [ { ann: bindAnn, ident: raw.name, expr: fullExpr } ]) cache2)
     else
-      Right (NonRec bindAnn raw.name fullExpr)
+      Right (Tuple (NonRec bindAnn raw.name fullExpr) cache2)
 
 unwrapNewtypeArg
   :: SourceSpan
@@ -2654,27 +2664,30 @@ checkTopSCCs
   -> Map String Scheme
   -> Map String ValueDeclInfo
   -> Array SCC
-  -> Either String (Tuple (Array Bind) CheckCtx)
-checkTopSCCs ctx0 sigSchemes valMap sccs =
-  foldl step (Right (Tuple [] ctx0)) sccs
+  -> DictCache
+  -> Either String (Tuple3 (Array Bind) CheckCtx DictCache)
+checkTopSCCs ctx0 sigSchemes valMap sccs cache0 =
+  foldl step (Right (Tuple3 [] ctx0 cache0)) sccs
   where
   step acc scc = case acc of
     Left err -> Left err
-    Right (Tuple binds ctx) -> do
-      Tuple newBind ctx' <- checkOneTopSCC ctx sigSchemes valMap scc
-      Right (Tuple (Array.snoc binds newBind) ctx')
+    Right (Tuple3 binds ctx cache) -> do
+      Tuple3 newBind ctx' cache' <- checkOneTopSCC ctx sigSchemes valMap scc cache
+      Right (Tuple3 (Array.snoc binds newBind) ctx' cache')
 
 checkOneTopSCC
   :: CheckCtx
   -> Map String Scheme
   -> Map String ValueDeclInfo
   -> SCC
-  -> Either String (Tuple Bind CheckCtx)
-checkOneTopSCC ctx sigSchemes valMap scc = do
+  -> DictCache
+  -> Either String (Tuple3 Bind CheckCtx DictCache)
+checkOneTopSCC ctx sigSchemes valMap scc cache0 = do
   let
     names = case scc of
       Acyclic n -> [ n ]
       Cyclic ns -> ns
+    sccForbid = Set.fromFoldable names
     isRec = case scc of
       Acyclic _ -> false
       Cyclic _ -> true
@@ -2738,8 +2751,9 @@ checkOneTopSCC ctx sigSchemes valMap scc = do
                 , classMap: ctx.allClassesByFqn
                 , givens
                 , instances: ctx.instances
+                , forbidNames: sccForbid
                 }
-            coreBody <- zonkExpr zctx item.expr
+            Tuple coreBody cache' <- zonkExpr zctx item.expr st.cache
             let
               bodyCfTy = tyToCoreFn stImp.subst Map.empty explicitScheme.ty
               coreExpr = wrapConstraintLambdas item.span explicitScheme.constraints bodyCfTy coreBody
@@ -2751,7 +2765,7 @@ checkOneTopSCC ctx sigSchemes valMap scc = do
                 , meta: Nothing
                 }
                 st.env
-            Right { env: env', coreItems: Array.snoc st.coreItems { ann, ident: item.name, expr: coreExpr } }
+            Right { env: env', coreItems: Array.snoc st.coreItems { ann, ident: item.name, expr: coreExpr }, cache: cache' }
           Nothing -> do
             stImp <- improveConstraints item.span ctx.allClassesByFqn [] ctx.instances (collectTExprConstraints item.expr) st2
             let
@@ -2763,8 +2777,9 @@ checkOneTopSCC ctx sigSchemes valMap scc = do
                 , classMap: ctx.allClassesByFqn
                 , givens: []
                 , instances: ctx.instances
+                , forbidNames: sccForbid
                 }
-            coreExpr <- zonkExpr zctx item.expr
+            Tuple coreExpr cache' <- zonkExpr zctx item.expr st.cache
             let
               coreTy = schemeToCoreFn stImp.subst gen.metaNames gen.scheme
               ann = typedAnn item.span coreTy Nothing
@@ -2774,9 +2789,9 @@ checkOneTopSCC ctx sigSchemes valMap scc = do
                 , meta: Nothing
                 }
                 st.env
-            Right { env: env', coreItems: Array.snoc st.coreItems { ann, ident: item.name, expr: coreExpr } }
+            Right { env: env', coreItems: Array.snoc st.coreItems { ann, ident: item.name, expr: coreExpr }, cache: cache' }
     )
-    (Right { env: ctx.env, coreItems: [] })
+    (Right { env: ctx.env, coreItems: [], cache: cache0 })
     checkedItems
 
   let
@@ -2788,7 +2803,7 @@ checkOneTopSCC ctx sigSchemes valMap scc = do
           Just b -> NonRec b.ann b.ident b.expr
           Nothing -> Rec []
 
-  Right (Tuple finalBind (ctx { env = finalRes.env, localEnv = Map.empty }))
+  Right (Tuple3 finalBind (ctx { env = finalRes.env, localEnv = Map.empty }) finalRes.cache)
 
 checkDeclGroup
   :: CheckCtx
@@ -3157,11 +3172,30 @@ checkExpr ctx span expr expectedTy0 st0 =
         let
           expSc = flattenTopScheme expectedTy
         in
-          if Array.null expSc.vars && Array.null expSc.constraints then do
-            Tuple3 e0 t0 st1 <- inferExpr ctx expr st0
-            let Tuple3 e1 t1 st1b = instantiateRankN span e0 (applySubst st1.subst t0) st1
-            st2 <- unify span t1 expectedTy st1b
-            Right (Tuple e1 st2)
+          if Array.null expSc.vars && Array.null expSc.constraints then
+            case expr of
+              ExprVar varSp mMod name ->
+                -- Match PureScript's `Subsumption.subsumes'`: checking a bare Var
+                -- against a monomorphic expected type instantiates its quantifiers
+                -- and applies class dicts without wrapping in `TypeApp`.
+                case lookupVar ctx mMod name of
+                  Nothing -> do
+                    Tuple3 e0 _ st1 <- inferExpr ctx expr st0
+                    Right (Tuple e0 st1)
+                  Just info -> do
+                    let
+                      Tuple inst st1 = instantiate info.scheme st0
+                      ann = { span: varSp, ty: inst.ty, meta: info.meta }
+                      baseNode = TVar ann info.qualified
+                      withDicts = foldl (\acc c -> TDictApp ann acc c) baseNode inst.constraints
+                      Tuple3 e1 t1 st1b = instantiateRankN span withDicts (applySubst st1.subst inst.ty) st1
+                    st2 <- unify span t1 expectedTy st1b
+                    Right (Tuple e1 st2)
+              _ -> do
+                Tuple3 e0 t0 st1 <- inferExpr ctx expr st0
+                let Tuple3 e1 t1 st1b = instantiateRankN span e0 (applySubst st1.subst t0) st1
+                st2 <- unify span t1 expectedTy st1b
+                Right (Tuple e1 st2)
           else do
             Tuple3 e0 t0 st1 <- inferExpr ctx expr st0
             let
@@ -3880,22 +3914,23 @@ checkBinder ctx pat expectedTy env st0 = case pat of
     st1 <- unify sp expectedTy annTy st0b
     checkBinder ctx inner annTy env st1
 
--- | Zonking + Dictionary Resolution: converts `TExpr` into final `tcorefn` `Expr`.
-zonkExpr :: ZonkCtx -> TExpr -> Either String Expr
+-- | Zonking + Dictionary Resolution: converts `TExpr` into final `tcorefn` `Expr`,
+-- | threading `DictCache` to hoist and memoize reusable ground dictionaries.
+zonkExpr :: ZonkCtx -> TExpr -> DictCache -> Either String (Tuple Expr DictCache)
 zonkExpr zctx = go
   where
   zAnn :: TAnn -> Ann
   zAnn a = typedAnn a.span (tyToCoreFn zctx.subst zctx.metaNames a.ty) a.meta
 
-  go = case _ of
+  go expr cache = case expr of
     TVar ann q ->
-      Right (Var (zAnn ann) q)
+      Right (Tuple (Var (zAnn ann) q) cache)
     TInstVar ann q scheme typeArgs ->
-      Right (zonkInstVar zctx.subst zctx.metaNames ann q scheme typeArgs)
+      Right (Tuple (zonkInstVar zctx.subst zctx.metaNames ann q scheme typeArgs) cache)
     TDictApp ann inner constraint -> do
-      innerCore <- go inner
-      dictExpr <- solveConstraint ann.span zctx.subst zctx.metaNames zctx.classMap zctx.givens zctx.instances constraint
-      Right (App (typedAnn ann.span (tyToCoreFn zctx.subst zctx.metaNames ann.ty) (Just IsSyntheticApp)) innerCore dictExpr)
+      Tuple innerCore cache1 <- go inner cache
+      Tuple dictExpr cache2 <- solveConstraintCached ann.span zctx.subst zctx.metaNames zctx.classMap zctx.givens zctx.instances zctx.forbidNames constraint cache1
+      Right (Tuple (App (typedAnn ann.span (tyToCoreFn zctx.subst zctx.metaNames ann.ty) (Just IsSyntheticApp)) innerCore dictExpr) cache2)
     TAbsDicts ann cs inner -> do
       let
         dictPrefix = "$rdict_" <> show (Array.length zctx.givens) <> "_"
@@ -3919,74 +3954,77 @@ zonkExpr zctx = go
           Right { subst: zctx.subst, nextMeta: zctx.nextMeta }
         else
           improveConstraints ann.span zctx.classMap nextGivens zctx.instances innerCs { subst: zctx.subst, nextMeta: zctx.nextMeta }
-      innerCore <- zonkExpr (zctx { subst = stImp.subst, nextMeta = stImp.nextMeta, givens = nextGivens }) inner
+      Tuple innerCore cache1 <- zonkExpr (zctx { subst = stImp.subst, nextMeta = stImp.nextMeta, givens = nextGivens }) inner cache
       let innerCfTy = tyToCoreFn stImp.subst zctx.metaNames (flattenTopScheme ann.ty).ty
-      Right (wrapConstraintLambdasNamed dictPrefix ann.span resolvedCs innerCfTy innerCore)
+      Right (Tuple (wrapConstraintLambdasNamed dictPrefix ann.span resolvedCs innerCfTy innerCore) cache1)
     TLiteral ann lit -> do
-      lit' <- traverseLit go lit
-      Right (Literal (zAnn ann) lit')
+      Tuple lit' cache1 <- traverseLitState go lit cache
+      Right (Tuple (Literal (zAnn ann) lit') cache1)
     TAccessor ann field e -> do
-      e' <- go e
-      Right (Accessor (zAnn ann) field e')
+      Tuple e' cache1 <- go e cache
+      Right (Tuple (Accessor (zAnn ann) field e') cache1)
     TObjectUpdate ann base updates -> do
-      base' <- go base
-      updates' <- traverseEither (\(Tuple k v) -> map (Tuple k) (go v)) updates
+      Tuple base' cache1 <- go base cache
+      Tuple updates' cache2 <- traverseStateEither (\(Tuple k v) c -> do
+        Tuple v' c' <- go v c
+        Right (Tuple (Tuple k v') c')) updates cache1
       let
         updatedKeys = Set.fromFoldable (map (\(Tuple k _) -> k) updates)
         copyKeys = case applySubst zctx.subst ann.ty of
           TRecord (TRow allFields Nothing) ->
             Just (Array.mapMaybe (\(Tuple k _) -> if Set.member k updatedKeys then Nothing else Just k) allFields)
           _ -> Nothing
-      Right (ObjectUpdate (zAnn ann) base' copyKeys updates')
+      Right (Tuple (ObjectUpdate (zAnn ann) base' copyKeys updates') cache2)
     TAbs ann param body -> do
-      body' <- go body
-      Right (Abs (zAnn ann) param body')
+      Tuple body' cache1 <- go body cache
+      Right (Tuple (Abs (zAnn ann) param body') cache1)
     TAppExpr ann fn arg -> do
-      fn' <- go fn
-      arg' <- go arg
-      Right (App (zAnn ann) fn' arg')
+      Tuple fn' cache1 <- go fn cache
+      Tuple arg' cache2 <- go arg cache1
+      Right (Tuple (App (zAnn ann) fn' arg') cache2)
     TCase ann scs alts -> do
-      scs' <- traverseEither go scs
-      alts' <- traverseEither zonkAlt alts
-      Right (Case (zAnn ann) scs' alts')
+      Tuple scs' cache1 <- traverseStateEither go scs cache
+      Tuple alts' cache2 <- traverseStateEither zonkAlt alts cache1
+      Right (Tuple (Case (zAnn ann) scs' alts') cache2)
     TLet ann binds body -> do
-      binds' <- traverseEither zonkBind binds
-      body' <- go body
-      Right (Let (zAnn ann) binds' body')
+      Tuple binds' cache1 <- traverseStateEither zonkBind binds cache
+      Tuple body' cache2 <- go body cache1
+      Right (Tuple (Let (zAnn ann) binds' body') cache2)
 
-  zonkBind = case _ of
+  zonkBind tb cache = case tb of
     TNonRec ann mScheme localMetas ident e -> do
       let
         merged = Map.union localMetas zctx.metaNames
         bindAnn = case mScheme of
           Just sc -> typedAnn ann.span (schemeToCoreFn zctx.subst merged sc) ann.meta
           Nothing -> typedAnn ann.span (tyToCoreFn zctx.subst merged ann.ty) ann.meta
-      e' <- zonkExpr (zctx { metaNames = merged }) e
-      Right (NonRec bindAnn ident e')
+      Tuple e' cache1 <- zonkExpr (zctx { metaNames = merged }) e cache
+      Right (Tuple (NonRec bindAnn ident e') cache1)
     TRec bs -> do
-      bs' <- traverseEither
-        (\b -> do
+      Tuple bs' cache1 <- traverseStateEither
+        (\b c -> do
           let
             merged = Map.union b.metaNames zctx.metaNames
             bindAnn = case b.scheme of
               Just sc -> typedAnn b.ann.span (schemeToCoreFn zctx.subst merged sc) b.ann.meta
               Nothing -> typedAnn b.ann.span (tyToCoreFn zctx.subst merged b.ann.ty) b.ann.meta
-          e' <- zonkExpr (zctx { metaNames = merged }) b.expr
-          Right { ann: bindAnn, ident: b.ident, expr: e' }
+          Tuple e' c' <- zonkExpr (zctx { metaNames = merged }) b.expr c
+          Right (Tuple { ann: bindAnn, ident: b.ident, expr: e' } c')
         )
         bs
-      Right (Rec bs')
+        cache
+      Right (Tuple (Rec bs') cache1)
 
-  zonkAlt = case _ of
+  zonkAlt alt cache = case alt of
     TCaseAlt binders body -> do
-      body' <- go body
-      Right (CaseAlternative (map zonkBinder binders) (Right body'))
+      Tuple body' cache1 <- go body cache
+      Right (Tuple (CaseAlternative (map zonkBinder binders) (Right body')) cache1)
     TCaseAltGuarded binders guards -> do
-      guards' <- traverseEither (\(Tuple g e) -> do
-        g' <- go g
-        e' <- go e
-        Right (Tuple g' e')) guards
-      Right (CaseAlternative (map zonkBinder binders) (Left guards'))
+      Tuple guards' cache1 <- traverseStateEither (\(Tuple g e) c -> do
+        Tuple g' c1 <- go g c
+        Tuple e' c2 <- go e c1
+        Right (Tuple (Tuple g' e') c2)) guards cache
+      Right (Tuple (CaseAlternative (map zonkBinder binders) (Left guards')) cache1)
 
   zonkBinder = case _ of
     TNullBinder ann -> NullBinder (zAnn ann)
@@ -4030,15 +4068,33 @@ mapLit f = case _ of
   ArrayLiteral xs -> ArrayLiteral (map f xs)
   ObjectLiteral fs -> ObjectLiteral (map (\(Tuple k v) -> Tuple k (f v)) fs)
 
-traverseLit :: forall e a b. (a -> Either e b) -> Literal a -> Either e (Literal b)
-traverseLit f = case _ of
-  IntLiteral n -> Right (IntLiteral n)
-  NumberLiteral n -> Right (NumberLiteral n)
-  StringLiteral s -> Right (StringLiteral s)
-  CharLiteral c -> Right (CharLiteral c)
-  BooleanLiteral b -> Right (BooleanLiteral b)
-  ArrayLiteral xs -> map ArrayLiteral (traverseEither f xs)
-  ObjectLiteral fs -> map ObjectLiteral (traverseEither (\(Tuple k v) -> map (Tuple k) (f v)) fs)
+traverseStateEither :: forall e s a b. (a -> s -> Either e (Tuple b s)) -> Array a -> s -> Either e (Tuple (Array b) s)
+traverseStateEither f xs s0 =
+  foldl
+    (\acc x -> case acc of
+      Left err -> Left err
+      Right (Tuple ys s) -> case f x s of
+        Left err -> Left err
+        Right (Tuple y s') -> Right (Tuple (Array.snoc ys y) s')
+    )
+    (Right (Tuple [] s0))
+    xs
+
+traverseLitState :: forall e s a b. (a -> s -> Either e (Tuple b s)) -> Literal a -> s -> Either e (Tuple (Literal b) s)
+traverseLitState f lit s = case lit of
+  IntLiteral n -> Right (Tuple (IntLiteral n) s)
+  NumberLiteral n -> Right (Tuple (NumberLiteral n) s)
+  StringLiteral str -> Right (Tuple (StringLiteral str) s)
+  CharLiteral c -> Right (Tuple (CharLiteral c) s)
+  BooleanLiteral b -> Right (Tuple (BooleanLiteral b) s)
+  ArrayLiteral xs -> do
+    Tuple xs' s' <- traverseStateEither f xs s
+    Right (Tuple (ArrayLiteral xs') s')
+  ObjectLiteral fs -> do
+    Tuple fs' s' <- traverseStateEither (\(Tuple k v) st -> do
+      Tuple v' st' <- f v st
+      Right (Tuple (Tuple k v') st')) fs s
+    Right (Tuple (ObjectLiteral fs') s')
 
 -- | Lower surface `TypeExpr` into `Scheme` / `Ty` (resolving imports & expanding synonyms).
 lowerTypeToScheme :: TypeLowerCtx -> TypeExpr -> Either String Scheme

@@ -5,7 +5,7 @@
 <h1 align="center">μ (mu)</h1>
 
 <p align="center">
-  <strong>An experimental PureScript frontend written in PureScript, emitting typed IR (<code>tcorefn</code>) for interchangeable backends. Self-hosting in one formula: <code>build(μ, source(μ)) ≃ μ</code>.</strong>
+  <strong>An experimental PureScript frontend written in PureScript, emitting typed IR (<code>tcorefn</code>) for interchangeable backends.</strong>
 </p>
 
 ---

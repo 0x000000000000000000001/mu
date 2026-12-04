@@ -287,4 +287,17 @@ export const expandGlobs = (patterns) => () => {
 
 export const finishProfile = () => () => {};
 
-export const ptrId = () => 0;
+export const joinInts = (sep) => (xs) => xs.join(sep);
+export const newTypeTable = () => ({ byJson: new Map(), items: [] });
+export const ttLookupPtr = () => () => -1;
+export const ttIntern = (tb) => () => (json) => {
+  let id = tb.byJson.get(json);
+  if (id === undefined) {
+    id = tb.items.length;
+    tb.byJson.set(json, id);
+    tb.items.push(json);
+  }
+  return id;
+};
+export const ttSeq = (tb) => () => tb;
+export const ttEntriesJson = (tb) => "[" + tb.items.join(",") + "]";

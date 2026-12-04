@@ -27,6 +27,13 @@ module Mu.FFI.Host
   , charFromCode
   , escapeJsonString
   , joinStrings
+  , joinInts
+  , TypeTableBuf
+  , newTypeTable
+  , ttLookupPtr
+  , ttIntern
+  , ttSeq
+  , ttEntriesJson
   , LineBuf
   , mkLineBuf
   , lineBufLen
@@ -44,7 +51,6 @@ module Mu.FFI.Host
   , parMap
   , expandGlobs
   , finishProfile
-  , ptrId
   ) where
 
 import Prelude
@@ -117,6 +123,13 @@ foreign import parseHexIntImpl :: String -> IntResult
 foreign import charFromCode :: Int -> Char
 foreign import escapeJsonString :: String -> String
 foreign import joinStrings :: String -> Array String -> String
+foreign import joinInts :: String -> Array Int -> String
+foreign import data TypeTableBuf :: Type
+foreign import newTypeTable :: Int -> TypeTableBuf
+foreign import ttLookupPtr :: forall a. TypeTableBuf -> a -> Int
+foreign import ttIntern :: forall a. TypeTableBuf -> a -> String -> Int
+foreign import ttSeq :: TypeTableBuf -> Int -> TypeTableBuf
+foreign import ttEntriesJson :: TypeTableBuf -> String
 foreign import data LineBuf :: Type
 foreign import mkLineBuf :: String -> LineBuf
 foreign import lineBufLen :: LineBuf -> Int
@@ -134,7 +147,6 @@ foreign import isUnicodeOp :: Int -> Boolean
 foreign import parMap :: forall a b. (a -> b) -> Array a -> Array b
 foreign import expandGlobs :: Array String -> Effect (Array String)
 foreign import finishProfile :: Effect Unit
-foreign import ptrId :: forall a. a -> Int
 
 parseNumber :: String -> Maybe Number
 parseNumber s =
