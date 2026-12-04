@@ -7,6 +7,7 @@ module Mu.Type.Unify
   , instantiateWithArgs
   , unify
   , generalize
+  , generalizeLocal
   ) where
 
 import Prelude
@@ -122,6 +123,39 @@ generalize envMetas subst ty =
     { scheme: { vars: pickNames.vars, constraints: [], ty: schemeTy }
     , metaNames: pickNames.mapping
     }
+
+-- | Capture-avoiding generalization for nested `let`/`where` bindings:
+-- | uses meta-unique names (`_t<metaId>`) so inner generalized type variables
+-- | can never shadow enclosing generalized or explicit `forall` variables during
+-- | zonking or AOT monomorphization.
+generalizeLocal :: Set Int -> Subst -> Ty -> { scheme :: Scheme, metaNames :: Map Int String }
+generalizeLocal envMetas subst ty =
+  let
+    zTy = applySubst subst ty
+    metas = Array.filter (\m -> not (Set.member m envMetas)) (freeMetas subst zTy)
+    usedRigids = freeRigidVars zTy
+    pickNames =
+      foldl
+        (\acc m ->
+          let name = nextLocalVarName ("_t" <> show m) acc.used
+          in
+            { used: Set.insert name acc.used
+            , vars: Array.snoc acc.vars name
+            , mapping: Map.insert m name acc.mapping
+            , metaToRigid: Map.insert m (TRigid name) acc.metaToRigid
+            }
+        )
+        { used: usedRigids, vars: [], mapping: Map.empty, metaToRigid: Map.empty }
+        metas
+    schemeTy = applySubst pickNames.metaToRigid zTy
+  in
+    { scheme: { vars: pickNames.vars, constraints: [], ty: schemeTy }
+    , metaNames: pickNames.mapping
+    }
+
+nextLocalVarName :: String -> Set String -> String
+nextLocalVarName cand used =
+  if Set.member cand used then nextLocalVarName (cand <> "_") used else cand
 
 nextVarName :: Int -> Set String -> String
 nextVarName idx used =

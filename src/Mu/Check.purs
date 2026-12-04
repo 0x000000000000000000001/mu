@@ -29,7 +29,7 @@ import Mu.Syntax.Ast (Associativity, CaseBranch, ClassMemberDecl, ConstraintExpr
 import Mu.Syntax.Desugar (desugarBinder, desugarExpr, desugarLetBinding)
 import Mu.Type.Entailment (DictCache, GivenDict, InstanceIndex, appendInstances, emptyDictCache, finishDictCache, improveConstraints, prependInstances, solveConstraintCached)
 import Mu.Type.Types (TyConstraint, Scheme, Subst, Ty(..), applySubst, emptySubst, freeMetas, freeRigidVars, mkAdtApp, monoScheme, schemeToCoreFn, substRigid, substRigidConstraint, tyToCoreFn)
-import Mu.Type.Unify (UnifyState, emptyUnifyState, freshMeta, freshName, generalize, instantiate, instantiateWithArgs, unify)
+import Mu.Type.Unify (UnifyState, emptyUnifyState, freshMeta, freshName, generalize, generalizeLocal, instantiate, instantiateWithArgs, unify)
 
 type CheckOutput =
   { coreModule :: Module
@@ -3704,7 +3704,7 @@ checkOneLocalSCC ctx bindMap scc st0 = do
                 Just explicitSc ->
                   { item, scheme: explicitSc, metaNames: Map.empty }
                 Nothing ->
-                  let g = generalize noGenMetas st2.subst item.ty
+                  let g = generalizeLocal noGenMetas st2.subst item.ty
                   in { item, scheme: g.scheme, metaNames: g.metaNames }
             )
             items
