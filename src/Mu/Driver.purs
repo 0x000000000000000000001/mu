@@ -1,8 +1,13 @@
 module Mu.Driver
   ( SourceInput
   , CompiledModule
+  , CompiledModuleMem
+  , IncrementalOptions
+  , IncrementalResult
   , compileModules
+  , compileModulesMem
   , compileIncremental
+  , compileIncrementalWith
   ) where
 
 import Prelude
@@ -21,6 +26,7 @@ import Mu.Check (GlobalEnv, checkModule, emptyGlobalEnv, extendGlobalEnv)
 import Mu.Check.SCC (SCC(..), computeSCCs)
 import Mu.CoreFn.ToJson (moduleToJson)
 import Mu.CoreFn.Types (ModuleName)
+import Mu.CoreFn.Types as CoreFn
 import Mu.FFI.Host as Host
 import Mu.Module.Externs (ManifestEntry, decodeInterface, decodeLocalInsts, decodeManifest, encodeInterface, encodeLocalInsts, encodeManifest)
 import Mu.Module.Interface (ClassInfo, InstanceInfo, ModuleInterface)
@@ -38,6 +44,31 @@ type CompiledModule =
   , json :: String
   }
 
+type CompiledModuleMem =
+  { modKey :: String
+  , moduleName :: ModuleName
+  , modulePath :: String
+  , coreModule :: CoreFn.Module
+  , interface :: ModuleInterface
+  , ifaceHash :: String
+  , transInstHash :: String
+  , json :: Maybe String
+  }
+
+type IncrementalOptions =
+  { outputDir :: String
+  , cacheDir :: String
+  , emitCoreFnJson :: Boolean
+  , quiet :: Boolean
+  }
+
+type IncrementalResult =
+  { compiled :: Array CompiledModuleMem
+  , cachedKeys :: Array String
+  , orderedKeys :: Array String
+  , interfaces :: Map ModuleName ModuleInterface
+  }
+
 type ParsedInput =
   { path :: String
   , key :: String
@@ -48,7 +79,9 @@ type ParsedInput =
 type LevelCompiled =
   { modKey :: String
   , moduleName :: ModuleName
-  , json :: String
+  , modulePath :: String
+  , coreModule :: CoreFn.Module
+  , json :: Maybe String
   , interface :: ModuleInterface
   , localClasses :: Array ClassInfo
   , localInstances :: Array InstanceInfo
@@ -112,14 +145,23 @@ type IncState =
   , pendingCleanInsts :: ChunkBuf String
   , globalEnv :: GlobalEnv
   , recompiled :: ChunkBuf Host.WriteOutputItem
+  , compiledMem :: ChunkBuf CompiledModuleMem
+  , cachedKeys :: ChunkBuf String
   , cacheWrites :: ChunkBuf Host.WriteFileItem
   , newManifest :: ChunkBuf ManifestEntry
   , manifestDirty :: Boolean
   }
 
--- | Pure in-memory multi-module compiler (no disk cache).
+-- | Pure in-memory multi-module compiler (no disk cache, emits corefn JSON strings).
 compileModules :: Array SourceInput -> Either String (Array CompiledModule)
-compileModules inputs = do
+compileModules inputs =
+  map
+    (map (\m -> { moduleName: m.moduleName, json: case m.json of Just j -> j; Nothing -> moduleToJson m.coreModule }))
+    (compileModulesMem true inputs)
+
+-- | Pure in-memory multi-module compiler returning full TAST `CoreFn.Module` values.
+compileModulesMem :: Boolean -> Array SourceInput -> Either String (Array CompiledModuleMem)
+compileModulesMem emitJson inputs = do
   parsed <- collectEither (Host.parMap parseOne inputs)
   let
     byKey :: Map String ParsedInput
@@ -135,15 +177,27 @@ compileModules inputs = do
       Left err -> Left err
       Right st -> do
         levelInputs <- lookupParsedLevel byKey levelKeys
-        levelRes <- collectEither (Host.parMap (compileOnePure st.ifaces st.globalEnv) levelInputs)
+        levelRes <- collectEither (Host.parMap (compileOnePure emitJson st.ifaces st.globalEnv) levelInputs)
         let
           merged =
             foldl
               (\s r ->
-                { out: pushBuf s.out { moduleName: r.moduleName, json: r.json }
-                , ifaces: Map.insert r.moduleName r.interface s.ifaces
-                , globalEnv: extendGlobalEnv r.localClasses r.localInstances s.globalEnv
-                }
+                let
+                  mem =
+                    { modKey: r.modKey
+                    , moduleName: r.moduleName
+                    , modulePath: r.modulePath
+                    , coreModule: r.coreModule
+                    , interface: r.interface
+                    , ifaceHash: r.ifaceHash
+                    , transInstHash: r.transInstHash
+                    , json: r.json
+                    }
+                in
+                  { out: pushBuf s.out mem
+                  , ifaces: Map.insert r.moduleName r.interface s.ifaces
+                  , globalEnv: extendGlobalEnv r.localClasses r.localInstances s.globalEnv
+                  }
               )
               st
               levelRes
@@ -153,11 +207,31 @@ compileModules inputs = do
     levels
   Right (finishBuf finalSt.out)
 
--- | Full incremental + DAG-parallel compiler backed by `<outputDir>/.mu-cache/`.
+-- | Full incremental + DAG-parallel compiler backed by `<outputDir>/.mu-cache/` (writes `corefn.json`).
 compileIncremental :: String -> Boolean -> Array String -> Effect (Either String Unit)
 compileIncremental outputDir quiet paths = do
+  res <-
+    compileIncrementalWith
+      { outputDir
+      , cacheDir: outputDir <> "/.mu-cache"
+      , emitCoreFnJson: true
+      , quiet
+      }
+      (\_ -> pure unit)
+      paths
+  pure (map (\_ -> unit) res)
+
+-- | Configurable incremental + DAG-parallel compiler supporting pure in-memory TAST delivery
+-- | (`emitCoreFnJson: false`) and per-level streaming callbacks (`onLevel`).
+compileIncrementalWith
+  :: IncrementalOptions
+  -> (Array CompiledModuleMem -> Effect Unit)
+  -> Array String
+  -> Effect (Either String IncrementalResult)
+compileIncrementalWith opts onLevel paths = do
   let
-    cacheDir = outputDir <> "/.mu-cache"
+    outputDir = opts.outputDir
+    cacheDir = opts.cacheDir
     manifestPath = cacheDir <> "/manifest.txt"
     packPath = cacheDir <> "/externs.pack"
     ifaceKey k = k <> ".iface"
@@ -188,12 +262,13 @@ compileIncremental outputDir quiet paths = do
     Just missingPath ->
       pure (Left ("mu: failed to read " <> missingPath <> ": file not found"))
     Nothing -> do
-      -- 3. Verify corefn.json exists for any path present in manifest (pack keys already checked in memory)
+      -- 3. Verify corefn.json exists only when JSON emission is enabled (pack keys already checked in memory)
       let
         candEntries =
           Array.mapMaybe (\st -> Map.lookup st.path manifestByPath) srcStats
         corefnCheckPaths =
-          map (\e -> corefnPath e.modKey) candEntries
+          if opts.emitCoreFnJson then map (\e -> corefnPath e.modKey) candEntries
+          else []
       corefnStats <-
         if Array.null corefnCheckPaths then pure []
         else Host.statFilesPar corefnCheckPaths
@@ -204,7 +279,7 @@ compileIncremental outputDir quiet paths = do
 
         entryFilesOk :: ManifestEntry -> Boolean
         entryFilesOk e =
-          Set.member (corefnPath e.modKey) existingCorefns
+          (not opts.emitCoreFnJson || Set.member (corefnPath e.modKey) existingCorefns)
             && Set.member (ifaceKey e.modKey) existingPackKeys
             && (not e.hasInsts || Set.member (instsKey e.modKey) existingPackKeys)
 
@@ -234,8 +309,17 @@ compileIncremental outputDir quiet paths = do
         toReadStatsArr = finishBuf partitioned.toReadStats
 
       -- Fast no-op exit: every source file matches manifest mtime+size, all outputs & cache entries exist, and no files were removed.
-      if Array.null toReadStatsArr && partitioned.cleanNodes.len == Map.size manifestByPath then
-        pure (Right unit)
+      if Array.null toReadStatsArr && partitioned.cleanNodes.len == Map.size manifestByPath then do
+        let
+          cleanKeys = map (\n -> n.modKey) (finishBuf partitioned.cleanNodes)
+        pure
+          (Right
+            { compiled: []
+            , cachedKeys: cleanKeys
+            , orderedKeys: cleanKeys
+            , interfaces: Map.empty
+            }
+          )
       else do
         -- 4. Parallel read + hash + parse only for files that changed or are new
         readItems <-
@@ -313,11 +397,13 @@ compileIncremental outputDir quiet paths = do
                         , pendingCleanInsts: emptyBuf
                         , globalEnv: emptyGlobalEnv
                         , recompiled: emptyBuf
+                        , compiledMem: emptyBuf
+                        , cachedKeys: emptyBuf
                         , cacheWrites: emptyBuf
                         , newManifest: emptyBuf
                         , manifestDirty: not (Array.null readNodes) || Array.length allNodes /= Map.size manifestByPath
                         }
-                    eFinal <- runLevels outputDir packPath ifaceKey instsKey byKey levels 0 initSt
+                    eFinal <- runLevels opts onLevel packPath ifaceKey instsKey byKey levels 0 initSt
                     case eFinal of
                       Left err -> pure (Left err)
                       Right finalSt -> do
@@ -325,8 +411,8 @@ compileIncremental outputDir quiet paths = do
                           recompiledArr = finishBuf finalSt.recompiled
                           cacheWritesArr = finishBuf finalSt.cacheWrites
                         wrOut <-
-                          if Array.null recompiledArr then pure { ok: true, error: "" }
-                          else Host.writeOutputsPar outputDir quiet recompiledArr
+                          if not opts.emitCoreFnJson || Array.null recompiledArr then pure { ok: true, error: "" }
+                          else Host.writeOutputsPar outputDir opts.quiet recompiledArr
                         if not wrOut.ok then
                           pure (Left wrOut.error)
                         else do
@@ -350,10 +436,18 @@ compileIncremental outputDir quiet paths = do
                             if not wrManifest.ok then
                               pure (Left wrManifest.error)
                             else
-                              pure (Right unit)
+                              pure
+                                (Right
+                                  { compiled: finishBuf finalSt.compiledMem
+                                  , cachedKeys: finishBuf finalSt.cachedKeys
+                                  , orderedKeys
+                                  , interfaces: finalSt.loadedIfaces
+                                  }
+                                )
 
 runLevels
-  :: String
+  :: IncrementalOptions
+  -> (Array CompiledModuleMem -> Effect Unit)
   -> String
   -> (String -> String)
   -> (String -> String)
@@ -362,7 +456,7 @@ runLevels
   -> Int
   -> IncState
   -> Effect (Either String IncState)
-runLevels outputDir packPath ifaceKey instsKey byKey levels idx st =
+runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
   case Array.index levels idx of
     Nothing -> pure (Right st)
     Just levelKeys -> do
@@ -401,6 +495,8 @@ runLevels outputDir packPath ifaceKey instsKey byKey levels idx st =
                     else s.pendingCleanInsts
                 , globalEnv: s.globalEnv
                 , recompiled: s.recompiled
+                , compiledMem: s.compiledMem
+                , cachedKeys: pushBuf s.cachedKeys c.key
                 , cacheWrites: s.cacheWrites
                 , newManifest: pushBuf s.newManifest c.entry
                 , manifestDirty: s.manifestDirty
@@ -408,7 +504,7 @@ runLevels outputDir packPath ifaceKey instsKey byKey levels idx st =
               )
               st
               cleanArr
-        runLevels outputDir packPath ifaceKey instsKey byKey levels (idx + 1) st1
+        runLevels opts onLevel packPath ifaceKey instsKey byKey levels (idx + 1) st1
       else do
         -- 1. Flush any pending clean modules' .insts into globalEnv in exact topological order
         eGlobal <- flushPendingInsts packPath instsKey (finishBuf st.pendingCleanInsts) st.globalEnv
@@ -484,7 +580,7 @@ runLevels outputDir packPath ifaceKey instsKey byKey levels idx st =
                       Right jobs -> do
                         let
                           compiledRes =
-                            Host.parMap (compileOneInc loadedIfaces1 globalEnv1 st.curHashes) jobs
+                            Host.parMap (compileOneInc opts.emitCoreFnJson loadedIfaces1 globalEnv1 st.curHashes) jobs
                         case collectLevelErrors compiledRes of
                           Left err -> pure (Left err)
                           Right compiledArr -> do
@@ -504,9 +600,11 @@ runLevels outputDir packPath ifaceKey instsKey byKey levels idx st =
                                   , manifestDirty = true
                                   }
 
-                              stNext =
+                              merged =
                                 foldl
-                                  (\s key ->
+                                  (\acc key ->
+                                    let s = acc.st
+                                    in
                                     case Map.lookup key compiledByKey of
                                       Just r ->
                                         let
@@ -532,37 +630,68 @@ runLevels outputDir packPath ifaceKey instsKey byKey levels idx st =
                                               pushBuf cw1 { path: instsKey r.modKey, content: r.instsStr }
                                             else
                                               cw1
+                                          mem =
+                                            { modKey: r.modKey
+                                            , moduleName: r.moduleName
+                                            , modulePath: r.modulePath
+                                            , coreModule: r.coreModule
+                                            , interface: r.interface
+                                            , ifaceHash: r.ifaceHash
+                                            , transInstHash: r.transInstHash
+                                            , json: r.json
+                                            }
+                                          recomp1 = case r.json of
+                                            Just j -> pushBuf s.recompiled { modName: r.modKey, json: j }
+                                            Nothing -> s.recompiled
+                                          -- Retain in-memory CFModule when library mode is requested (not emitCoreFnJson)
+                                          -- so JSON-only CLI runs do not retain 2,711 ASTs in RAM simultaneously.
+                                          memBuf1 =
+                                            if opts.emitCoreFnJson then s.compiledMem
+                                            else pushBuf s.compiledMem mem
                                         in
-                                          { curHashes: Map.insert r.modKey { ifaceHash: r.ifaceHash, transInstHash: r.transInstHash } s.curHashes
-                                          , loadedIfaces: Map.insert r.moduleName r.interface s.loadedIfaces
-                                          , loadedIfaceKeys: Set.insert r.modKey s.loadedIfaceKeys
-                                          , pendingCleanInsts: s.pendingCleanInsts
-                                          , globalEnv: extendGlobalEnv r.localClasses r.localInstances s.globalEnv
-                                          , recompiled: pushBuf s.recompiled { modName: r.modKey, json: r.json }
-                                          , cacheWrites: cw2
-                                          , newManifest: pushBuf s.newManifest entry
-                                          , manifestDirty: true
+                                          { st:
+                                              { curHashes: Map.insert r.modKey { ifaceHash: r.ifaceHash, transInstHash: r.transInstHash } s.curHashes
+                                              , loadedIfaces: Map.insert r.moduleName r.interface s.loadedIfaces
+                                              , loadedIfaceKeys: Set.insert r.modKey s.loadedIfaceKeys
+                                              , pendingCleanInsts: s.pendingCleanInsts
+                                              , globalEnv: extendGlobalEnv r.localClasses r.localInstances s.globalEnv
+                                              , recompiled: recomp1
+                                              , compiledMem: memBuf1
+                                              , cachedKeys: s.cachedKeys
+                                              , cacheWrites: cw2
+                                              , newManifest: pushBuf s.newManifest entry
+                                              , manifestDirty: true
+                                              }
+                                          , levelMems: pushBuf acc.levelMems mem
                                           }
                                       Nothing ->
                                         case Map.lookup key cleanByKey of
                                           Just c ->
-                                            { curHashes: Map.insert c.key { ifaceHash: c.entry.ifaceHash, transInstHash: c.entry.transInstHash } s.curHashes
-                                            , loadedIfaces: s.loadedIfaces
-                                            , loadedIfaceKeys: s.loadedIfaceKeys
-                                            , pendingCleanInsts:
-                                                if c.entry.hasInsts then pushBuf s.pendingCleanInsts c.key
-                                                else s.pendingCleanInsts
-                                            , globalEnv: s.globalEnv
-                                            , recompiled: s.recompiled
-                                            , cacheWrites: s.cacheWrites
-                                            , newManifest: pushBuf s.newManifest c.entry
-                                            , manifestDirty: s.manifestDirty
+                                            { st:
+                                                { curHashes: Map.insert c.key { ifaceHash: c.entry.ifaceHash, transInstHash: c.entry.transInstHash } s.curHashes
+                                                , loadedIfaces: s.loadedIfaces
+                                                , loadedIfaceKeys: s.loadedIfaceKeys
+                                                , pendingCleanInsts:
+                                                    if c.entry.hasInsts then pushBuf s.pendingCleanInsts c.key
+                                                    else s.pendingCleanInsts
+                                                , globalEnv: s.globalEnv
+                                                , recompiled: s.recompiled
+                                                , compiledMem: s.compiledMem
+                                                , cachedKeys: pushBuf s.cachedKeys c.key
+                                                , cacheWrites: s.cacheWrites
+                                                , newManifest: pushBuf s.newManifest c.entry
+                                                , manifestDirty: s.manifestDirty
+                                                }
+                                            , levelMems: acc.levelMems
                                             }
-                                          Nothing -> s
+                                          Nothing -> acc
                                   )
-                                  stBase
+                                  { st: stBase, levelMems: emptyBuf }
                                   levelKeys
-                            runLevels outputDir packPath ifaceKey instsKey byKey levels (idx + 1) stNext
+                              levelMemsArr = finishBuf merged.levelMems
+                            if Array.null levelMemsArr then pure unit
+                            else onLevel levelMemsArr
+                            runLevels opts onLevel packPath ifaceKey instsKey byKey levels (idx + 1) merged.st
 
 flushPendingInsts
   :: String
@@ -639,13 +768,15 @@ loadInterfaces packPath ifaceKey curHashes ifaces0 keys0 keysToLoad =
               else
                 loadInterfaces packPath ifaceKey curHashes st1.ifaces st1.keys (Array.fromFoldable opTargetKeys)
 
-compileOnePure :: Map ModuleName ModuleInterface -> GlobalEnv -> ParsedInput -> Either String LevelCompiled
-compileOnePure ifaces globalEnv p = do
+compileOnePure :: Boolean -> Map ModuleName ModuleInterface -> GlobalEnv -> ParsedInput -> Either String LevelCompiled
+compileOnePure emitJson ifaces globalEnv p = do
   res <- checkModule ifaces globalEnv p.path p.surf
-  let json = moduleToJson res.coreModule
+  let json = if emitJson then Just (moduleToJson res.coreModule) else Nothing
   Right
     { modKey: p.key
     , moduleName: res.coreModule.moduleName
+    , modulePath: p.path
+    , coreModule: res.coreModule
     , json
     , interface: res.interface
     , localClasses: res.localClasses
@@ -659,15 +790,16 @@ compileOnePure ifaces globalEnv p = do
     }
 
 compileOneInc
-  :: Map ModuleName ModuleInterface
+  :: Boolean
+  -> Map ModuleName ModuleInterface
   -> GlobalEnv
   -> Map String ModHashes
   -> { node :: ModuleNode, parsed :: ParsedInput, localDeps :: Array String }
   -> Either String LevelCompiled
-compileOneInc ifaces globalEnv curHashes job = do
+compileOneInc emitJson ifaces globalEnv curHashes job = do
   res <- checkModule ifaces globalEnv job.node.path job.parsed.surf
   let
-    json = moduleToJson res.coreModule
+    json = if emitJson then Just (moduleToJson res.coreModule) else Nothing
     ifaceStr = encodeInterface res.interface
     ifaceHash = Host.sha256Hex ifaceStr
     hasInsts = not (Array.null res.localClasses) || not (Array.null res.localInstances)
@@ -677,6 +809,8 @@ compileOneInc ifaces globalEnv curHashes job = do
   Right
     { modKey: job.parsed.key
     , moduleName: res.coreModule.moduleName
+    , modulePath: job.node.path
+    , coreModule: res.coreModule
     , json
     , interface: res.interface
     , localClasses: res.localClasses

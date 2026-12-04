@@ -5,7 +5,7 @@
 <h1 align="center">μ (mu)</h1>
 
 <p align="center">
-  <strong>An experimental PureScript frontend written in PureScript, emitting typed IR (<code>tcorefn</code>) for interchangeable backends.</strong>
+  <strong>An experimental PureScript compiler engine written in PureScript: embed it directly in a PureScript backend to use an in-process typed IR, or use it standalone to emit the serialized version of it.</strong>
 </p>
 
 ---
@@ -35,37 +35,6 @@ The name **$\mu$** evokes a **fixed point**. Using the compiler to rebuild itsel
 - **Backend-agnostic, thin host shell.** Only a tiny OS boundary (`argv`, file I/O, stdout/stderr, exit code) sits outside pure PureScript. [`gopurs`](https://github.com/0x000000000000000000001/gopurs) (Go) may one of the backend used to build native binaries, but that choice is neither fundamental nor set in stone: any backend capable of consuming `tcorefn` (Go, JS, Rust, WASM, or future targets) can compile both `mu` and the programs it checks.
 - **Typed IR from day one (`tcorefn`).** Rather than erasing types like standard CoreFn, `mu` emits the enriched **`tcorefn`** format (`typeTable`, `dataDecls`, `classDecls`, `foreignAnnotations`, and call-site `TypeApp`) so native AOT backends can emit unboxed target code directly.
 
-## How it works
+---
 
-```text
-  PureScript (.purs)
-         │
-         ▼
-        mu           ← written in PureScript, backend-agnostic (currently built via gopurs)
-         │
-         ▼
-  corefn.json        ← typed IR (tcorefn: ADTs, classes, types, call-site TypeApp)
-         │
-         ▼
-  Target backend     ← interchangeable (currently gopurs → Go; could be JS, Rust, WASM, …)
-         │
-         ▼
-   Target binary
-```
-
-## Building, Testing & Self-Hosting Bootstrap
-
-```bash
-make dev        # Fast incremental build of bin/mu (typed purs + gopurs --dev)
-make build      # Optimized Release build of bin/mu (typed purs + gopurs)
-bash scripts/test.sh   # 19 E2E, unboxed-Go, oracle-parity & negative typechecker tests
-make bootstrap  # Rebuild mu with itself, compare typed IR, and run tests
-```
-
-### Self-Hosting Fixed Point
-
-`make bootstrap` runs the complete two-stage self-hosting loop:
-
-1. **Stage 1**: `bin/mu` compiles the 27 bootstrap stdlib modules (`bootstrap/lib/`) and all 16 unmodified compiler modules (`src/`) into `tcorefn`.
-2. **Stage 2 binary**: `gopurs` + `go build` compile Stage 1's `tcorefn` output directly into the self-hosted native Go binary `bin/mu-stage2` (with zero Haskell `purs` involved).
-3. **Stage 2 & Fixed Point**: `bin/mu-stage2` compiles the same 43 modules and verifies all 43 `corefn.json` outputs are **bit-for-bit identical** to Stage 1 (`0` bytes diff), then runs the full 19-test suite using `bin/mu-stage2`.
+(WIP, more info soon.)
