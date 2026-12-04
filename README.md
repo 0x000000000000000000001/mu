@@ -5,7 +5,7 @@
 <h1 align="center">💫<br>μ (mu)</h1>
 
 <p align="center">
-  <strong>An experimental PureScript compiler written in PureScript.<br>Embed it directly in your PureScript backend (e.g., along with <a href="https://github.com/aristanetworks/purescript-backend-optimizer">PBO</a>) for an in-process typed IR, or run it standalone to emit it in serialized form.</strong>
+  <strong>An experimental PureScript compiler written in PureScript. Embed it directly in your PureScript backend (e.g., along with <a href="https://github.com/aristanetworks/purescript-backend-optimizer">PBO</a>) for an in-process typed IR, or run it standalone to emit it in serialized form.</strong>
 </p>
 
 ---
