@@ -20,8 +20,8 @@ import Mu.CoreFn.ToJson (moduleToJson) as ReExport
 import Mu.CoreFn.Types (ModuleName)
 import Mu.Diagnostic (Diagnostic, DiagnosticSeverity(..), diagnosticsToPursJson, formatDiagnosticText, mkError) as ReExport
 import Mu.Diagnostic (Diagnostic, mkError)
-import Mu.Driver (CompiledModuleMem, SourceInput) as ReExport
-import Mu.Driver (CompiledModuleMem, SourceInput, compileIncrementalWith, compileModulesMem)
+import Mu.Driver (CompiledModuleMem, ModuleManifestEntry, SourceInput) as ReExport
+import Mu.Driver (CompiledModuleMem, ModuleManifestEntry, SourceInput, compileIncrementalWith, compileModulesMem)
 import Mu.FFI.Host as Host
 import Mu.Module.Interface (ModuleInterface)
 
@@ -37,6 +37,7 @@ type CompileOptions =
   , emitCoreFnJson :: Boolean
   , quiet :: Boolean
   , expandGlobs :: Boolean
+  , forceAll :: Boolean
   }
 
 defaultCompileOptions :: String -> CompileOptions
@@ -46,12 +47,14 @@ defaultCompileOptions outputDir =
   , emitCoreFnJson: false
   , quiet: true
   , expandGlobs: false
+  , forceAll: false
   }
 
 type CompileResult =
   { compiled :: Array CompiledModuleMem
   , cachedKeys :: Array String
   , orderedKeys :: Array String
+  , moduleEntries :: Array ModuleManifestEntry
   , interfaces :: Map ModuleName ModuleInterface
   , warnings :: Array Diagnostic
   }
@@ -83,6 +86,7 @@ compileFilesStreaming opts inputs onLevel = do
       , cacheDir
       , emitCoreFnJson: opts.emitCoreFnJson
       , quiet: opts.quiet
+      , forceAll: opts.forceAll
       }
   res <- compileIncrementalWith incOpts onLevel paths
   pure case res of
@@ -92,6 +96,7 @@ compileFilesStreaming opts inputs onLevel = do
         { compiled: r.compiled
         , cachedKeys: r.cachedKeys
         , orderedKeys: r.orderedKeys
+        , moduleEntries: r.moduleEntries
         , interfaces: r.interfaces
         , warnings: r.warnings
         }

@@ -2,6 +2,7 @@ module Mu.Driver
   ( SourceInput
   , CompiledModule
   , CompiledModuleMem
+  , ModuleManifestEntry
   , IncrementalOptions
   , IncrementalResult
   , compileModules
@@ -57,17 +58,25 @@ type CompiledModuleMem =
   , warnings :: Array Diagnostic
   }
 
+type ModuleManifestEntry =
+  { name :: String
+  , path :: String
+  , digest :: String
+  }
+
 type IncrementalOptions =
   { outputDir :: String
   , cacheDir :: String
   , emitCoreFnJson :: Boolean
   , quiet :: Boolean
+  , forceAll :: Boolean
   }
 
 type IncrementalResult =
   { compiled :: Array CompiledModuleMem
   , cachedKeys :: Array String
   , orderedKeys :: Array String
+  , moduleEntries :: Array ModuleManifestEntry
   , interfaces :: Map ModuleName ModuleInterface
   , warnings :: Array Diagnostic
   }
@@ -234,6 +243,7 @@ compileIncremental outputDir quiet paths = do
       , cacheDir: outputDir <> "/.mu-cache"
       , emitCoreFnJson: true
       , quiet
+      , forceAll: false
       }
       (\_ -> pure unit)
       paths
@@ -258,8 +268,10 @@ compileIncrementalWith opts onLevel paths = do
     instsKey k = k <> ".insts"
     corefnPath k = outputDir <> "/" <> k <> "/corefn.json"
 
-  -- 1. Load previous manifest + pack index if present (missing/corrupt => clean Cold build)
-  mRes <- Host.readTextFile manifestPath
+  -- 1. Load previous manifest + pack index if present (missing/corrupt or forceAll => clean Cold build)
+  mRes <-
+    if opts.forceAll then pure { ok: false, value: "", error: "" }
+    else Host.readTextFile manifestPath
   let
     manifestByPath :: Map String ManifestEntry
     manifestByPath =
@@ -331,12 +343,15 @@ compileIncrementalWith opts onLevel paths = do
       -- Fast no-op exit: every source file matches manifest mtime+size, all outputs & cache entries exist, and no files were removed.
       if Array.null toReadStatsArr && partitioned.cleanNodes.len == Map.size manifestByPath then do
         let
-          cleanKeys = map (\n -> n.modKey) (finishBuf partitioned.cleanNodes)
+          cleanNodes = finishBuf partitioned.cleanNodes
+          cleanKeys = map (\n -> n.modKey) cleanNodes
+          entries = Array.mapMaybe (\n -> map manifestEntryToSummary n.cached) cleanNodes
         pure
           (Right
             { compiled: []
             , cachedKeys: cleanKeys
             , orderedKeys: cleanKeys
+            , moduleEntries: entries
             , interfaces: Map.empty
             , warnings: []
             }
@@ -432,6 +447,7 @@ compileIncrementalWith opts onLevel paths = do
                         let
                           recompiledArr = finishBuf finalSt.recompiled
                           cacheWritesArr = finishBuf finalSt.cacheWrites
+                          finalManifest = finishBuf finalSt.newManifest
                         wrOut <-
                           if not opts.emitCoreFnJson || Array.null recompiledArr then pure { ok: true, error: "" }
                           else Host.writeOutputsPar outputDir opts.quiet recompiledArr
@@ -450,7 +466,7 @@ compileIncrementalWith opts onLevel paths = do
                               if finalSt.manifestDirty || not (Array.null cacheWritesArr) then
                                 Host.writeFilesPar
                                   [ { path: manifestPath
-                                    , content: encodeManifest (finishBuf finalSt.newManifest)
+                                    , content: encodeManifest finalManifest
                                     }
                                   ]
                               else
@@ -463,6 +479,7 @@ compileIncrementalWith opts onLevel paths = do
                                   { compiled: finishBuf finalSt.compiledMem
                                   , cachedKeys: finishBuf finalSt.cachedKeys
                                   , orderedKeys
+                                  , moduleEntries: map manifestEntryToSummary finalManifest
                                   , interfaces: finalSt.loadedIfaces
                                   , warnings: finishBuf finalSt.warnings
                                   }
@@ -899,6 +916,17 @@ findMissingStat stats =
   case Array.find (\s -> not s.exists) stats of
     Nothing -> Nothing
     Just s -> Just s.path
+
+manifestEntryToSummary :: ManifestEntry -> ModuleManifestEntry
+manifestEntryToSummary e =
+  let
+    depStr = Host.joinStrings "," (map (\(Tuple d h) -> d <> "=" <> h) e.depHashes)
+    digest = Host.sha256Hex (e.sourceHash <> "|" <> e.ifaceHash <> "|" <> e.transInstHash <> "|" <> depStr)
+  in
+    { name: e.modKey
+    , path: e.sourcePath
+    , digest
+    }
 
 collectReadErrors :: Array Host.ReadFileItem -> Either String (Array Host.ReadFileItem)
 collectReadErrors items =

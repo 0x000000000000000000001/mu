@@ -10,9 +10,6 @@
 
 ---
 
-> [!NOTE]
-> **Early experiment.** Everything here remains to be proven. `mu` is an open-ended exploration to test a vision honestly before drawing conclusions.
-
 ## Why `mu`?
 
 The name **$\mu$** evokes a **fixed point**. Using the compiler to rebuild itself should yield an equivalent compiler: μ -> μ.
