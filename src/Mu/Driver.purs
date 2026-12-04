@@ -156,7 +156,15 @@ type IncState =
 compileModules :: Array SourceInput -> Either String (Array CompiledModule)
 compileModules inputs =
   map
-    (map (\m -> { moduleName: m.moduleName, json: case m.json of Just j -> j; Nothing -> moduleToJson m.coreModule }))
+    (map
+      (\m ->
+        { moduleName: m.moduleName
+        , json: case m.json of
+            Just j -> j
+            Nothing -> moduleToJson m.coreModule
+        }
+      )
+    )
     (compileModulesMem true inputs)
 
 -- | Pure in-memory multi-module compiler returning full TAST `CoreFn.Module` values.

@@ -263,5 +263,176 @@ else
   ko "cyclic-import: unexpected message: $err"
 fi
 
+echo "=== 4. M7.1 tcorefn JSON contract regression (TAST v1/v2/v3 + early cutoff) ==="
+mkdir -p "$TMP/json-contract/src"
+cat << 'EOF' > "$TMP/json-contract/src/Base.purs"
+module Base where
+
+foreign import addInt :: Int -> Int -> Int
+
+data MaybeInt = NoInt | SomeInt Int
+
+class Wrap a where
+  wrapVal :: a -> Int
+
+instance wrapInt :: Wrap Int where
+  wrapVal x = x
+
+type OrderedRec r = { z :: Int, a :: String, m :: Boolean | r }
+
+useWrap :: forall a. Wrap a => a -> Int
+useWrap x = wrapVal x
+
+sampleRec :: OrderedRec ()
+sampleRec = { z: 1, a: "hi", m: true }
+
+helper :: Int -> Int
+helper x = addInt x 1
+EOF
+cat << 'EOF' > "$TMP/json-contract/src/User.purs"
+module User where
+
+import Base (MaybeInt(..), useWrap, helper, sampleRec)
+
+run :: Int
+run = case SomeInt (helper (useWrap sampleRec.z)) of
+  SomeInt n -> n
+  NoInt -> 0
+EOF
+(cd "$TMP/json-contract" && "$MU_BIN" compile src/Base.purs src/User.purs -o output >/dev/null 2>&1)
+if python3 - "$TMP/json-contract/output" <<'PY'
+import json, sys
+from pathlib import Path
+
+out = Path(sys.argv[1])
+base = json.loads((out / "Base/corefn.json").read_text())
+user = json.loads((out / "User/corefn.json").read_text())
+
+required_top = ["version", "builtWith", "moduleName", "modulePath", "imports", "exports", "reExports", "foreign", "foreignAnnotations", "typeTable", "dataDecls", "classDecls", "decls"]
+for name, doc in [("Base", base), ("User", user)]:
+    for k in required_top:
+        assert k in doc, f"{name} missing {k}"
+
+# dataDecls & classDecls (TAST v1/v2)
+assert any(d["name"] == "MaybeInt" and len(d["constructors"]) == 2 for d in base["dataDecls"]), "missing MaybeInt in dataDecls"
+assert any(c["name"] == "Wrap" and len(c["methods"]) == 1 for c in base["classDecls"]), "missing Wrap in classDecls"
+assert "addInt" in base["foreign"] and "addInt" in base["foreignAnnotations"], "missing foreignAnnotations"
+
+# Ordered Row preservation & ConstrainedType in typeTable (TAST v2)
+tt = base["typeTable"]
+rows = [t for t in tt if isinstance(t, dict) and t.get("type") == "Row" and len(t.get("fields", [])) == 3]
+assert any([f["label"] for f in r["fields"]] == ["z", "a", "m"] for r in rows), f"row order not preserved: {rows}"
+assert any(isinstance(t, dict) and t.get("type") == "ConstrainedType" for t in tt), "missing ConstrainedType"
+
+# TypeApp at polymorphic call site in User (TAST v3)
+def has_type_app(node):
+    if isinstance(node, dict):
+        if node.get("type") == "TypeApp":
+            return True
+        return any(has_type_app(v) for v in node.values())
+    if isinstance(node, list):
+        return any(has_type_app(v) for v in node)
+    return False
+assert has_type_app(user["decls"]), "missing TypeApp in User decls"
+PY
+then
+  ok "tcorefn JSON schema v1/v2/v3 (typeTable, dataDecls, classDecls, TypeApp, ConstrainedType, ordered Row, foreignAnnotations)"
+else
+  ko "tcorefn JSON schema regression failed"
+fi
+
+# Verify early cutoff: body-only literal change in Base rewrites Base/corefn.json without touching User/corefn.json
+user_mtime_before="$(stat -f '%m.%N' "$TMP/json-contract/output/User/corefn.json" 2>/dev/null || stat -c '%Y.%N' "$TMP/json-contract/output/User/corefn.json")"
+sleep 0.05
+sed -i.bak 's/addInt x 1/addInt x 2/' "$TMP/json-contract/src/Base.purs" && rm -f "$TMP/json-contract/src/Base.purs.bak"
+(cd "$TMP/json-contract" && "$MU_BIN" compile src/Base.purs src/User.purs -o output >/dev/null 2>&1)
+user_mtime_after="$(stat -f '%m.%N' "$TMP/json-contract/output/User/corefn.json" 2>/dev/null || stat -c '%Y.%N' "$TMP/json-contract/output/User/corefn.json")"
+if [[ "$user_mtime_before" == "$user_mtime_after" ]] && grep -q '"value":2' "$TMP/json-contract/output/Base/corefn.json"; then
+  ok "tcorefn JSON early cutoff (Base updated, User untouched)"
+else
+  ko "tcorefn JSON early cutoff failed ($user_mtime_before vs $user_mtime_after)"
+fi
+
+echo "=== 5. M7.2 Mu.Api in-memory library consumer (zero corefn.json I/O + streaming levels) ==="
+mkdir -p "$TMP/api-consumer/src" "$TMP/api-consumer/proj"
+ln -s "$ROOT/src" "$TMP/api-consumer/mu-src"
+ln -s "$ROOT/bootstrap" "$TMP/api-consumer/bootstrap"
+cat << 'EOF' > "$TMP/api-consumer/proj/A.purs"
+module A where
+data Box = Box Int
+class Id a where
+  idVal :: a -> a
+instance idInt :: Id Int where
+  idVal x = x
+val :: Int
+val = idVal 41
+EOF
+cat << 'EOF' > "$TMP/api-consumer/proj/B.purs"
+module B where
+import A (Box(..), val)
+answer :: Box
+answer = Box val
+EOF
+cat << 'EOF' > "$TMP/api-consumer/src/Main.purs"
+module Main where
+
+import Prelude
+import Data.Array as Array
+import Data.Either (Either(..))
+import Effect (Effect)
+import Mu.Api (compileFilesStreaming, compileSourcesInMemory, defaultCompileOptions)
+import Mu.FFI.Host as Host
+
+main :: Effect Unit
+main = do
+  let
+    memRes = compileSourcesInMemory
+      [ { path: "B.purs", source: "module B where\nimport A (x)\ny = x\n" }
+      , { path: "A.purs", source: "module A where\nx = 1\n" }
+      ]
+  case memRes of
+    Left errs -> do
+      Host.printErrLine ("mem err: " <> Host.joinStrings "; " (map (\e -> e.message) errs))
+      Host.exitCode 1
+    Right memMods -> do
+      let
+        opts = (defaultCompileOptions "api-out") { emitCoreFnJson = false, quiet = true }
+      res1 <- compileFilesStreaming opts [ "proj/B.purs", "proj/A.purs" ] (\lvl -> Host.printLine ("level:" <> Host.joinStrings "," (map (\m -> m.modKey) lvl)))
+      case res1 of
+        Left errs -> do
+          Host.printErrLine ("stream1 err: " <> Host.joinStrings "; " (map (\e -> e.message) errs))
+          Host.exitCode 1
+        Right r1 -> do
+          res2 <- compileFilesStreaming opts [ "proj/B.purs", "proj/A.purs" ] (\lvl -> Host.printLine ("level2:" <> Host.joinStrings "," (map (\m -> m.modKey) lvl)))
+          case res2 of
+            Left errs -> do
+              Host.printErrLine ("stream2 err: " <> Host.joinStrings "; " (map (\e -> e.message) errs))
+              Host.exitCode 1
+            Right r2 ->
+              Host.printLine
+                ( "mem=" <> show (Array.length memMods)
+                  <> "|c1=" <> show (Array.length r1.compiled)
+                  <> "|k1=" <> show (Array.length r1.cachedKeys)
+                  <> "|c2=" <> show (Array.length r2.compiled)
+                  <> "|k2=" <> show (Array.length r2.cachedKeys)
+                )
+EOF
+API_SRCS=()
+while IFS= read -r f; do
+  API_SRCS+=("$f")
+done < <(cd "$TMP/api-consumer" && find bootstrap/lib mu-src -name '*.purs' | sort)
+API_SRCS+=("src/Main.purs")
+(cd "$TMP/api-consumer" && "$MU_BIN" compile "${API_SRCS[@]}" -o output >/dev/null 2>&1)
+(cd "$TMP/api-consumer" && "$GOPURS_BIN" --dev --main Main >/dev/null 2>&1)
+(cd "$TMP/api-consumer/output" && GOWORK=off GOPROXY=off GOTOOLCHAIN=local go build -o "$TMP/api-consumer/app" ./main)
+api_out="$(cd "$TMP/api-consumer" && "$TMP/api-consumer/app")"
+json_count="$(find "$TMP/api-consumer/api-out" -name 'corefn.json' 2>/dev/null | wc -l | tr -d ' ')"
+expected_api=$'level:A\nlevel:B\nmem=2|c1=2|k1=0|c2=0|k2=2'
+if [[ "$api_out" == "$expected_api" && "$json_count" == "0" ]]; then
+  ok "Mu.Api in-memory + streaming levels + zero corefn.json on disk + warm cache reuse"
+else
+  ko "Mu.Api consumer failed: out='$api_out' json_count=$json_count"
+fi
+
 echo "=== Summary: $pass passed, $fail failed ==="
 [[ "$fail" -eq 0 ]]

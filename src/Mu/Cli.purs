@@ -1,4 +1,4 @@
-module Main
+module Mu.Cli
   ( main
   ) where
 
@@ -9,7 +9,7 @@ import Data.Either (Either(..))
 import Data.Maybe (Maybe(..))
 import Data.String.CodeUnits as SCU
 import Effect (Effect)
-import Mu.Driver (compileIncremental)
+import Mu.Api (Diagnostic, compileFiles, defaultCompileOptions, version)
 import Mu.FFI.Host as Host
 
 data CliCommand
@@ -31,7 +31,7 @@ main = do
       if isPursCompat then
         Host.printLine "0.15.16"
       else
-        Host.printLine "mu 0.0.2 (tcorefn frontend)"
+        Host.printLine ("mu " <> version <> " (tcorefn frontend)")
     Right (CmdCompile cfg) ->
       runCompile cfg
 
@@ -117,11 +117,17 @@ stripPrefix pfx s =
 
 runCompile :: { files :: Array String, outputDir :: String, jsonErrors :: Boolean, quiet :: Boolean } -> Effect Unit
 runCompile cfg = do
-  expanded <- Host.expandGlobs cfg.files
-  res <- compileIncremental cfg.outputDir cfg.quiet expanded
+  let
+    opts =
+      (defaultCompileOptions cfg.outputDir)
+        { emitCoreFnJson = true
+        , quiet = cfg.quiet
+        , expandGlobs = true
+        }
+  res <- compileFiles opts cfg.files
   case res of
-    Left err ->
-      reportError cfg.jsonErrors err
+    Left diags ->
+      reportErrors cfg.jsonErrors diags
     Right _ -> do
       if cfg.jsonErrors then
         Host.printLine "{\"warnings\":[],\"errors\":[]}"
@@ -129,14 +135,30 @@ runCompile cfg = do
         pure unit
       Host.finishProfile
 
-reportError :: Boolean -> String -> Effect Unit
-reportError jsonErrors err = do
+reportErrors :: Boolean -> Array Diagnostic -> Effect Unit
+reportErrors jsonErrors diags = do
   if jsonErrors then
-    Host.printLine
-      ("{\"warnings\":[],\"errors\":[{\"message\":" <> quoteJson err <> ",\"errorCode\":\"MuError\",\"errorLink\":\"\",\"moduleName\":null,\"filename\":null,\"position\":null,\"suggestion\":null,\"allSpans\":[]}]}")
+    let
+      items = map diagToJson diags
+    in
+      Host.printLine ("{\"warnings\":[],\"errors\":[" <> Host.joinStrings "," items <> "]}")
   else
-    Host.printErrLine err
+    Host.printErrLine (Host.joinStrings "\n" (map (\d -> d.message) diags))
   Host.exitCode 1
+
+diagToJson :: Diagnostic -> String
+diagToJson d =
+  "{\"message\":" <> quoteJson d.message
+    <> ",\"errorCode\":" <> quoteJson d.code
+    <> ",\"errorLink\":\"\""
+    <> ",\"moduleName\":" <> optStrJson d.moduleName
+    <> ",\"filename\":" <> optStrJson d.filename
+    <> ",\"position\":null,\"suggestion\":null,\"allSpans\":[]}"
+
+optStrJson :: Maybe String -> String
+optStrJson m = case m of
+  Nothing -> "null"
+  Just s -> quoteJson s
 
 quoteJson :: String -> String
 quoteJson s = "\"" <> Host.escapeJsonString s <> "\""

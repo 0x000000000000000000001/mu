@@ -39,9 +39,9 @@ stage1_count="$(find "$BOOTSTRAP_DIR/stage1/output" -mindepth 2 -maxdepth 2 -nam
 echo "  [OK] Stage 1 emitted $stage1_count tcorefn modules"
 
 echo "=== 2. Compile Stage 1 tcorefn -> native Go binary bin/mu-stage2 (zero Haskell purs) ==="
-GOPURS_FLAGS=(--main Main)
+GOPURS_FLAGS=(--main Mu.Cli)
 if [[ "$BOOTSTRAP_MODE" == "dev" ]]; then
-  GOPURS_FLAGS=(--dev --main Main)
+  GOPURS_FLAGS=(--dev --main Mu.Cli)
 fi
 (cd "$BOOTSTRAP_DIR/stage1" && "$GOPURS_BIN" "${GOPURS_FLAGS[@]}" >/dev/null)
 mkdir -p "$ROOT/bin"

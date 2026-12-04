@@ -10,14 +10,14 @@ all: build
 build:
 	PATH="$(TYPED_PURS_PATH):$(PATH)" spago build
 	node $(GOPURS_DIR)/tools/library-go-dependencies.mjs output $(GOPURS_STRINGS)
-	$(GOPURS_BIN) --main Main
+	$(GOPURS_BIN) --main Mu.Cli
 	mkdir -p bin
 	cd output && GOWORK=off GOPROXY=off GOTOOLCHAIN=local go build -mod=readonly -trimpath -o ../bin/mu ./main
 
 dev:
 	PATH="$(TYPED_PURS_PATH):$(PATH)" spago build
 	node $(GOPURS_DIR)/tools/library-go-dependencies.mjs output $(GOPURS_STRINGS)
-	$(GOPURS_BIN) --dev --main Main
+	$(GOPURS_BIN) --dev --main Mu.Cli
 	mkdir -p bin
 	cd output && GOWORK=off GOPROXY=off GOTOOLCHAIN=local go build -mod=readonly -trimpath -o ../bin/mu ./main
 
