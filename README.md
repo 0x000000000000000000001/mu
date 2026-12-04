@@ -22,7 +22,7 @@ The repo is the second step of a two-part question:
 
 But why asking this question?
 
-Because the guiding philosophy is to keep software as close as possible to **pure mathematical concepts**, decoupled from hardware contingencies (memory management, diverse and future compute architectures, low-level machine details...), and let deterministic compilers handle the translation to specific targets. 
+Because the guiding philosophy is to keep software as close as possible to **pure mathematical concepts**, decoupled from hardware contingencies (memory management, diverse/future compute architectures, low-level machine details...), and let deterministic compilers handle the translation to specific targets. 
 
 So… the higher the share of PureScript in your codebase, the better. This engine will make that easier for compiler backends.
 
