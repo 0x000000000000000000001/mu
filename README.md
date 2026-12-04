@@ -13,9 +13,11 @@
 > [!NOTE]
 > **Early experiment.** Everything here remains to be proven. `mu` is an open-ended exploration to test a vision honestly before drawing conclusions.
 
-## Motivation
+## Why `mu`?
 
-Keep software as close as possible to **pure mathematical concepts**, decoupled from hardware contingencies (memory management, diverse and future compute architectures, and low-level machine details), and let deterministic compilers handle the translation to specific targets. 
+The name **$\mu$** evokes a **fixed point**. Using the compiler to rebuild itself should yield an equivalent compiler: μ -> μ.
+
+The global spirit is to keep software as close as possible to **pure mathematical concepts**, decoupled from hardware contingencies (memory management, diverse and future compute architectures, and low-level machine details), and let deterministic compilers handle the translation to specific targets. 
 
 The repo is the second step of a two-part question:
 
@@ -24,10 +26,6 @@ The repo is the second step of a two-part question:
 2. **The frontend question (`mu`):** *"Can a self-hosted PureScript frontend written in PureScript (compiled via `gopurs`, for example) offer the same developer experience as a Rust frontend like [Iris](https://github.com/purefunctor/purescript-iris), while taking on the fixed-point challenge of compiling itself?"*
 
 In doing so, `mu` picks up the torch of an attempt first undertaken 12 years ago with [`purescript-in-purescript`](https://github.com/purescript/purescript-in-purescript), and revisited in several variations since (often split into separate pieces).
-
-## Why `mu`?
-
-The name **$\mu$** evokes a **fixed point**. Using the compiler to rebuild itself should yield an equivalent compiler: μ -> μ.
 
 ---
 
