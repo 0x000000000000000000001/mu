@@ -29,12 +29,6 @@ In doing so, `mu` picks up the torch of an attempt first undertaken 12 years ago
 
 The name **$\mu$** evokes a **fixed point**. Using the compiler to rebuild itself should yield an equivalent compiler: μ -> μ.
 
-`mu` is built around three principles:
-
-- **Pure PureScript core.** Lexing, parsing, type inference, dependency analysis, and serialization are pure functions, with minimal external dependencies so the self-hosting closure stays small.
-- **Backend-agnostic, thin host shell.** Only a tiny OS boundary (`argv`, file I/O, stdout/stderr, exit code) sits outside pure PureScript. [`gopurs`](https://github.com/0x000000000000000000001/gopurs) (Go) may one of the backend used to build native binaries, but that choice is neither fundamental nor set in stone: any backend capable of consuming `tcorefn` (Go, JS, Rust, WASM, or future targets) can compile both `mu` and the programs it checks.
-- **Typed IR from day one (`tcorefn`).** Rather than erasing types like standard CoreFn, `mu` emits the enriched **`tcorefn`** format (`typeTable`, `dataDecls`, `classDecls`, `foreignAnnotations`, and call-site `TypeApp`) so native AOT backends can emit unboxed target code directly.
-
 ---
 
 (WIP, more info soon.)

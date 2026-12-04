@@ -119,16 +119,16 @@ Objectif : faire de `mu` (frontend PureScript self-hosted en PureScript émettan
 ## Milestone 7 — `mu` autonome (`tcorefn` JSON de première classe) + Librairie PureScript en mémoire
 
 ### M7.1 — Pérenniser la CLI autonome & l'export `tcorefn` JSON
-- [ ] Figer et documenter le contrat stable de `bin/mu`, `tools/mu-purs-shim` et de l'export `output/<Module>/corefn.json` (TAST complet v1/v2/v3 : `typeTable`, `dataDecls`, `classDecls`, `TypeApp`, `ConstrainedType`, `foreignAnnotations`, ordre des labels `Row`) pour tous les backends externes consommateurs de JSON (`purerl` / id3as Erlang, `phpurs`, `javapurs`, `purust`, `sharpurs`, etc.).
-- [ ] Ajouter une suite de tests de non-régression du format `tcorefn` JSON (couvrant ADT, type classes, `TypeApp`, records polymorphes, FFI, early-cutoff) pour garantir qu'aucune optimisation interne ne casse les backends JSON.
+- [x] Figer et documenter le contrat stable de `bin/mu`, `tools/mu-purs-shim` et de l'export `output/<Module>/corefn.json` (TAST complet v1/v2/v3 : `typeTable`, `dataDecls`, `classDecls`, `TypeApp`, `ConstrainedType`, `foreignAnnotations`, ordre des labels `Row`) pour tous les backends externes consommateurs de JSON (`purerl` / id3as Erlang, `phpurs`, `javapurs`, `purust`, `sharpurs`, etc.).
+- [x] Ajouter une suite de tests de non-régression du format `tcorefn` JSON (couvrant ADT, type classes, `TypeApp`, records polymorphes, FFI, early-cutoff) pour garantir qu'aucune optimisation interne ne casse les backends JSON.
 
 ### M7.2 — Exposer `mu` comme librairie PureScript réutilisable (API en mémoire)
-- [ ] Séparer proprement l'entrypoint CLI (`src/Main.purs` : parsing CLI, affichage terminal, code retour) du cœur librairie sous `src/Mu/Api.purs` :
-  - [ ] Type `CompileOptions` (sources/globs, répertoire cache/sortie, flag `emitCoreFnJson :: Boolean`, `jsonErrors :: Boolean`, `warnings :: Boolean`).
-  - [ ] API en mémoire `compileInMemory :: CompileOptions -> Effect (Either (Array Diagnostic) CompileResult)` retournant directement les `CFModule` (TAST complet), les `ModuleInterface`, les warnings et le jeu exact de modules recompilés vs réutilisés (early-cutoff), sans I/O `corefn.json` obligatoire.
-  - [ ] API streaming / par niveaux (`compileModulesWithCallback`) permettant au consommateur (`pbo` / `gopurs`) de recevoir chaque module dès qu'il est typechecké.
-- [ ] Rendre le package `mu` importable directement via Spago (isolation propre des noms de packages FFI Go sous `Mu_FFI_Host` pour éviter toute collision avec `gopurs` et `pbo`).
-- [ ] Vérifier l'invariant `make build && bash scripts/test.sh && bash scripts/bootstrap.sh` 100 % vert.
+- [x] Séparer proprement l'entrypoint CLI (`src/Mu/Cli.purs` : parsing CLI, affichage terminal, code retour ; suppression de `src/Main.purs` pour éviter toute collision `Main`) du cœur librairie sous `src/Mu/Api.purs` :
+  - [x] Type `CompileOptions` (sources/globs, répertoire cache/sortie, flag `emitCoreFnJson :: Boolean`, `quiet :: Boolean`, `expandGlobs :: Boolean`).
+  - [x] API en mémoire `compileFiles` / `compileSourcesInMemory` retournant directement les `CFModule` (TAST complet), les `ModuleInterface`, les warnings et le jeu exact de modules recompilés vs réutilisés (early-cutoff), sans I/O `corefn.json` obligatoire.
+  - [x] API streaming / par niveaux (`compileFilesStreaming`) permettant au consommateur (`pbo` / `gopurs`) de recevoir chaque module dès qu'il est typechecké.
+- [x] Rendre le package `mu` importable directement via Spago (isolation propre des noms de packages FFI Go sous `package muhost` sans collision avec `gopurs` et `pbo`).
+- [x] Vérifier l'invariant `make build && bash scripts/test.sh && bash scripts/bootstrap.sh` 100 % vert (22/22 tests, 47/47 bit-à-bit).
 
 ---
 

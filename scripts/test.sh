@@ -308,7 +308,7 @@ out = Path(sys.argv[1])
 base = json.loads((out / "Base/corefn.json").read_text())
 user = json.loads((out / "User/corefn.json").read_text())
 
-required_top = ["version", "builtWith", "moduleName", "modulePath", "imports", "exports", "reExports", "foreign", "foreignAnnotations", "typeTable", "dataDecls", "classDecls", "decls"]
+required_top = ["builtWith", "comments", "sourceSpan", "moduleName", "modulePath", "imports", "exports", "reExports", "foreign", "foreignAnnotations", "typeTable", "dataDecls", "classDecls", "decls"]
 for name, doc in [("Base", base), ("User", user)]:
     for k in required_top:
         assert k in doc, f"{name} missing {k}"
@@ -420,7 +420,7 @@ EOF
 API_SRCS=()
 while IFS= read -r f; do
   API_SRCS+=("$f")
-done < <(cd "$TMP/api-consumer" && find bootstrap/lib mu-src -name '*.purs' | sort)
+done < <(cd "$TMP/api-consumer" && find bootstrap/lib/ mu-src/ -name '*.purs' | sed 's|//|/|g' | sort)
 API_SRCS+=("src/Main.purs")
 (cd "$TMP/api-consumer" && "$MU_BIN" compile "${API_SRCS[@]}" -o output >/dev/null 2>&1)
 (cd "$TMP/api-consumer" && "$GOPURS_BIN" --dev --main Main >/dev/null 2>&1)
