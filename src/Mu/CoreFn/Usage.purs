@@ -14,6 +14,7 @@ import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), BindingUsage, CaseAlternative(..), Expr(..), Literal(..), Qualified(..), UsageInfo, VariableUse)
+import Mu.Pure (ChunkBuf, emptyBuf, finishBuf, pushBuf)
 
 -- | Faithful port of `Language.PureScript.CoreFn.Usage.Analysis`:
 -- | 1. Assign unique lexical `bindingId`s to local `Abs`, `Let`, `VarBinder`, and `NamedBinder`
@@ -87,13 +88,17 @@ freshBinding next ann =
 
 numberTopBinds :: Int -> Array Bind -> { next :: Int, binds :: Array Bind }
 numberTopBinds next0 binds =
-  foldl
-    (\acc b ->
-      let r = numberTopBind acc.next b
-      in { next: r.next, binds: Array.snoc acc.binds r.bind }
-    )
-    { next: next0, binds: [] }
-    binds
+  let
+    r =
+      foldl
+        (\acc b ->
+          let rb = numberTopBind acc.next b
+          in { next: rb.next, binds: pushBuf acc.binds rb.bind }
+        )
+        { next: next0, binds: emptyBuf }
+        binds
+  in
+    { next: r.next, binds: finishBuf r.binds }
 
 numberTopBind :: Int -> Bind -> { next :: Int, bind :: Bind }
 numberTopBind next = case _ of
@@ -106,12 +111,12 @@ numberTopBind next = case _ of
         foldl
           (\acc b ->
             let re = numberExpr acc.next Map.empty b.expr
-            in { next: re.next, bs: Array.snoc acc.bs (b { ann = clearAnnUsage b.ann, expr = re.expr }) }
+            in { next: re.next, bs: pushBuf acc.bs (b { ann = clearAnnUsage b.ann, expr = re.expr }) }
           )
-          { next, bs: [] }
+          { next, bs: emptyBuf }
           bs
     in
-      { next: r.next, bind: Rec r.bs }
+      { next: r.next, bind: Rec (finishBuf r.bs) }
 
 numberExpr :: Int -> Scope -> Expr -> { next :: Int, expr :: Expr }
 numberExpr next scope = case _ of
@@ -130,12 +135,12 @@ numberExpr next scope = case _ of
         foldl
           (\acc (Tuple k v) ->
             let rv = numberExpr acc.next scope v
-            in { next: rv.next, out: Array.snoc acc.out (Tuple k rv.expr) }
+            in { next: rv.next, out: pushBuf acc.out (Tuple k rv.expr) }
           )
-          { next: re.next, out: [] }
+          { next: re.next, out: emptyBuf }
           updates
     in
-      { next: ru.next, expr: ObjectUpdate (clearAnnUsage ann) re.expr copy ru.out }
+      { next: ru.next, expr: ObjectUpdate (clearAnnUsage ann) re.expr copy (finishBuf ru.out) }
   Abs ann arg body ->
     let
       fb = freshBinding next ann
@@ -170,20 +175,20 @@ numberExpr next scope = case _ of
         foldl
           (\acc e ->
             let re = numberExpr acc.next scope e
-            in { next: re.next, out: Array.snoc acc.out re.expr }
+            in { next: re.next, out: pushBuf acc.out re.expr }
           )
-          { next, out: [] }
+          { next, out: emptyBuf }
           scrs
       ra =
         foldl
           (\acc a ->
             let r = numberAlt acc.next scope a
-            in { next: r.next, out: Array.snoc acc.out r.alt }
+            in { next: r.next, out: pushBuf acc.out r.alt }
           )
-          { next: rs.next, out: [] }
+          { next: rs.next, out: emptyBuf }
           alts
     in
-      { next: ra.next, expr: Case (clearAnnUsage ann) rs.out ra.out }
+      { next: ra.next, expr: Case (clearAnnUsage ann) (finishBuf rs.out) (finishBuf ra.out) }
   Let ann binds body ->
     let
       rb = numberLocalBinds next scope binds
@@ -202,70 +207,74 @@ numberLit next scope = case _ of
         foldl
           (\acc e ->
             let re = numberExpr acc.next scope e
-            in { next: re.next, out: Array.snoc acc.out re.expr }
+            in { next: re.next, out: pushBuf acc.out re.expr }
           )
-          { next, out: [] }
+          { next, out: emptyBuf }
           xs
     in
-      { next: r.next, lit: ArrayLiteral r.out }
+      { next: r.next, lit: ArrayLiteral (finishBuf r.out) }
   ObjectLiteral fs ->
     let
       r =
         foldl
           (\acc (Tuple k v) ->
             let rv = numberExpr acc.next scope v
-            in { next: rv.next, out: Array.snoc acc.out (Tuple k rv.expr) }
+            in { next: rv.next, out: pushBuf acc.out (Tuple k rv.expr) }
           )
-          { next, out: [] }
+          { next, out: emptyBuf }
           fs
     in
-      { next: r.next, lit: ObjectLiteral r.out }
+      { next: r.next, lit: ObjectLiteral (finishBuf r.out) }
   other -> { next, lit: other }
 
 numberLocalBinds :: Int -> Scope -> Array Bind -> { next :: Int, scope :: Scope, binds :: Array Bind }
 numberLocalBinds next0 scope0 binds =
-  foldl
-    (\acc b -> case b of
-      NonRec ann ident expr ->
-        let
-          re = numberExpr acc.next acc.scope expr
-          fb = freshBinding re.next ann
-          scope' = Map.insert ident fb.bid acc.scope
-        in
-          { next: fb.next
-          , scope: scope'
-          , binds: Array.snoc acc.binds (NonRec fb.ann ident re.expr)
-          }
-      Rec bs ->
-        let
-          headed =
-            foldl
-              (\h x ->
-                let fb = freshBinding h.next x.ann
-                in
-                  { next: fb.next
-                  , scope: Map.insert x.ident fb.bid h.scope
-                  , items: Array.snoc h.items (x { ann = fb.ann })
-                  }
-              )
-              { next: acc.next, scope: acc.scope, items: [] }
-              bs
-          bodied =
-            foldl
-              (\h x ->
-                let re = numberExpr h.next headed.scope x.expr
-                in { next: re.next, items: Array.snoc h.items (x { expr = re.expr }) }
-              )
-              { next: headed.next, items: [] }
-              headed.items
-        in
-          { next: bodied.next
-          , scope: headed.scope
-          , binds: Array.snoc acc.binds (Rec bodied.items)
-          }
-    )
-    { next: next0, scope: scope0, binds: [] }
-    binds
+  let
+    res =
+      foldl
+        (\acc b -> case b of
+          NonRec ann ident expr ->
+            let
+              re = numberExpr acc.next acc.scope expr
+              fb = freshBinding re.next ann
+              scope' = Map.insert ident fb.bid acc.scope
+            in
+              { next: fb.next
+              , scope: scope'
+              , binds: pushBuf acc.binds (NonRec fb.ann ident re.expr)
+              }
+          Rec bs ->
+            let
+              headed =
+                foldl
+                  (\h x ->
+                    let fb = freshBinding h.next x.ann
+                    in
+                      { next: fb.next
+                      , scope: Map.insert x.ident fb.bid h.scope
+                      , items: pushBuf h.items (x { ann = fb.ann })
+                      }
+                  )
+                  { next: acc.next, scope: acc.scope, items: emptyBuf }
+                  bs
+              bodied =
+                foldl
+                  (\h x ->
+                    let re = numberExpr h.next headed.scope x.expr
+                    in { next: re.next, items: pushBuf h.items (x { expr = re.expr }) }
+                  )
+                  { next: headed.next, items: emptyBuf }
+                  (finishBuf headed.items)
+            in
+              { next: bodied.next
+              , scope: headed.scope
+              , binds: pushBuf acc.binds (Rec (finishBuf bodied.items))
+              }
+        )
+        { next: next0, scope: scope0, binds: emptyBuf }
+        binds
+  in
+    { next: res.next, scope: res.scope, binds: finishBuf res.binds }
 
 numberAlt :: Int -> Scope -> CaseAlternative -> { next :: Int, alt :: CaseAlternative }
 numberAlt next scope (CaseAlternative binders result) =
@@ -285,22 +294,26 @@ numberAlt next scope (CaseAlternative binders result) =
                   rg1 = numberExpr acc.next rb.scope g
                   re1 = numberExpr rg1.next rb.scope e
                 in
-                  { next: re1.next, out: Array.snoc acc.out (Tuple rg1.expr re1.expr) }
+                  { next: re1.next, out: pushBuf acc.out (Tuple rg1.expr re1.expr) }
               )
-              { next: rb.next, out: [] }
+              { next: rb.next, out: emptyBuf }
               guards
         in
-          { next: rg.next, alt: CaseAlternative rb.binders (Left rg.out) }
+          { next: rg.next, alt: CaseAlternative rb.binders (Left (finishBuf rg.out)) }
 
 numberBinders :: Int -> Scope -> Array Binder -> { next :: Int, scope :: Scope, binders :: Array Binder }
 numberBinders next0 scope0 bs =
-  foldl
-    (\acc b ->
-      let r = numberBinder acc.next acc.scope b
-      in { next: r.next, scope: r.scope, binders: Array.snoc acc.binders r.binder }
-    )
-    { next: next0, scope: scope0, binders: [] }
-    bs
+  let
+    res =
+      foldl
+        (\acc b ->
+          let r = numberBinder acc.next acc.scope b
+          in { next: r.next, scope: r.scope, binders: pushBuf acc.binders r.binder }
+        )
+        { next: next0, scope: scope0, binders: emptyBuf }
+        bs
+  in
+    { next: res.next, scope: res.scope, binders: finishBuf res.binders }
 
 numberBinder :: Int -> Scope -> Binder -> { next :: Int, scope :: Scope, binder :: Binder }
 numberBinder next scope = case _ of
@@ -335,12 +348,12 @@ numberBinder next scope = case _ of
               foldl
                 (\acc (Tuple k b) ->
                   let rb = numberBinder acc.next acc.scope b
-                  in { next: rb.next, scope: rb.scope, out: Array.snoc acc.out (Tuple k rb.binder) }
+                  in { next: rb.next, scope: rb.scope, out: pushBuf acc.out (Tuple k rb.binder) }
                 )
-                { next, scope, out: [] }
+                { next, scope, out: emptyBuf }
                 fs
           in
-            { next: r.next, scope: r.scope, binder: LiteralBinder ann0 (ObjectLiteral r.out) }
+            { next: r.next, scope: r.scope, binder: LiteralBinder ann0 (ObjectLiteral (finishBuf r.out)) }
         other ->
           { next, scope, binder: LiteralBinder ann0 other }
 
@@ -433,24 +446,24 @@ countExpr escaping = case _ of
             foldl
               (\acc e ->
                 let re = countExpr escaping e
-                in { out: Array.snoc acc.out re.expr, uses: mergeUsesAdd acc.uses re.uses }
+                in { out: pushBuf acc.out re.expr, uses: mergeUsesAdd acc.uses re.uses }
               )
-              { out: [], uses: Map.empty }
+              { out: emptyBuf, uses: Map.empty }
               xs
         in
-          { expr: Literal ann (ArrayLiteral r.out), uses: r.uses }
+          { expr: Literal ann (ArrayLiteral (finishBuf r.out)), uses: r.uses }
       ObjectLiteral fs ->
         let
           r =
             foldl
               (\acc (Tuple k v) ->
                 let rv = countExpr escaping v
-                in { out: Array.snoc acc.out (Tuple k rv.expr), uses: mergeUsesAdd acc.uses rv.uses }
+                in { out: pushBuf acc.out (Tuple k rv.expr), uses: mergeUsesAdd acc.uses rv.uses }
               )
-              { out: [], uses: Map.empty }
+              { out: emptyBuf, uses: Map.empty }
               fs
         in
-          { expr: Literal ann (ObjectLiteral r.out), uses: r.uses }
+          { expr: Literal ann (ObjectLiteral (finishBuf r.out)), uses: r.uses }
       other ->
         { expr: Literal ann other, uses: Map.empty }
   e@(Constructor _ _ _ _) ->
@@ -465,12 +478,12 @@ countExpr escaping = case _ of
         foldl
           (\acc (Tuple k v) ->
             let rv = countExpr escaping v
-            in { out: Array.snoc acc.out (Tuple k rv.expr), uses: mergeUsesAdd acc.uses rv.uses }
+            in { out: pushBuf acc.out (Tuple k rv.expr), uses: mergeUsesAdd acc.uses rv.uses }
           )
-          { out: [], uses: re.uses }
+          { out: emptyBuf, uses: re.uses }
           updates
     in
-      { expr: ObjectUpdate ann re.expr copy ru.out, uses: ru.uses }
+      { expr: ObjectUpdate ann re.expr copy (finishBuf ru.out), uses: ru.uses }
   Abs ann arg body ->
     let
       rb = countExpr true body
@@ -494,9 +507,9 @@ countExpr escaping = case _ of
         foldl
           (\acc e ->
             let re = countExpr false e
-            in { out: Array.snoc acc.out re.expr, uses: mergeUsesAdd acc.uses re.uses }
+            in { out: pushBuf acc.out re.expr, uses: mergeUsesAdd acc.uses re.uses }
           )
-          { out: [], uses: Map.empty }
+          { out: emptyBuf, uses: Map.empty }
           scrs
       hasAnyGuards =
         Array.any
@@ -510,12 +523,12 @@ countExpr escaping = case _ of
         foldl
           (\acc a ->
             let r = countAlt escaping a
-            in { out: Array.snoc acc.out r.alt, uses: mergeAlts acc.uses r.uses }
+            in { out: pushBuf acc.out r.alt, uses: mergeAlts acc.uses r.uses }
           )
-          { out: [], uses: Map.empty }
+          { out: emptyBuf, uses: Map.empty }
           alts
     in
-      { expr: Case ann rs.out ra.out, uses: mergeUsesAdd rs.uses ra.uses }
+      { expr: Case ann (finishBuf rs.out) (finishBuf ra.out), uses: mergeUsesAdd rs.uses ra.uses }
   Let ann binds body ->
     let
       rbody = countExpr escaping body
@@ -531,14 +544,14 @@ countLocalBinds binds bodyUses =
   let
     n = Array.length binds
     go i uses revAcc =
-      if i < 0 then { binds: Array.reverse revAcc, uses }
+      if i < 0 then { binds: Array.reverse (finishBuf revAcc), uses }
       else case Array.index binds i of
         Nothing -> go (i - 1) uses revAcc
         Just b ->
           let r = countLocalBind b uses
-          in go (i - 1) r.uses (Array.snoc revAcc r.bind)
+          in go (i - 1) r.uses (pushBuf revAcc r.bind)
   in
-    go (n - 1) bodyUses []
+    go (n - 1) bodyUses emptyBuf
 
 countLocalBind :: Bind -> Uses -> { bind :: Bind, uses :: Uses }
 countLocalBind bind nextUses = case bind of
@@ -562,14 +575,14 @@ countLocalBind bind nextUses = case bind of
         foldl
           (\acc b ->
             let re = countExpr true b.expr
-            in { items: Array.snoc acc.items (b { expr = re.expr }), uses: mergeUsesAdd acc.uses re.uses }
+            in { items: pushBuf acc.items (b { expr = re.expr }), uses: mergeUsesAdd acc.uses re.uses }
           )
-          { items: [], uses: Map.empty }
+          { items: emptyBuf, uses: Map.empty }
           bs
       repeated = mapUses (\v -> { count: Nothing, escaping: v.escaping }) res.uses
       total = mergeUsesAdd nextUses repeated
       keys = Array.mapMaybe (\b -> getBindingId b.ann) bs
-      annotated = map (\b -> b { ann = setBound total b.ann }) res.items
+      annotated = map (\b -> b { ann = setBound total b.ann }) (finishBuf res.items)
     in
       { bind: Rec annotated, uses: withoutKeys keys total }
 
@@ -589,14 +602,14 @@ countAlt escaping (CaseAlternative binders result) =
                   rg1 = countExpr false g
                   re1 = countExpr escaping e
                 in
-                  { out: Array.snoc acc.out (Tuple rg1.expr re1.expr)
+                  { out: pushBuf acc.out (Tuple rg1.expr re1.expr)
                   , uses: mergeUsesAdd acc.uses (mergeUsesAdd rg1.uses re1.uses)
                   }
               )
-              { out: [], uses: Map.empty }
+              { out: emptyBuf, uses: Map.empty }
               guards
         in
-          { rhs: Left rg.out, uses: rg.uses }
+          { rhs: Left (finishBuf rg.out), uses: rg.uses }
     ids = collectBindersIds binders
     binders' = map (mapBinderAnn (setBound res.uses)) binders
   in
@@ -615,9 +628,9 @@ mapBinderAnn f = case _ of
       other -> other
 
 collectBindersIds :: Array Binder -> Array Int
-collectBindersIds = foldl collectBinderIds []
+collectBindersIds bs = finishBuf (foldl collectBinderIds emptyBuf bs)
 
-collectBinderIds :: Array Int -> Binder -> Array Int
+collectBinderIds :: ChunkBuf Int -> Binder -> ChunkBuf Int
 collectBinderIds acc = case _ of
   NullBinder _ -> acc
   VarBinder ann _ -> pushMaybeBid ann acc
@@ -628,10 +641,10 @@ collectBinderIds acc = case _ of
     ObjectLiteral fs -> foldl (\a (Tuple _ b) -> collectBinderIds a b) acc fs
     _ -> acc
 
-pushMaybeBid :: Ann -> Array Int -> Array Int
+pushMaybeBid :: Ann -> ChunkBuf Int -> ChunkBuf Int
 pushMaybeBid ann acc = case getBindingId ann of
   Nothing -> acc
-  Just bid -> Array.snoc acc bid
+  Just bid -> pushBuf acc bid
 
 --------------------------------------------------------------------------------
 -- Collect blocked bindingIds (those with maxUses == Nothing)
@@ -781,35 +794,35 @@ lastExprs blocked after0 xs =
   let
     n = Array.length xs
     go i live revAcc =
-      if i < 0 then { exprs: Array.reverse revAcc, live }
+      if i < 0 then { exprs: Array.reverse (finishBuf revAcc), live }
       else case Array.index xs i of
         Nothing -> go (i - 1) live revAcc
         Just e ->
           let r = lastExpr blocked live e
-          in go (i - 1) r.live (Array.snoc revAcc r.expr)
+          in go (i - 1) r.live (pushBuf revAcc r.expr)
   in
-    go (n - 1) after0 []
+    go (n - 1) after0 emptyBuf
 
 lastFieldExprs :: Live -> Live -> Array (Tuple String Expr) -> { fields :: Array (Tuple String Expr), live :: Live }
 lastFieldExprs blocked after0 fs =
   let
     n = Array.length fs
     go i live revAcc =
-      if i < 0 then { fields: Array.reverse revAcc, live }
+      if i < 0 then { fields: Array.reverse (finishBuf revAcc), live }
       else case Array.index fs i of
         Nothing -> go (i - 1) live revAcc
         Just (Tuple k e) ->
           let r = lastExpr blocked live e
-          in go (i - 1) r.live (Array.snoc revAcc (Tuple k r.expr))
+          in go (i - 1) r.live (pushBuf revAcc (Tuple k r.expr))
   in
-    go (n - 1) after0 []
+    go (n - 1) after0 emptyBuf
 
 lastAlts :: Live -> Live -> Array CaseAlternative -> { alts :: Array CaseAlternative, live :: Live }
 lastAlts blocked after alts =
   let
     n = Array.length alts
     go i fallback revAcc =
-      if i < 0 then { alts: Array.reverse revAcc, live: fallback }
+      if i < 0 then { alts: Array.reverse (finishBuf revAcc), live: fallback }
       else case Array.index alts i of
         Nothing -> go (i - 1) fallback revAcc
         Just (CaseAlternative binders result) ->
@@ -822,7 +835,7 @@ lastAlts blocked after alts =
                 let
                   gn = Array.length guards
                   goG gi nextG revG =
-                    if gi < 0 then { rhs: Left (Array.reverse revG), live: nextG }
+                    if gi < 0 then { rhs: Left (Array.reverse (finishBuf revG)), live: nextG }
                     else case Array.index guards gi of
                       Nothing -> goG (gi - 1) nextG revG
                       Just (Tuple g e) ->
@@ -830,22 +843,22 @@ lastAlts blocked after alts =
                           re = lastExpr blocked after e
                           rg = lastExpr blocked (Set.union re.live nextG) g
                         in
-                          goG (gi - 1) rg.live (Array.snoc revG (Tuple rg.expr re.expr))
+                          goG (gi - 1) rg.live (pushBuf revG (Tuple rg.expr re.expr))
                 in
-                  goG (gn - 1) fallback []
+                  goG (gn - 1) fallback emptyBuf
             ids = collectBindersIds binders
             beforePat = foldl (\s bid -> Set.delete bid s) rRes.live ids
           in
-            go (i - 1) (Set.union fallback beforePat) (Array.snoc revAcc (CaseAlternative binders rRes.rhs))
+            go (i - 1) (Set.union fallback beforePat) (pushBuf revAcc (CaseAlternative binders rRes.rhs))
   in
-    go (n - 1) after []
+    go (n - 1) after emptyBuf
 
 lastLocalBinds :: Live -> Live -> Array Bind -> { binds :: Array Bind, live :: Live }
 lastLocalBinds blocked after0 binds =
   let
     n = Array.length binds
     go i live revAcc =
-      if i < 0 then { binds: Array.reverse revAcc, live }
+      if i < 0 then { binds: Array.reverse (finishBuf revAcc), live }
       else case Array.index binds i of
         Nothing -> go (i - 1) live revAcc
         Just (NonRec ann ident expr) ->
@@ -855,7 +868,7 @@ lastLocalBinds blocked after0 binds =
               Just bid -> Set.delete bid live
             re = lastExpr blocked beforeBinding expr
           in
-            go (i - 1) re.live (Array.snoc revAcc (NonRec ann ident re.expr))
+            go (i - 1) re.live (pushBuf revAcc (NonRec ann ident re.expr))
         Just (Rec bs) ->
           let
             ids = Array.mapMaybe (\b -> getBindingId b.ann) bs
@@ -864,6 +877,6 @@ lastLocalBinds blocked after0 binds =
             bs' = Array.zipWith (\b e -> b { expr = e }) bs rExprs.exprs
             before = foldl (\s bid -> Set.delete bid s) rExprs.live ids
           in
-            go (i - 1) before (Array.snoc revAcc (Rec bs'))
+            go (i - 1) before (pushBuf revAcc (Rec bs'))
   in
-    go (n - 1) after0 []
+    go (n - 1) after0 emptyBuf

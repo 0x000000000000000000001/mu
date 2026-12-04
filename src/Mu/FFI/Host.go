@@ -1345,16 +1345,19 @@ func TtEntriesJson(tb *TypeTableBuf) string {
 	return sb.String()
 }
 
-type PtrMemo struct {
-	byPtr map[unsafe.Pointer]gopurs_runtime.Value
+type ptrMemoEntry struct {
+	k unsafe.Pointer
+	v gopurs_runtime.Value
 }
 
-func NewPtrMemo(capHint int64) *PtrMemo {
-	c := int(capHint)
-	if c < 16 {
-		c = 16
-	}
-	return &PtrMemo{byPtr: make(map[unsafe.Pointer]gopurs_runtime.Value, c)}
+type PtrMemo struct {
+	byPtr map[unsafe.Pointer]gopurs_runtime.Value
+	n     int
+	small [4]ptrMemoEntry
+}
+
+func NewPtrMemo(_ int64) *PtrMemo {
+	return &PtrMemo{}
 }
 
 func PtrMemoApply(m *PtrMemo, f gopurs_runtime.Value, v gopurs_runtime.Value) gopurs_runtime.Value {
@@ -1362,11 +1365,41 @@ func PtrMemoApply(m *PtrMemo, f gopurs_runtime.Value, v gopurs_runtime.Value) go
 		return gopurs_runtime.Apply(f, v)
 	}
 	p := v.UnsafePtr
-	if cached, ok := m.byPtr[p]; ok {
-		return cached
+	if m.byPtr != nil {
+		if cached, ok := m.byPtr[p]; ok {
+			return cached
+		}
+		res := gopurs_runtime.Apply(f, v)
+		m.byPtr[p] = res
+		return res
+	}
+	for i := 0; i < m.n; i++ {
+		if m.small[i].k == p {
+			return m.small[i].v
+		}
 	}
 	res := gopurs_runtime.Apply(f, v)
-	m.byPtr[p] = res
+	if m.byPtr != nil {
+		m.byPtr[p] = res
+		return res
+	}
+	for i := 0; i < m.n; i++ {
+		if m.small[i].k == p {
+			m.small[i].v = res
+			return res
+		}
+	}
+	if m.n < len(m.small) {
+		m.small[m.n] = ptrMemoEntry{k: p, v: res}
+		m.n++
+		return res
+	}
+	mp := make(map[unsafe.Pointer]gopurs_runtime.Value, 8)
+	for i := 0; i < m.n; i++ {
+		mp[m.small[i].k] = m.small[i].v
+	}
+	mp[p] = res
+	m.byPtr = mp
 	return res
 }
 

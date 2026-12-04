@@ -42,6 +42,7 @@ type CompileOptions =
   { outputDir :: String
   , cacheDir :: Maybe String
   , emitCoreFnJson :: Boolean
+  , skipSourceUsage :: Boolean
   , quiet :: Boolean
   , expandGlobs :: Boolean
   , forceAll :: Boolean
@@ -53,6 +54,7 @@ defaultCompileOptions outputDir =
   { outputDir
   , cacheDir: Nothing
   , emitCoreFnJson: false
+  , skipSourceUsage: false
   , quiet: true
   , expandGlobs: false
   , forceAll: false
@@ -96,6 +98,7 @@ compileFilesStreamingWithHost host opts inputs onLevel = do
       { outputDir: opts.outputDir
       , cacheDir
       , emitCoreFnJson: opts.emitCoreFnJson
+      , skipSourceUsage: opts.skipSourceUsage
       , quiet: opts.quiet
       , forceAll: opts.forceAll
       , pruneFilter: opts.pruneFilter
@@ -132,7 +135,7 @@ openCacheSessionWithHost host opts =
       Just d -> d
       Nothing -> opts.outputDir <> "/.mu-cache"
   in
-    Driver.openCacheSession host cacheDir
+    Driver.openCacheSessionWithOpts host opts.skipSourceUsage cacheDir
 
 -- | Materialize a subset of modules using an open cache session (with optional source overrides).
 materializeFromSessionWithHost
@@ -151,7 +154,7 @@ compileModulesFromCacheWithHost host opts targetKeys =
       Just d -> d
       Nothing -> opts.outputDir <> "/.mu-cache"
   in
-    Driver.compileModulesFromCache host cacheDir targetKeys
+    Driver.compileModulesFromCacheWithOpts host opts.skipSourceUsage cacheDir targetKeys
 
 -- | Re-materialize a single module from an alternate source text against cached deps in `externs.pack`.
 compileSourceFromCacheWithHost :: MuHost -> CompileOptions -> String -> String -> Effect (Either (Array Diagnostic) CompiledModuleMem)
@@ -161,4 +164,4 @@ compileSourceFromCacheWithHost host opts modKey sourceText =
       Just d -> d
       Nothing -> opts.outputDir <> "/.mu-cache"
   in
-    Driver.compileSourceFromCache host cacheDir modKey sourceText
+    Driver.compileSourceFromCacheWithOpts host opts.skipSourceUsage cacheDir modKey sourceText

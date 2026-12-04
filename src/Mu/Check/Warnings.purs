@@ -6,7 +6,7 @@ import Prelude
 
 import Data.Array as Array
 import Data.Either (Either(..))
-import Data.Foldable (foldl, intercalate)
+import Data.Foldable (foldl)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
@@ -18,14 +18,35 @@ import Mu.CoreFn.Types (Bind(..), Binder(..), CaseAlternative(..), Expr(..), Lit
 import Mu.CoreFn.Types as CoreFn
 import Mu.Diagnostic (Diagnostic, mkWarningAt)
 import Mu.Module.Interface (CtorInfo, ModuleInterface)
+import Mu.Pure as Pure
 import Mu.Syntax.Ast (CaseBranch, ConstraintExpr, Decl(..), DoStmt(..), ExportItem(..), ImportDecl, ImportItem(..), InstanceMethodDecl, LetBinding(..), SurfaceBinder(..), SurfaceExpr(..), SurfaceModule, TypeExpr(..))
+
+modKeyFast :: ModuleName -> String
+modKeyFast = case _ of
+  [ a ] -> a
+  [ a, b ] -> a <> "." <> b
+  [ a, b, c ] -> a <> "." <> b <> "." <> c
+  xs -> Pure.joinStrings "." xs
+
+setInsert :: String -> Set String -> Set String
+setInsert k s = if Set.member k s then s else Set.insert k s
+
+qSetInsert :: String -> String -> Map String (Set String) -> Map String (Set String)
+qSetInsert mk n m = case Map.lookup mk m of
+  Nothing -> Map.insert mk (Set.singleton n) m
+  Just s -> if Set.member n s then m else Map.insert mk (Set.insert n s) m
+
+qSetMember :: String -> String -> Map String (Set String) -> Boolean
+qSetMember mk n m = case Map.lookup mk m of
+  Nothing -> false
+  Just s -> Set.member n s
 
 type UsageAcc =
   { unqualVals :: Set String
   , unqualTypes :: Set String
-  , qualMods :: Set ModuleName
-  , qualNames :: Set (Tuple ModuleName String)
-  , reExportMods :: Set ModuleName
+  , qualMods :: Set String
+  , qualNames :: Map String (Set String)
+  , reExportMods :: Set String
   , hasImplicitPrelude :: Boolean
   }
 
@@ -34,7 +55,7 @@ emptyUsage =
   { unqualVals: Set.empty
   , unqualTypes: Set.empty
   , qualMods: Set.empty
-  , qualNames: Set.empty
+  , qualNames: Map.empty
   , reExportMods: Set.empty
   , hasImplicitPrelude: false
   }
@@ -44,12 +65,21 @@ checkModuleWarnings
   -> String
   -> SurfaceModule
   -> CoreFn.Module
-  -> Map ModuleName ModuleInterface
+  -> Map String ModuleInterface
   -> Array Diagnostic
 checkModuleWarnings modName filePath surf coreMod depIfaces =
   let
-    modKey = intercalate "." modName
-    coreRefs = collectCoreRefs coreMod
+    modKey = modKeyFast modName
+    Tuple openImpMods explicitImpMods = foldl
+      (\(Tuple om em) imp ->
+        let mk = modKeyFast imp.moduleName
+        in case imp.items of
+          Just _ | not imp.hiding -> Tuple om (setInsert mk em)
+          _ -> Tuple (setInsert mk om) em
+      )
+      (Tuple Set.empty Set.empty)
+      surf.imports
+    coreRefs = collectCoreRefs openImpMods explicitImpMods coreMod
     surfRefs = collectSurfaceRefs surf
     importWarns = checkImports modKey filePath surf.imports depIfaces surfRefs coreRefs
     declWarns = checkDeclsWarnings modKey filePath surf.decls
@@ -61,17 +91,29 @@ checkModuleWarnings modName filePath surf coreMod depIfaces =
 -- ============================================================================
 
 type CoreRefs =
-  { mods :: Set ModuleName
-  , vals :: Set (Tuple ModuleName String)
+  { mods :: Set String
+  , vals :: Map String (Set String)
   }
 
-collectCoreRefs :: CoreFn.Module -> CoreRefs
-collectCoreRefs cm =
-  foldl goBind { mods: Set.empty, vals: Set.empty } cm.decls
+collectCoreRefs :: Set String -> Set String -> CoreFn.Module -> CoreRefs
+collectCoreRefs openImpMods explicitImpMods cm =
+  if Set.isEmpty openImpMods && Set.isEmpty explicitImpMods then
+    { mods: Set.empty, vals: Map.empty }
+  else
+    foldl goBind { mods: Set.empty, vals: Map.empty } cm.decls
   where
   addQual acc = case _ of
     Qualified (Just m) n ->
-      { mods: Set.insert m acc.mods, vals: Set.insert (Tuple m n) acc.vals }
+      let
+        mk = modKeyFast m
+        needMod = Set.member mk openImpMods && not (Set.member mk acc.mods)
+        needVal = Set.member mk explicitImpMods && not (qSetMember mk n acc.vals)
+      in
+        if not needMod && not needVal then acc
+        else
+          { mods: if needMod then Set.insert mk acc.mods else acc.mods
+          , vals: if needVal then qSetInsert mk n acc.vals else acc.vals
+          }
     Qualified Nothing _ -> acc
 
   goBind acc = case _ of
@@ -132,26 +174,53 @@ collectSurfaceRefs surf =
   where
   useVal :: Maybe ModuleName -> String -> UsageAcc -> UsageAcc
   useVal mMod name u = case mMod of
-    Nothing -> u { unqualVals = Set.insert name u.unqualVals }
-    Just m -> u { qualMods = Set.insert m u.qualMods, qualNames = Set.insert (Tuple m name) u.qualNames }
+    Nothing ->
+      if Set.member name u.unqualVals then u
+      else u { unqualVals = Set.insert name u.unqualVals }
+    Just m ->
+      let
+        mk = modKeyFast m
+        needMod = not (Set.member mk u.qualMods)
+        needName = not (qSetMember mk name u.qualNames)
+      in
+        if not needMod && not needName then u
+        else
+          u
+            { qualMods = if needMod then Set.insert mk u.qualMods else u.qualMods
+            , qualNames = if needName then qSetInsert mk name u.qualNames else u.qualNames
+            }
 
   useType :: Maybe ModuleName -> String -> UsageAcc -> UsageAcc
   useType mMod name u = case mMod of
-    Nothing -> u { unqualTypes = Set.insert name u.unqualTypes }
-    Just m -> u { qualMods = Set.insert m u.qualMods, qualNames = Set.insert (Tuple m name) u.qualNames }
+    Nothing ->
+      if Set.member name u.unqualTypes then u
+      else u { unqualTypes = Set.insert name u.unqualTypes }
+    Just m ->
+      let
+        mk = modKeyFast m
+        needMod = not (Set.member mk u.qualMods)
+        needName = not (qSetMember mk name u.qualNames)
+      in
+        if not needMod && not needName then u
+        else
+          u
+            { qualMods = if needMod then Set.insert mk u.qualMods else u.qualMods
+            , qualNames = if needName then qSetInsert mk name u.qualNames else u.qualNames
+            }
 
   goExport u = case _ of
-    ExportValue v -> u { unqualVals = Set.insert v u.unqualVals }
-    ExportOp op -> u { unqualVals = Set.insert op u.unqualVals }
-    ExportTypeOp op -> u { unqualTypes = Set.insert op u.unqualTypes }
+    ExportValue v -> u { unqualVals = setInsert v u.unqualVals }
+    ExportOp op -> u { unqualVals = setInsert op u.unqualVals }
+    ExportTypeOp op -> u { unqualTypes = setInsert op u.unqualTypes }
     ExportType t mCs ->
-      let u1 = u { unqualTypes = Set.insert t u.unqualTypes }
+      let u1 = u { unqualTypes = setInsert t u.unqualTypes }
       in case mCs of
-        Just cs -> foldl (\a c -> a { unqualVals = Set.insert c a.unqualVals }) u1 cs
+        Just cs -> foldl (\a c -> a { unqualVals = setInsert c a.unqualVals }) u1 cs
         Nothing -> u1
-    ExportClass c -> u { unqualTypes = Set.insert c u.unqualTypes }
+    ExportClass c -> u { unqualTypes = setInsert c u.unqualTypes }
     ExportModule m ->
-      u { qualMods = Set.insert m u.qualMods, reExportMods = Set.insert m u.reExportMods }
+      let mk = modKeyFast m
+      in u { qualMods = setInsert mk u.qualMods, reExportMods = setInsert mk u.reExportMods }
 
   goDecl u = case _ of
     DeclForeignImport _ _ ty -> goTy u ty
@@ -282,14 +351,14 @@ collectSurfaceRefs surf =
       let
         u1 = case mMod of
           Nothing -> u { hasImplicitPrelude = true }
-          Just m -> u { qualMods = Set.insert m u.qualMods }
+          Just m -> u { qualMods = setInsert (modKeyFast m) u.qualMods }
       in
         foldl goDoStmt u1 stmts
     ExprAdo _ mMod stmts body ->
       let
         u1 = case mMod of
           Nothing -> u { hasImplicitPrelude = true }
-          Just m -> u { qualMods = Set.insert m u.qualMods }
+          Just m -> u { qualMods = setInsert (modKeyFast m) u.qualMods }
       in
         goExpr (foldl goDoStmt u1 stmts) body
     ExprIf _ c t f -> goExpr (goExpr (goExpr u c) t) f
@@ -315,7 +384,7 @@ checkImports
   :: String
   -> String
   -> Array ImportDecl
-  -> Map ModuleName ModuleInterface
+  -> Map String ModuleInterface
   -> UsageAcc
   -> CoreRefs
   -> Array Diagnostic
@@ -328,11 +397,13 @@ checkImports modKey filePath imports depIfaces surfRefs coreRefs =
 
   step acc imp =
     let
-      impNameStr = intercalate "." imp.moduleName
+      impNameStr = modKeyFast imp.moduleName
       isOpen = case imp.items of
         Nothing -> true
         Just _ -> imp.hiding
-      openKey = Tuple imp.moduleName imp.alias
+      openKey = impNameStr <> "\x00" <> case imp.alias of
+        Nothing -> ""
+        Just al -> modKeyFast al
       Tuple seenOpen' dupWarns =
         if isOpen then
           if Set.member openKey acc.seenOpen then
@@ -346,7 +417,7 @@ checkImports modKey filePath imports depIfaces surfRefs coreRefs =
           Tuple acc.seenOpen []
       itemWarns =
         if isPrimMod imp.moduleName then []
-        else checkOneImport modKey filePath imp depIfaces surfRefs coreRefs
+        else checkOneImport modKey filePath imp impNameStr depIfaces surfRefs coreRefs
     in
       { seenOpen: seenOpen'
       , warns: acc.warns <> dupWarns <> itemWarns
@@ -356,17 +427,17 @@ checkOneImport
   :: String
   -> String
   -> ImportDecl
-  -> Map ModuleName ModuleInterface
+  -> String
+  -> Map String ModuleInterface
   -> UsageAcc
   -> CoreRefs
   -> Array Diagnostic
-checkOneImport modKey filePath imp depIfaces surfRefs coreRefs =
+checkOneImport modKey filePath imp impNameStr depIfaces surfRefs coreRefs =
   let
-    impNameStr = intercalate "." imp.moduleName
     isReExported =
-      Set.member imp.moduleName surfRefs.reExportMods
+      Set.member impNameStr surfRefs.reExportMods
         || case imp.alias of
-          Just al -> Set.member al surfRefs.reExportMods
+          Just al -> Set.member (modKeyFast al) surfRefs.reExportMods
           Nothing -> false
   in
     if isReExported then []
@@ -378,19 +449,19 @@ checkOneImport modKey filePath imp depIfaces surfRefs coreRefs =
           -- Open or hiding import
           case imp.alias of
             Just al ->
-              if Set.member al surfRefs.qualMods || Set.member imp.moduleName coreRefs.mods then
+              if Set.member (modKeyFast al) surfRefs.qualMods || Set.member impNameStr coreRefs.mods then
                 []
               else
                 [ mkWarningAt "UnusedImport" modKey filePath imp.span
                     ("The import of module " <> impNameStr <> " is redundant.")
                 ]
             Nothing ->
-              if imp.moduleName == [ "Prelude" ] && surfRefs.hasImplicitPrelude then
+              if impNameStr == "Prelude" && surfRefs.hasImplicitPrelude then
                 []
-              else if Set.member imp.moduleName coreRefs.mods then
+              else if Set.member impNameStr coreRefs.mods then
                 []
               else
-                case Map.lookup imp.moduleName depIfaces of
+                case Map.lookup impNameStr depIfaces of
                   Nothing -> []
                   Just iface ->
                     if anyIfaceItemUsed iface surfRefs then
@@ -419,23 +490,24 @@ checkExplicitList
   -> ImportDecl
   -> String
   -> Array ImportItem
-  -> Map ModuleName ModuleInterface
+  -> Map String ModuleInterface
   -> UsageAcc
   -> CoreRefs
   -> Array Diagnostic
 checkExplicitList modKey filePath imp impNameStr items depIfaces surfRefs coreRefs =
   let
-    mIface = Map.lookup imp.moduleName depIfaces
-    isValUsed n = case imp.alias of
+    mIface = Map.lookup impNameStr depIfaces
+    aliasKey = map modKeyFast imp.alias
+    isValUsed n = case aliasKey of
       Nothing ->
         Set.member n surfRefs.unqualVals
-          || Set.member (Tuple imp.moduleName n) coreRefs.vals
+          || qSetMember impNameStr n coreRefs.vals
       Just al ->
-        Set.member (Tuple al n) surfRefs.qualNames
-          || Set.member (Tuple imp.moduleName n) coreRefs.vals
-    isTypeUsed n = case imp.alias of
+        qSetMember al n surfRefs.qualNames
+          || qSetMember impNameStr n coreRefs.vals
+    isTypeUsed n = case aliasKey of
       Nothing -> Set.member n surfRefs.unqualTypes
-      Just al -> Set.member (Tuple al n) surfRefs.qualNames
+      Just al -> qSetMember al n surfRefs.qualNames
     ctorsOfType tn = case mIface of
       Nothing -> []
       Just iface ->

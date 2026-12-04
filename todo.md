@@ -53,7 +53,7 @@
 - [x] Réduire massivement le coût de `go tool compile` sur le Go généré en `--dev` :
   - Sentinelle `sharedRecords = Set.singleton "*"` (`Prepare.purs` + `SharedRecordLayout.purs`) + effacement des arguments de types génériques ADT vers `r.Value` (`GoTypes.purs`, `ConstructorLayout.purs`, `ListOps.purs`, `TypedExprs.purs`) : LOC **`210 399` → `121 122` (`-42%`)**, `GRec_*` **`0`**, `Rebox_*` **`1 547` → `0` (`-100%`)**, `Cold go build` **`6.50–7.91 s` → `5.68–5.87 s`**, `Cold optimize+emit` **`2.44 s` → `1.79 s`**, runtime 287/287 inchangé (`10.54 s`).
 - [x] Optimiser la découpe en packages Go pour `inc_shared` (`tools/ffi-gen/packages.go`) : isolation des utilitaires partagés mid-fanout (`4..12` appelants, budget `<= 14`) sans fragmenter les feuilles/stdlib (`315` packages, `Util.Json.String` = 6 importeurs directs) → `inc_shared go build` **`2.30 s` → `0.66 s` (`-1.64 s`, 3.5× plus rapide !)**, total 4 scénarios **`21.78 s` → `~16.9–17.1 s` (`-4.8 s`)**.
-- [ ] Évaluer `-ldflags="-w"` (ou `-s -w`) en mode `--dev` dans les runners (`b8x/bin/_go-run`, `b8x/bin/build`, benchmarks `--dev`) — mesuré : link `0.58 s` → `0.33–0.40 s` (`-0.25 s` par link, soit `-0.75 s` sur 3 links) tout en gardant les stack traces Go ; à évaluer/documenter de manière 100 % transparente.
+- [x] Évaluer `-ldflags="-w"` (ou `-s -w`) en mode `--dev` dans `gopurs --build --dev` : mesuré `-0.11 s` par link (gardant les stack traces Go ; `-s -w` n'apporte aucun gain supplémentaire), intégré et documenté de manière 100 % transparente.
 
 ## P3 — Accélération `mu` Cold & Inc inspirée d'`iris` + pipelining (`fe` : `3.90 s` → `~2.6 s` ; `be` : `8.36 s` → `~4.2 s`)
 - [x] Attaquer les hotspots réels identifiés par `pprof` dans `mu` (`Check`, `Unify`, `Entailment`, `Lexer`, `CSE`, `Pure`) :
@@ -75,3 +75,38 @@
   - **`PS → IR, mu` (`b8x`, 4 scénarios)** : **`7.04 s` → `5.21 s` (`-26.0%`, `0.11×` vs `purs → JS`)**.
   - **Frontend standalone (`mu`, 5 scénarios)** : **`7.22 s` → `5.70 s` (`-21.1%`, `1.88×` plus rapide qu'`iris TAST fork` `10.74 s`, et désormais plus rapide qu'`iris TAST fork` même sur `b8x` Cold : `4.50 s` vs `4.64 s`)**.
   - **`App + AppAll` (`--dev` vs `googoo` `4.73 s`)** : **`4.75 s`** (`G = 0.88×` vs `0.90×`, `μ = 0.91×` vs `0.94×`, `Q₄ = 1.19×` vs `1.35×`).
+
+---
+
+# Phase 2 — Cap sous `10 s` sur `b8x --dev` (zone `iris → JS` `9.80 s`) & sous `4.3 s` sur `App + AppAll`
+
+## P5 — Profilage post-P4 & accélération structurelle `mu` (`fe` : `2.83 s` → cible `~1.4–1.8 s` ; `mu` standalone `5.70 s` → `~3.5–4.0 s`)
+- [x] **P5.0** : Capturer un profil CPU + allocations (`GOPURS_ALLOC_PROFILE=1` + `PPROF`) du binaire P4 certifié sur `b8x --dev` (Cold & Inc) et `mu` standalone Cold pour mesurer les vrais hotspots restants :
+  - **Constat empirique (`/tmp/p5-cold.alloc.prof` = `22.61 GB`)** : `bindMeta` n'est que `272 MB` (`1.2%`) — les vrais monstres prouvés sont : (1) `Gopurs/Preparation.purs` `Array.slice` reboxing O(N²) de `CoreFn.Module` (**`1.58 GB`**), (2) `Gopurs/Driver/TreeShake.purs` `List DeclTarget` reboxing (**`1.02 GB`**, `307 ms`), (3) `Mu.Check` `qEnv`/`qCtors`/`qTypes` + `depIfaces` + `Warnings` indexés par `ModuleName` (`Array String`) → **`1.23 GB`** `UnboxStringArray` + **`1.04 GB`** `resolveImports` + **`1.03 GB`** `checkModuleWarnings`, (4) `tyToCoreFnMemoWithSize` / `NativePtrMemoApply` (**`1.78 GB`**, `NewNativePtrMemo` `198 MB`), (5) `go build -gcflags="all=-N -l"` = **`-0.84 s`** Cold (`5.73 s → 4.88 s`, 287/287 PASS en `11.56 s`).
+- [x] **P5.1** : Optimisations à plus fort ROI prouvées par P5.0 :
+  - `Gopurs/Preparation.purs` (boucle indexée sans `Array.slice`, **`-1.58 GB`**) + `Gopurs/Driver/TreeShake.purs` (`TargetList` monomorphe, **`-1.02 GB`**, `tree-shake` `329 → 55 ms` `5.9×`, `prepare+monomorphize` `460 → 167 ms` `2.7×`).
+  - `Mu.Check` / `Mu.Syntax.Desugar` / `Mu.Type.Entailment` / `Mu.Check.Warnings` / `Mu.Check.Exhaustivity` / `Mu.Driver` : `QMap` 2 niveaux (`Map String (Map String a)`), `Map String` à la place de `Map (Array String)`, `tyToCoreFnMemoWithSize` éta-réduit (**`-839 MB`** flat), `NewNativePtrMemo` lazy, `checkModuleWarnings` borné aux modules importés, `scanModuleHeader` avant pruning `--main`.
+- [x] **P5.2** : Gains validés (`b8x --dev` Cold allocs `31.86 → 22.66 GB` **`-28.9%`**, `mu` standalone `b8x` Cold **`4.50 → 3.49 s`** `1.33×` plus rapide qu'`iris TAST fork`, `mu` 34/34 PASS).
+
+## P6 — Backend `--dev` ultra-léger : PBO minimal & cache incrémental sans surcoût (`be` : `4.42 s` → cible `~1.2–1.8 s`)
+- [x] **P6.1** : Profilage CPU + allocs PBO & cache (`Semantics.purs` `TypeSubstitution.substituteMaybe` **`917 MB`** gaspillés avant `isIdentityImplementation`/`classAccessorField` ; `Wire.purs` `encodeArrayWith` **`3.97 GB`** ; `inc_shared` décodage `0.json` de 105 lecteurs).
+- [x] **P6.2** :
+  - `Semantics.purs` : garde `shouldInstantiateForSpine` + déplacement de `isIdentityImplementation`/`classAccessorField` avant `instantiateNeutral` (**`-917 MB`**, sémantique 100 % identique Release & Dev).
+  - `Wire.purs` : fast-paths `n = 0/1/2` + `Effect.forE` dans `encodeArrayWith` (**`-54%`** d'allocations).
+  - `Cache/Modules.purs` + `Driver/Build.purs` : `devFilteredImplementations` (`-85%` taille `1.json`), `recordOptimizedExports` + `unchangedPboExports` + `lookupHeaderForce` + `stubbedDynamic` + ordre topologique des stubs dynamiques (`inc_shared` `awaitMillis` **`99 → 17 ms`**, `PBO producer` `172 → 88 ms`).
+- [x] **P6.3** : Coût fixe réduit sur `App + AppAll --dev` (`4.75 s` → **`3.74 s`** avec P7.2, **`1.26×` plus rapide que `googoo` `4.73 s`** !).
+
+## P7 — Accélération `go build` en `--dev` & parallélisation des dépendances Go (`go` : `7.32 s` → cible `~4.0–5.5 s`)
+- [x] **P7.1** : Mesures empiriques `-gcflags="all=-N -l"` vs `gopurs/output/...=-N -l` (`App` `-0.27 s`, `AppAll` `-0.34 s`, `b8x` `-0.77 s`, runtime `Test.Main` 287/287 PASS en `11.6 s` vs `10.6 s`) et `-ldflags="-w"` (`-0.11 s` par link, stack traces préservées).
+- [x] **P7.2** : Commande unifiée one-shot `gopurs --build [-o <path>]` (`Config.purs`, `MuHost.{purs,go,js}`, `Driver.purs`) : `StartGoDepsPrewarm` (std runtime + imports `.go` de `ffiDir`/`src`/`test` + modules externes `go.mod` des packages `spago.yaml`, couverture 100 % prouvée sur `b8x` : 0 package manqué sur 175 ; zéro déchet stdlib sur `App`/`AppAll` ; `-p=6` / `-p=4`), recouvrement de `go build` avec `cache close` + `ffi digests` + `coldMetaFiber`. Mesure sonde : `b8x --dev` Cold **`11.24 → 7.47–7.78 s`**, total 4 scénarios **`14.64 → ~10.4–10.7 s`**, `App + AppAll --dev` **`4.75 → 3.74 s`** (vs `googoo` `4.73 s`).
+
+## P8 — Certification finale complète & publication `altbak.pub` + `gopurs`
+- [x] Certifier le point fixe self-hosted 2 étapes `gopurs-native` (Stage 1 == Stage 2, **0 byte diff**, `bin/gopurs-native` installé) + `bin/gopurs.js` reconstruit sous `purs 0.15.16` (0 erreur, `spago.lock` intact).
+- [x] Vérifier l'invariant permanent `mu` (`make clean && make build && scripts/test.sh && scripts/bootstrap.sh`, **34/34 PASS**, **55/55 `corefn.json` identiques**, 0 byte diff, Stage 2 **34/34 PASS** ; `mu/bin/mu` reconstruit avec le nouveau `gopurs-native`, 34/34 PASS).
+- [x] Vérifier `b8x` autonome sans `--main` (2 710 modules, `corefn.json=0`, `--dev` `15.30 s` & Release `88.15 s`) + `Test.Main` **287/287 PASS** (`--dev` & Release sous `PATH` strict sans `purs`/`iris`/`spago`/`node`) + `b8x` unit tests **32/32 PASS** + suites Go (`c1c`, `build-cache -race`, `ffi-gen`) & Node (`test:profiles` 12/12, `test:launcher` 9/9, `cli.test.mjs` 33/33, `driver-cache`, `driver-packages`, `manifest-prepared-cache`).
+- [x] Campagne officielle `1 warmup + 5 mesures` (`GOPURS_DAEMON=0`, `GOCACHE` vide à chaque Cold) et mise à jour `altbak.pub` (`README.md` + SVG + `docs/benchmark-results/2026-12-04-gopurs-dev-perf-p2.json`) + `gopurs` (`tools/gen-readme-charts.mjs` + 14 SVG + `README.md`, `npm run docs:check` PASS) :
+  - **`b8x --dev` (4 scénarios, 287/287 PASS)** : **`21.78 s` → `14.64 s` (P4) → `10.64 s` (P8 : `-51.2%` vs départ, `-27.4%` vs P4, `0.22×` vs `purs → JS`, `Q₄ = 0.94×` plus rapide que `purs → JS` sur les 4 scénarios, à `0.84 s` d'`iris → JS` `9.80 s`, dont 3 incrémentaux cumulés `2.92 s` vs `7.07 s` soit `2.42×` plus rapide qu'`iris` !)**.
+  - **`b8x` Release (4 scénarios, 287/287 PASS)** : **`38.37 s` → `33.76 s` (P4) → `28.55 s` (P8 : `-25.6%` vs départ, `-15.4%` vs P4, `0.59×` vs `purs → JS`, Cold `23.33 s` < `purs → JS` `25.92 s`)**.
+  - **`PS → IR, mu` (`b8x`, 4 scénarios)** : **`7.04 s` → `5.21 s` (P4) → `4.14 s` (P8 : `-41.2%`, `0.09×` vs `purs → JS`)**.
+  - **Frontend standalone (`mu`, 5 scénarios)** : **`7.22 s` → `5.70 s` (P4) → `4.50 s` (P8 : `-37.7%`, `2.39×` plus rapide qu'`iris TAST fork` `10.74 s`, et `b8x` Cold `3.50 s` vs `4.64 s` soit `1.33×` plus rapide !)**.
+  - **`App + AppAll` (`--dev` vs Rust `googoo` `4.73 s`)** : **`4.75 s` → `3.78 s` (`0.80×`, `1.25×` plus rapide que `googoo`, `Q₄ = 0.95×` — plus rapide que `googoo` sur les 6/6 scénarios !)** ; Release **`6.14 s` → `4.78 s`** (`1.01×`, à parité avec `googoo` même en Release !).

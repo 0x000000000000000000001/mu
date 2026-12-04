@@ -5,6 +5,7 @@ module Mu.Check
   , extendGlobalEnv
   , checkModule
   , checkModuleWithPerf
+  , checkModuleWithOpts
   ) where
 
 import Prelude
@@ -22,10 +23,10 @@ import Data.Tuple (Tuple(..))
 import Mu.Check.Exhaustivity (checkModuleExhaustivity)
 import Mu.Check.SCC (SCC(..), computeSCCs, freeVarsExpr, freeVarsExprIn)
 import Mu.Check.Warnings (checkModuleWarnings)
-import Mu.CoreFn.Optimize (optimizeCoreFnDeclsWith)
+import Mu.CoreFn.Optimize (optimizeCoreFnDeclsWithOpts)
 import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ClassDecl, ConstructorType(..), CoreFnType(..), DataConstructor, DataDecl, Expr(..), Literal(..), Meta(..), Module, ModuleName, NewtypeCFInfo, Qualified(..), SourceSpan, emptyAnn, typedAnn, unwrapCoreFnType)
 import Mu.Diagnostic (Diagnostic, diagnosticFromErrorString)
-import Mu.Pure (MuPerfOps, PtrMemo, purePerfOps)
+import Mu.Pure (MuPerfOps, PtrMemo, emptyBuf, finishBuf, joinStrings, purePerfOps, pushBuf)
 import Mu.Module.Interface (ClassFunDep, ClassInfo, CtorInfo, InstanceInfo, ModuleInterface, NewtypeInfo, OpInfo, TypeSynInfo, VarBinding)
 import Mu.Syntax.Ast (Associativity, CaseBranch, ClassMemberDecl, ConstraintExpr, DataCtorDecl, Decl(..), ExportItem(..), FunDep, ImportDecl, ImportItem(..), InstanceMethodDecl, LetBinding(..), SurfaceBinder(..), SurfaceExpr(..), SurfaceModule, TypeExpr(..))
 import Mu.Syntax.Desugar (desugarBinder, desugarExpr, desugarLetBinding)
@@ -43,7 +44,7 @@ type CheckOutput =
   }
 
 type GlobalEnv =
-  { classes :: Map (Array String) ClassInfo
+  { classes :: Map String ClassInfo
   , instances :: InstanceIndex
   , newtypes :: Map String (Array NewtypeCFInfo)
   }
@@ -53,7 +54,7 @@ emptyGlobalEnv =
   let
     primPartial = mkPrimClass [ "Prim" ] "Partial" [] []
   in
-    { classes: Map.insert primPartial.fqn primPartial primAllClassesByFqn
+    { classes: Map.insert "Prim.Partial" primPartial primAllClassesByFqn
     , instances: Map.empty
     , newtypes: Map.empty
     }
@@ -107,7 +108,7 @@ insertNewtypeBatchCF m0 nts =
 
 extendGlobalEnv :: Array ClassInfo -> Array InstanceInfo -> Array NewtypeInfo -> GlobalEnv -> GlobalEnv
 extendGlobalEnv localClasses localInstances localNewtypes ge =
-  { classes: foldl (\m c -> Map.insert c.fqn c m) ge.classes localClasses
+  { classes: foldl (\m c -> Map.insert (modNameKey c.fqn) c m) ge.classes localClasses
   , instances: appendInstances ge.instances localInstances
   , newtypes: insertNewtypeBatchCF ge.newtypes localNewtypes
   }
@@ -169,22 +170,53 @@ type RawInstanceDecl =
   , methods :: Array InstanceMethodDecl
   }
 
+type QMap a = Map String (Map String a)
+
+modNameKey :: ModuleName -> String
+modNameKey = case _ of
+  [ a ] -> a
+  [ a, b ] -> a <> "." <> b
+  [ a, b, c ] -> a <> "." <> b <> "." <> c
+  [ a, b, c, d ] -> a <> "." <> b <> "." <> c <> "." <> d
+  xs -> joinStrings "." xs
+
+qLookup :: forall a. ModuleName -> String -> QMap a -> Maybe a
+qLookup mn k qm = case Map.lookup (modNameKey mn) qm of
+  Nothing -> Nothing
+  Just inner -> Map.lookup k inner
+
+qInsert :: forall a. ModuleName -> String -> a -> QMap a -> QMap a
+qInsert mn k v qm =
+  let mk = modNameKey mn
+  in case Map.lookup mk qm of
+    Nothing -> Map.insert mk (Map.insert k v Map.empty) qm
+    Just inner -> Map.insert mk (Map.insert k v inner) qm
+
+qInsertMap :: forall a. ModuleName -> Map String a -> QMap a -> QMap a
+qInsertMap mn inner qm =
+  if Map.size inner == 0 then qm
+  else
+    let mk = modNameKey mn
+    in case Map.lookup mk qm of
+      Nothing -> Map.insert mk inner qm
+      Just prev -> Map.insert mk (Map.union inner prev) qm
+
 type CheckCtx =
   { modName :: ModuleName
   , types :: Map String (Array String)
-  , qTypes :: Map (Tuple ModuleName String) (Array String)
+  , qTypes :: QMap (Array String)
   , syns :: Map String TypeSynInfo
-  , qSyns :: Map (Tuple ModuleName String) TypeSynInfo
+  , qSyns :: QMap TypeSynInfo
   , ctors :: Map String CtorInfo
-  , qCtors :: Map (Tuple ModuleName String) CtorInfo
+  , qCtors :: QMap CtorInfo
   , env :: Map String VarBinding
   , localEnv :: Map String VarBinding
-  , qEnv :: Map (Tuple ModuleName String) VarBinding
+  , qEnv :: QMap VarBinding
   , classes :: Map String ClassInfo
-  , qClasses :: Map (Tuple ModuleName String) ClassInfo
-  , allClassesByFqn :: Map (Array String) ClassInfo
+  , qClasses :: QMap ClassInfo
+  , allClassesByFqn :: Map String ClassInfo
   , instances :: InstanceIndex
-  , newtypes :: Map (Array String) { typeVars :: Array String, fieldType :: Ty }
+  , newtypes :: Map String { typeVars :: Array String, fieldType :: Ty }
   , newtypesCF :: Map String (Array NewtypeCFInfo)
   , perf :: MuPerfOps
   , sizeMemo :: PtrMemo
@@ -194,7 +226,7 @@ type ZonkCtx =
   { subst :: Subst
   , nextMeta :: Int
   , metaNames :: Map Int String
-  , classMap :: Map (Array String) ClassInfo
+  , classMap :: Map String ClassInfo
   , givens :: Array GivenDict
   , instances :: InstanceIndex
   , forbidNames :: Set String
@@ -206,14 +238,17 @@ type ZonkCtx =
 
 -- | Full module checker returning structured `Diagnostic` errors & warnings
 -- | (typechecking, entailment, TAST v3 `TypeApp`, exhaustivity, and lint warnings).
-checkModule :: Map ModuleName ModuleInterface -> GlobalEnv -> String -> SurfaceModule -> Either (Array Diagnostic) CheckOutput
+checkModule :: Map String ModuleInterface -> GlobalEnv -> String -> SurfaceModule -> Either (Array Diagnostic) CheckOutput
 checkModule = checkModuleWithPerf purePerfOps
 
-checkModuleWithPerf :: MuPerfOps -> Map ModuleName ModuleInterface -> GlobalEnv -> String -> SurfaceModule -> Either (Array Diagnostic) CheckOutput
-checkModuleWithPerf perf depIfaces globalEnv modulePath surf =
-  case checkModuleCore perf depIfaces globalEnv modulePath surf of
+checkModuleWithPerf :: MuPerfOps -> Map String ModuleInterface -> GlobalEnv -> String -> SurfaceModule -> Either (Array Diagnostic) CheckOutput
+checkModuleWithPerf = checkModuleWithOpts false
+
+checkModuleWithOpts :: Boolean -> MuPerfOps -> Map String ModuleInterface -> GlobalEnv -> String -> SurfaceModule -> Either (Array Diagnostic) CheckOutput
+checkModuleWithOpts skipSourceUsage perf depIfaces globalEnv modulePath surf =
+  case checkModuleCore skipSourceUsage perf depIfaces globalEnv modulePath surf of
     Left errMsg ->
-      Left [ diagnosticFromErrorString (Just (intercalate "." surf.name)) (Just modulePath) errMsg ]
+      Left [ diagnosticFromErrorString (Just (modNameKey surf.name)) (Just modulePath) errMsg ]
     Right raw ->
       let
         exh = checkModuleExhaustivity surf.name modulePath (map (\i -> i.moduleName) surf.imports) raw.coreModule.dataDecls raw.localCtorMap depIfaces raw.checkedBinds
@@ -234,8 +269,9 @@ checkModuleWithPerf perf depIfaces globalEnv modulePath surf =
               }
 
 checkModuleCore
-  :: MuPerfOps
-  -> Map ModuleName ModuleInterface
+  :: Boolean
+  -> MuPerfOps
+  -> Map String ModuleInterface
   -> GlobalEnv
   -> String
   -> SurfaceModule
@@ -248,7 +284,7 @@ checkModuleCore
        , localCtorMap :: Map String CtorInfo
        , checkedBinds :: Array Bind
        }
-checkModuleCore perf depIfaces globalEnv modulePath surf = do
+checkModuleCore skipSourceUsage perf depIfaces globalEnv modulePath surf = do
   -- Pass 0: resolve imports from compiled dependencies (O(1) global classes/instances)
   imported <- resolveImports depIfaces globalEnv surf.imports
 
@@ -282,7 +318,7 @@ checkModuleCore perf depIfaces globalEnv modulePath surf = do
         (\tMap tf ->
           let
             lookupT = case tf.targetMod of
-              Just mn -> Map.lookup (Tuple mn tf.targetName) imported.qTypes
+              Just mn -> qLookup mn tf.targetName imported.qTypes
               Nothing -> Map.lookup tf.targetName typesMapBase
           in
             case lookupT of
@@ -326,10 +362,10 @@ checkModuleCore perf depIfaces globalEnv modulePath surf = do
         (\(Tuple tMap sMap) tf ->
           let
             lookupT = case tf.targetMod of
-              Just mn -> Map.lookup (Tuple mn tf.targetName) imported.qTypes
+              Just mn -> qLookup mn tf.targetName imported.qTypes
               Nothing -> Map.lookup tf.targetName typesMap
             lookupS = case tf.targetMod of
-              Just mn -> Map.lookup (Tuple mn tf.targetName) imported.qSyns
+              Just mn -> qLookup mn tf.targetName imported.qSyns
               Nothing -> case Map.lookup tf.targetName sMap of
                 Just s -> Just s
                 Nothing -> Map.lookup tf.targetName imported.syns
@@ -441,7 +477,7 @@ checkModuleCore perf depIfaces globalEnv modulePath surf = do
 
     localClassMap = foldl (\m c -> Map.insert c.name c m) Map.empty localClassInfos
     classesMap = Map.union localClassMap imported.classes
-    allClassesByFqn = foldl (\m c -> Map.insert c.fqn c m) imported.allClassesByFqn localClassInfos
+    allClassesByFqn = foldl (\m c -> Map.insert (modNameKey c.fqn) c m) imported.allClassesByFqn localClassInfos
 
     classMethodBindings :: Map String VarBinding
     classMethodBindings = foldl (\m r -> Map.union r.methodBindings m) Map.empty classResults
@@ -494,11 +530,7 @@ checkModuleCore perf depIfaces globalEnv modulePath surf = do
   localOps <- buildLocalOps surf.name envBase imported.qEnv ctorsMap imported.qCtors fixityDeclsRaw
   let
     opsMap = Map.union localOps imported.ops
-    qOpsMap =
-      foldl
-        (\m (Tuple k v) -> Map.insert (Tuple surf.name k) v m)
-        imported.qOps
-        (Map.toUnfoldable localOps :: Array (Tuple String OpInfo))
+    qOpsMap = qInsertMap surf.name localOps imported.qOps
     hasDiscard = Map.member "discard" envBase
 
   -- Pass 2: desugar operators and `do` notation in all value decls and instance methods
@@ -512,18 +544,22 @@ checkModuleCore perf depIfaces globalEnv modulePath surf = do
 
   let
     localOpTargetQEnv =
-      foldl
-        (\m o -> Map.insert (Tuple o.targetMod o.targetName) o.targetBinding m)
-        imported.qEnv
-        (Array.fromFoldable (Map.values localOps))
+      if Map.size localOps == 0 then imported.qEnv
+      else
+        foldl
+          (\m o -> qInsert o.targetMod o.targetName o.targetBinding m)
+          imported.qEnv
+          (Array.fromFoldable (Map.values localOps))
     localOpTargetQCtors =
-      foldl
-        (\m o -> case Map.lookup o.targetName ctorsMap of
-          Just ci -> Map.insert (Tuple o.targetMod o.targetName) ci m
-          Nothing -> m
-        )
-        imported.qCtors
-        (Array.fromFoldable (Map.values localOps))
+      if Map.size localOps == 0 then imported.qCtors
+      else
+        foldl
+          (\m o -> case Map.lookup o.targetName ctorsMap of
+            Just ci -> qInsert o.targetMod o.targetName ci m
+            Nothing -> m
+          )
+          imported.qCtors
+          (Array.fromFoldable (Map.values localOps))
     baseCtx :: CheckCtx
     baseCtx =
       { modName: surf.name
@@ -544,7 +580,7 @@ checkModuleCore perf depIfaces globalEnv modulePath surf = do
           foldl
             (\m r ->
               case r.ctorInfo.fieldTypes of
-                [ ft ] -> Map.insert (Array.snoc surf.name r.name) { typeVars: r.ctorInfo.typeVars, fieldType: ft } m
+                [ ft ] -> Map.insert (modNameKey (Array.snoc surf.name r.name)) { typeVars: r.ctorInfo.typeVars, fieldType: ft } m
                 _ -> m
             )
             Map.empty
@@ -597,14 +633,15 @@ checkModuleCore perf depIfaces globalEnv modulePath surf = do
         localOps
 
     sortedValInstBinds = topoSortCoreBinds surf.name (finishDictCache cacheFinal <> instBinds <> valueBinds)
-    allDecls = optimizeCoreFnDeclsWith perf surf.name (classBinds <> ctorBinds <> sortedValInstBinds)
+    allDecls = optimizeCoreFnDeclsWithOpts skipSourceUsage perf surf.name (classBinds <> ctorBinds <> sortedValInstBinds)
     explicitImports =
       [ Tuple (emptyAnn surf.span) [ "Prim" ] ]
         <> map (\imp -> Tuple (emptyAnn imp.span) imp.moduleName) surf.imports
-    explicitSet = Set.fromFoldable (map (\(Tuple _ mn) -> mn) explicitImports)
+    surfKey = modNameKey surf.name
+    explicitSet = Set.fromFoldable (map (\(Tuple _ mn) -> modNameKey mn) explicitImports)
     extraRefMods =
-      Array.filter (\mn -> mn /= surf.name && not (Set.member mn explicitSet))
-        (Array.fromFoldable (collectReferencedModules allDecls exported.reExports))
+      Array.filter (\mn -> let k = modNameKey mn in k /= surfKey && not (Set.member k explicitSet))
+        (collectReferencedModules allDecls exported.reExports)
     imports =
       explicitImports
         <> map (\mn -> Tuple (emptyAnn surf.span) mn) extraRefMods
@@ -636,19 +673,19 @@ checkModuleCore perf depIfaces globalEnv modulePath surf = do
 -- | Import resolution.
 type ImportedEnv =
   { types :: Map String (Array String)
-  , qTypes :: Map (Tuple ModuleName String) (Array String)
+  , qTypes :: QMap (Array String)
   , syns :: Map String TypeSynInfo
-  , qSyns :: Map (Tuple ModuleName String) TypeSynInfo
+  , qSyns :: QMap TypeSynInfo
   , ctors :: Map String CtorInfo
-  , qCtors :: Map (Tuple ModuleName String) CtorInfo
+  , qCtors :: QMap CtorInfo
   , env :: Map String VarBinding
-  , qEnv :: Map (Tuple ModuleName String) VarBinding
+  , qEnv :: QMap VarBinding
   , classes :: Map String ClassInfo
-  , qClasses :: Map (Tuple ModuleName String) ClassInfo
-  , allClassesByFqn :: Map (Array String) ClassInfo
+  , qClasses :: QMap ClassInfo
+  , allClassesByFqn :: Map String ClassInfo
   , instances :: Array InstanceInfo
   , ops :: Map String OpInfo
-  , qOps :: Map (Tuple ModuleName String) OpInfo
+  , qOps :: QMap OpInfo
   }
 
 emptyImportedEnv :: ImportedEnv
@@ -669,41 +706,41 @@ emptyImportedEnv =
   , qOps: Map.empty
   }
 
-resolveImports :: Map ModuleName ModuleInterface -> GlobalEnv -> Array ImportDecl -> Either String ImportedEnv
+resolveImports :: Map String ModuleInterface -> GlobalEnv -> Array ImportDecl -> Either String ImportedEnv
 resolveImports depIfaces globalEnv imports =
   let
     primPartialClass = mkPrimClass [ "Prim" ] "Partial" [] []
     baseImported =
       emptyImportedEnv
         { classes = Map.insert "Partial" primPartialClass Map.empty
-        , qClasses = Map.insert (Tuple [ "Prim" ] "Partial") primPartialClass Map.empty
+        , qClasses = Map.insert "Prim" (Map.insert "Partial" primPartialClass Map.empty) Map.empty
         , allClassesByFqn = globalEnv.classes
         }
     preseedModules =
-      [ [ "Data", "Generic", "Rep" ]
-      , [ "Data", "Ordering" ]
-      , [ "Data", "Eq" ]
-      , [ "Data", "Ord" ]
-      , [ "Data", "HeytingAlgebra" ]
-      , [ "Data", "Functor" ]
-      , [ "Data", "Semigroup" ]
-      , [ "Data", "Monoid" ]
-      , [ "Control", "Apply" ]
-      , [ "Control", "Applicative" ]
-      , [ "Data", "Foldable" ]
-      , [ "Data", "Traversable" ]
-      , [ "Data", "Tuple" ]
-      , [ "Data", "Either" ]
+      [ "Data.Generic.Rep"
+      , "Data.Ordering"
+      , "Data.Eq"
+      , "Data.Ord"
+      , "Data.HeytingAlgebra"
+      , "Data.Functor"
+      , "Data.Semigroup"
+      , "Data.Monoid"
+      , "Control.Apply"
+      , "Control.Applicative"
+      , "Data.Foldable"
+      , "Data.Traversable"
+      , "Data.Tuple"
+      , "Data.Either"
       ]
     initGen =
       foldl
-        (\ie modName -> case Map.lookup modName depIfaces of
+        (\ie modKey -> case Map.lookup modKey depIfaces of
           Nothing -> ie
           Just iface ->
             ie
-              { qEnv = foldl (\m (Tuple k v) -> Map.insert (Tuple modName k) v m) ie.qEnv (Map.toUnfoldable iface.values :: Array (Tuple String VarBinding))
-              , qCtors = foldl (\m (Tuple k v) -> Map.insert (Tuple modName k) v m) ie.qCtors (Map.toUnfoldable iface.ctors :: Array (Tuple String CtorInfo))
-              , qTypes = foldl (\m (Tuple k v) -> Map.insert (Tuple modName k) v m) ie.qTypes (Map.toUnfoldable iface.types :: Array (Tuple String (Array String)))
+              { qEnv = if Map.size iface.values == 0 then ie.qEnv else Map.insert modKey iface.values ie.qEnv
+              , qCtors = if Map.size iface.ctors == 0 then ie.qCtors else Map.insert modKey iface.ctors ie.qCtors
+              , qTypes = if Map.size iface.types == 0 then ie.qTypes else Map.insert modKey iface.types ie.qTypes
               }
         )
         baseImported
@@ -717,7 +754,7 @@ resolveImports depIfaces globalEnv imports =
       if imp.moduleName == [ "Prim" ] then
         Right ie
       else
-        case Map.lookup imp.moduleName depIfaces of
+        case Map.lookup (modNameKey imp.moduleName) depIfaces of
           Just iface ->
             Right (applyImport depIfaces imp iface ie)
           Nothing ->
@@ -729,7 +766,7 @@ resolveImports depIfaces globalEnv imports =
                 if imp.moduleName == [ "Effect" ] || imp.moduleName == [ "Data", "Unit" ] then
                   Right ie
                 else
-                  Left (typeErr imp.span ("unknown imported module: " <> intercalate "." imp.moduleName))
+                  Left (typeErr imp.span ("unknown imported module: " <> modNameKey imp.moduleName))
 
 mkPrimClass :: ModuleName -> String -> Array String -> Array ClassFunDep -> ClassInfo
 mkPrimClass modName name vars fundeps =
@@ -828,67 +865,72 @@ emptyPrimIface modName types classes =
   , operators: Map.empty
   }
 
-primAllClassesByFqn :: Map (Array String) ClassInfo
+primAllClassesByFqn :: Map String ClassInfo
 primAllClassesByFqn =
   foldl
     (\acc mn -> case primModuleInterface mn of
       Nothing -> acc
-      Just iface -> foldl (\m c -> Map.insert c.fqn c m) acc (Array.fromFoldable (Map.values iface.classes))
+      Just iface -> foldl (\m c -> Map.insert (modNameKey c.fqn) c m) acc (Array.fromFoldable (Map.values iface.classes))
     )
     Map.empty
     [ [ "Prim", "Row" ], [ "Prim", "RowList" ], [ "Prim", "Symbol" ], [ "Prim", "Int" ], [ "Prim", "TypeError" ], [ "Prim", "Coerce" ] ]
 
-applyImport :: Map ModuleName ModuleInterface -> ImportDecl -> ModuleInterface -> ImportedEnv -> ImportedEnv
+applyImport :: Map String ModuleInterface -> ImportDecl -> ModuleInterface -> ImportedEnv -> ImportedEnv
 applyImport depIfaces imp iface ie =
   let
     ieWithInsts = ie
     filtered = filterInterface imp.hiding imp.items iface
+    hasOps = Map.size filtered.operators > 0
     -- Ensure every imported operator's underlying target binding & ctor are reachable by qualified lookup
     opTargetQEnv =
-      foldl
-        (\m o -> Map.insert (Tuple o.targetMod o.targetName) o.targetBinding m)
-        ieWithInsts.qEnv
-        (Array.fromFoldable (Map.values filtered.operators))
+      if not hasOps then ieWithInsts.qEnv
+      else
+        foldl
+          (\m o -> qInsert o.targetMod o.targetName o.targetBinding m)
+          ieWithInsts.qEnv
+          (Array.fromFoldable (Map.values filtered.operators))
     opTargetQCtors =
-      foldl
-        (\m o ->
-          case Map.lookup o.targetName iface.ctors of
-            Just ci -> Map.insert (Tuple o.targetMod o.targetName) ci m
-            Nothing -> case Map.lookup o.targetMod depIfaces of
-              Just targetIface -> case Map.lookup o.targetName targetIface.ctors of
-                Just ci -> Map.insert (Tuple o.targetMod o.targetName) ci m
+      if not hasOps then ieWithInsts.qCtors
+      else
+        foldl
+          (\m o ->
+            case Map.lookup o.targetName iface.ctors of
+              Just ci -> qInsert o.targetMod o.targetName ci m
+              Nothing -> case Map.lookup (modNameKey o.targetMod) depIfaces of
+                Just targetIface -> case Map.lookup o.targetName targetIface.ctors of
+                  Just ci -> qInsert o.targetMod o.targetName ci m
+                  Nothing -> m
                 Nothing -> m
-              Nothing -> m
-        )
-        ieWithInsts.qCtors
-        (Array.fromFoldable (Map.values filtered.operators))
+          )
+          ieWithInsts.qCtors
+          (Array.fromFoldable (Map.values filtered.operators))
   in
     case imp.alias of
       Just aliasMod ->
         ieWithInsts
-          { qEnv = foldl (\m (Tuple k v) -> Map.insert (Tuple aliasMod k) v m) opTargetQEnv (Map.toUnfoldable filtered.values :: Array (Tuple String VarBinding))
-          , qCtors = foldl (\m (Tuple k v) -> Map.insert (Tuple aliasMod k) v m) opTargetQCtors (Map.toUnfoldable filtered.ctors :: Array (Tuple String CtorInfo))
-          , qTypes = foldl (\m (Tuple k v) -> Map.insert (Tuple aliasMod k) v m) ieWithInsts.qTypes (Map.toUnfoldable filtered.types :: Array (Tuple String (Array String)))
-          , qSyns = foldl (\m (Tuple k v) -> Map.insert (Tuple aliasMod k) v m) ieWithInsts.qSyns (Map.toUnfoldable filtered.syns :: Array (Tuple String TypeSynInfo))
-          , qClasses = foldl (\m (Tuple k v) -> Map.insert (Tuple aliasMod k) v m) ieWithInsts.qClasses (Map.toUnfoldable filtered.classes :: Array (Tuple String ClassInfo))
-          , qOps = foldl (\m (Tuple k v) -> Map.insert (Tuple aliasMod k) v m) ieWithInsts.qOps (Map.toUnfoldable filtered.operators :: Array (Tuple String OpInfo))
+          { qEnv = qInsertMap aliasMod filtered.values opTargetQEnv
+          , qCtors = qInsertMap aliasMod filtered.ctors opTargetQCtors
+          , qTypes = qInsertMap aliasMod filtered.types ieWithInsts.qTypes
+          , qSyns = qInsertMap aliasMod filtered.syns ieWithInsts.qSyns
+          , qClasses = qInsertMap aliasMod filtered.classes ieWithInsts.qClasses
+          , qOps = qInsertMap aliasMod filtered.operators ieWithInsts.qOps
           }
       Nothing ->
         let modKey = imp.moduleName
         in
           ieWithInsts
-            { env = Map.union filtered.values ieWithInsts.env
-            , qEnv = foldl (\m (Tuple k v) -> Map.insert (Tuple modKey k) v m) opTargetQEnv (Map.toUnfoldable filtered.values :: Array (Tuple String VarBinding))
-            , ctors = Map.union filtered.ctors ieWithInsts.ctors
-            , qCtors = foldl (\m (Tuple k v) -> Map.insert (Tuple modKey k) v m) opTargetQCtors (Map.toUnfoldable filtered.ctors :: Array (Tuple String CtorInfo))
-            , types = Map.union filtered.types ieWithInsts.types
-            , qTypes = foldl (\m (Tuple k v) -> Map.insert (Tuple modKey k) v m) ieWithInsts.qTypes (Map.toUnfoldable filtered.types :: Array (Tuple String (Array String)))
-            , syns = Map.union filtered.syns ieWithInsts.syns
-            , qSyns = foldl (\m (Tuple k v) -> Map.insert (Tuple modKey k) v m) ieWithInsts.qSyns (Map.toUnfoldable filtered.syns :: Array (Tuple String TypeSynInfo))
-            , classes = Map.union filtered.classes ieWithInsts.classes
-            , qClasses = foldl (\m (Tuple k v) -> Map.insert (Tuple modKey k) v m) ieWithInsts.qClasses (Map.toUnfoldable filtered.classes :: Array (Tuple String ClassInfo))
-            , ops = Map.union filtered.operators ieWithInsts.ops
-            , qOps = foldl (\m (Tuple k v) -> Map.insert (Tuple modKey k) v m) ieWithInsts.qOps (Map.toUnfoldable filtered.operators :: Array (Tuple String OpInfo))
+            { env = if Map.size filtered.values == 0 then ieWithInsts.env else Map.union filtered.values ieWithInsts.env
+            , qEnv = qInsertMap modKey filtered.values opTargetQEnv
+            , ctors = if Map.size filtered.ctors == 0 then ieWithInsts.ctors else Map.union filtered.ctors ieWithInsts.ctors
+            , qCtors = qInsertMap modKey filtered.ctors opTargetQCtors
+            , types = if Map.size filtered.types == 0 then ieWithInsts.types else Map.union filtered.types ieWithInsts.types
+            , qTypes = qInsertMap modKey filtered.types ieWithInsts.qTypes
+            , syns = if Map.size filtered.syns == 0 then ieWithInsts.syns else Map.union filtered.syns ieWithInsts.syns
+            , qSyns = qInsertMap modKey filtered.syns ieWithInsts.qSyns
+            , classes = if Map.size filtered.classes == 0 then ieWithInsts.classes else Map.union filtered.classes ieWithInsts.classes
+            , qClasses = qInsertMap modKey filtered.classes ieWithInsts.qClasses
+            , ops = if Map.size filtered.operators == 0 then ieWithInsts.ops else Map.union filtered.operators ieWithInsts.ops
+            , qOps = qInsertMap modKey filtered.operators ieWithInsts.qOps
             }
 
 filterInterface :: Boolean -> Maybe (Array ImportItem) -> ModuleInterface -> ModuleInterface
@@ -972,7 +1014,7 @@ buildExports
   :: ModuleName
   -> Maybe (Array ExportItem)
   -> Array ImportDecl
-  -> Map ModuleName ModuleInterface
+  -> Map String ModuleInterface
   -> Map String VarBinding
   -> Map String CtorInfo
   -> Map String (Array String)
@@ -1033,7 +1075,7 @@ buildExports modName mExports modImports depIfaces vals ctors types typeCtors sy
                 , reExports = reExports'
                 }
 
-          lookupIface mn = case Map.lookup mn depIfaces of
+          lookupIface mn = case Map.lookup (modNameKey mn) depIfaces of
             Just i -> Just i
             Nothing -> primModuleInterface mn
 
@@ -2037,9 +2079,9 @@ extractValue = case _ of
 buildLocalOps
   :: ModuleName
   -> Map String VarBinding
-  -> Map (Tuple ModuleName String) VarBinding
+  -> QMap VarBinding
   -> Map String CtorInfo
-  -> Map (Tuple ModuleName String) CtorInfo
+  -> QMap CtorInfo
   -> Array { span :: SourceSpan, assoc :: Associativity, prec :: Int, targetMod :: Maybe ModuleName, targetName :: String, op :: String }
   -> Either String (Map String OpInfo)
 buildLocalOps modName env qEnv ctors qCtors fixities =
@@ -2059,11 +2101,11 @@ buildLocalOps modName env qEnv ctors qCtors fixities =
     Right m -> do
       binding <- case f.targetMod of
         Just mn ->
-          case Map.lookup (Tuple mn f.targetName) qEnv of
+          case qLookup mn f.targetName qEnv of
             Just b -> Right b
-            Nothing -> case Map.lookup (Tuple mn f.targetName) qCtors of
+            Nothing -> case qLookup mn f.targetName qCtors of
               Just ci -> Right (ctorToBinding ci)
-              Nothing -> Left (typeErr f.span ("unknown fixity target: " <> intercalate "." mn <> "." <> f.targetName))
+              Nothing -> Left (typeErr f.span ("unknown fixity target: " <> modNameKey mn <> "." <> f.targetName))
         Nothing ->
           case Map.lookup f.targetName env of
             Just b -> Right b
@@ -2076,14 +2118,14 @@ buildLocalOps modName env qEnv ctors qCtors fixities =
           Qualified Nothing _ -> modName
       Right (Map.insert f.op { assoc: f.assoc, prec: f.prec, targetMod, targetName: f.targetName, targetBinding: binding } m)
 
-desugarValueDecl :: Map String OpInfo -> Map (Tuple ModuleName String) OpInfo -> Boolean -> ValueDeclInfo -> Either String ValueDeclInfo
+desugarValueDecl :: Map String OpInfo -> QMap OpInfo -> Boolean -> ValueDeclInfo -> Either String ValueDeclInfo
 desugarValueDecl ops qOps hasDiscard v = do
   params' <- traverseEither (desugarBinder ops qOps) v.params
   body' <- desugarExpr ops qOps hasDiscard v.body
   where' <- traverseEither (desugarLetBinding ops qOps hasDiscard) v.whereBinds
   Right (v { params = params', body = body', whereBinds = where' })
 
-desugarInstMethod :: Map String OpInfo -> Map (Tuple ModuleName String) OpInfo -> Boolean -> InstanceMethodDecl -> Either String InstanceMethodDecl
+desugarInstMethod :: Map String OpInfo -> QMap OpInfo -> Boolean -> InstanceMethodDecl -> Either String InstanceMethodDecl
 desugarInstMethod ops qOps hasDiscard m = do
   params' <- traverseEither (desugarBinder ops qOps) m.params
   body' <- desugarExpr ops qOps hasDiscard m.body
@@ -2093,12 +2135,12 @@ desugarInstMethod ops qOps hasDiscard m = do
 type TypeLowerCtx =
   { modName :: ModuleName
   , types :: Map String (Array String)
-  , qTypes :: Map (Tuple ModuleName String) (Array String)
+  , qTypes :: QMap (Array String)
   , syns :: Map String TypeSynInfo
-  , qSyns :: Map (Tuple ModuleName String) TypeSynInfo
+  , qSyns :: QMap TypeSynInfo
   , rawLocalSyns :: Map String { vars :: Array String, body :: TypeExpr }
   , classes :: Map String ClassInfo
-  , qClasses :: Map (Tuple ModuleName String) ClassInfo
+  , qClasses :: QMap ClassInfo
   }
 
 lowerAllLocalSyns
@@ -2522,11 +2564,11 @@ checkInstanceDecl ctx localInstNames { raw, info, cls } cache0 = do
 
 unwrapNewtypeArg
   :: SourceSpan
-  -> Map (Array String) { typeVars :: Array String, fieldType :: Ty }
+  -> Map String { typeVars :: Array String, fieldType :: Ty }
   -> Ty
   -> Either String Ty
 unwrapNewtypeArg sp ntMap arg = case arg of
-  TAdt fqn ntArgs -> case Map.lookup fqn ntMap of
+  TAdt fqn ntArgs -> case Map.lookup (modNameKey fqn) ntMap of
     Nothing -> Left (typeErr sp ("derive newtype instance requires a local newtype, got: " <> intercalate "." fqn))
     Just nt ->
       let
@@ -2674,18 +2716,24 @@ collectSameModRefs modName = go Set.empty
     NonRec _ _ e -> go s e
     Rec xs -> foldl (\acc x -> go acc x.expr) s xs
 
-collectReferencedModules :: Array Bind -> Array (Tuple ModuleName (Array String)) -> Set ModuleName
+collectReferencedModules :: Array Bind -> Array (Tuple ModuleName (Array String)) -> Array ModuleName
 collectReferencedModules binds reExps =
   let
-    fromReExps = foldl (\s (Tuple mn _) -> Set.insert mn s) Set.empty reExps
+    addMod s mn =
+      let k = modNameKey mn
+      in if Map.member k s then s else Map.insert k mn s
+    fromReExps = foldl (\s (Tuple mn _) -> addMod s mn) Map.empty reExps
   in
-    foldl addBind fromReExps binds
+    Array.fromFoldable (Map.values (foldl addBind fromReExps binds))
   where
+  addModKey s mn =
+    let k = modNameKey mn
+    in if Map.member k s then s else Map.insert k mn s
   addBind s = case _ of
     NonRec _ _ e -> addExpr s e
     Rec bs -> foldl (\acc b -> addExpr acc b.expr) s bs
   addExpr s = case _ of
-    Var _ (Qualified (Just mn) _) -> Set.insert mn s
+    Var _ (Qualified (Just mn) _) -> addModKey s mn
     Var _ _ -> s
     Literal _ lit -> addLit s lit
     Constructor _ _ _ _ -> s
@@ -2718,10 +2766,10 @@ collectReferencedModules binds reExps =
     ConstructorBinder _ (Qualified m1 _) (Qualified m2 _) bs ->
       let
         s1 = case m1 of
-          Just mn -> Set.insert mn s
+          Just mn -> addModKey s mn
           Nothing -> s
         s2 = case m2 of
-          Just mn -> Set.insert mn s1
+          Just mn -> addModKey s1 mn
           Nothing -> s1
       in
         foldl addBinder s2 bs
@@ -2894,12 +2942,14 @@ checkOneTopSCC ctx sigSchemes valMap scc cache0 = do
                 }
             Tuple coreBody cache' <- zonkExpr zctx item.expr st.cache
             let
-              bodyCfTy = tyToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just mMemo) ctx.newtypesCF stImp.subst Map.empty explicitScheme.ty
-              coreExpr = wrapConstraintLambdas ctx.newtypesCF item.span explicitScheme.constraints bodyCfTy coreBody
-              coreTy = schemeToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just mMemo) ctx.newtypesCF stImp.subst Map.empty explicitScheme
+              solvedTy = applySubst stImp.subst item.ty
+              finalScheme = explicitScheme { ty = solvedTy }
+              bodyCfTy = tyToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just mMemo) ctx.newtypesCF stImp.subst Map.empty finalScheme.ty
+              coreExpr = wrapConstraintLambdas ctx.newtypesCF item.span finalScheme.constraints bodyCfTy coreBody
+              coreTy = schemeToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just mMemo) ctx.newtypesCF stImp.subst Map.empty finalScheme
               ann = typedAnn item.span coreTy Nothing
               env' = Map.insert item.name
-                { scheme: explicitScheme
+                { scheme: finalScheme
                 , qualified: Qualified (Just ctx.modName) item.name
                 , meta: Nothing
                 }
@@ -2966,8 +3016,9 @@ checkDeclGroup ctx sigSchemes sccMetas decls st0 =
       Tuple3 checkedExpr inferredTy st' <-
         case Map.lookup d.name sigSchemes of
           Just scheme -> do
-            Tuple e st2 <- checkExpr ctx d.span surfaceExpr scheme.ty st
-            Right (Tuple3 e scheme.ty st2)
+            let Tuple expectedTy st1 = instantiateWildcards scheme.ty st
+            Tuple e st2 <- checkExpr ctx d.span surfaceExpr expectedTy st1
+            Right (Tuple3 e expectedTy st2)
           Nothing -> do
             Tuple3 e t st1 <- inferExpr ctx surfaceExpr st
             st2 <- case Map.lookup d.name sccMetas of
@@ -3539,7 +3590,7 @@ lookupVar :: CheckCtx -> Maybe ModuleName -> String -> Maybe VarBinding
 lookupVar ctx mMod name = case mMod of
   Nothing -> Map.lookup name ctx.env
   Just mn ->
-    case Map.lookup (Tuple mn name) ctx.qEnv of
+    case qLookup mn name ctx.qEnv of
       Just b -> Just b
       Nothing ->
         if mn == ctx.modName then Map.lookup name ctx.env
@@ -3549,7 +3600,7 @@ lookupCtor :: CheckCtx -> Maybe ModuleName -> String -> Maybe CtorInfo
 lookupCtor ctx mMod name = case mMod of
   Nothing -> Map.lookup name ctx.ctors
   Just mn ->
-    case Map.lookup (Tuple mn name) ctx.qCtors of
+    case qLookup mn name ctx.qCtors of
       Just c -> Just c
       Nothing ->
         if mn == ctx.modName then Map.lookup name ctx.ctors
@@ -4164,8 +4215,11 @@ checkBinder ctx pat expectedTy env st0 = case pat of
 zonkExpr :: ZonkCtx -> TExpr -> DictCache -> Either String (Tuple Expr DictCache)
 zonkExpr zctx = go
   where
+  tyConv :: Ty -> CoreFnType
+  tyConv = tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just zctx.tyMemo) zctx.newtypesCF zctx.subst zctx.metaNames
+
   zAnn :: TAnn -> Ann
-  zAnn a = typedAnn a.span (tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just zctx.tyMemo) zctx.newtypesCF zctx.subst zctx.metaNames a.ty) a.meta
+  zAnn a = typedAnn a.span (tyConv a.ty) a.meta
 
   isPgFailIdent :: String -> Boolean
   isPgFailIdent name = SCU.take 8 name == "$pgfail_"
@@ -4178,11 +4232,11 @@ zonkExpr zctx = go
     TInstVar ann q@(Qualified Nothing name) _ _ | isPgFailIdent name ->
       Right (Tuple (Var (emptyAnn ann.span) q) cache)
     TInstVar ann q scheme typeArgs ->
-      Right (Tuple (zonkInstVar (Just zctx.sizeMemo) (Just zctx.tyMemo) zctx.newtypesCF zctx.subst zctx.metaNames ann q scheme typeArgs) cache)
+      Right (Tuple (zonkInstVar tyConv zctx.subst ann q scheme typeArgs) cache)
     TDictApp ann inner constraint -> do
       Tuple innerCore cache1 <- go inner cache
       Tuple dictExpr cache2 <- solveConstraintCached ann.span zctx.subst zctx.metaNames zctx.classMap zctx.givens zctx.instances zctx.forbidNames constraint cache1
-      Right (Tuple (App (typedAnn ann.span (tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just zctx.tyMemo) zctx.newtypesCF zctx.subst zctx.metaNames ann.ty) (Just IsSyntheticApp)) innerCore dictExpr) cache2)
+      Right (Tuple (App (typedAnn ann.span (tyConv ann.ty) (Just IsSyntheticApp)) innerCore dictExpr) cache2)
     TAbsDicts ann cs inner -> do
       let
         dictPrefix = "$rdict_" <> show (Array.length zctx.givens) <> "_"
@@ -4192,7 +4246,7 @@ zonkExpr zctx = go
             (\i c ->
               let
                 dName = dictPrefix <> show i
-                dTy = CFAdt c.classFqn (map (tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just zctx.tyMemo) zctx.newtypesCF zctx.subst zctx.metaNames) c.args)
+                dTy = CFAdt c.classFqn (map tyConv c.args)
               in
                 { constraint: c
                 , expr: Var (typedAnn ann.span dTy Nothing) (Qualified Nothing dName)
@@ -4207,9 +4261,15 @@ zonkExpr zctx = go
         else
           improveConstraints ann.span zctx.classMap nextGivens zctx.instances innerCs { subst: zctx.subst, nextMeta: zctx.nextMeta }
       let
-        nextMemo = if Array.null innerCs then zctx.tyMemo else zctx.newPtrMemo 64
+        substChanged = Map.size stImp.subst /= Map.size zctx.subst
+        nextMemo = if substChanged then zctx.newPtrMemo 64 else zctx.tyMemo
       Tuple innerCore cache1 <- zonkExpr (zctx { subst = stImp.subst, nextMeta = stImp.nextMeta, givens = nextGivens, tyMemo = nextMemo }) inner cache
-      let innerCfTy = tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF stImp.subst zctx.metaNames (flattenTopScheme ann.ty).ty
+      let
+        innerCfTy =
+          if substChanged then
+            tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF stImp.subst zctx.metaNames (flattenTopScheme ann.ty).ty
+          else
+            tyConv (flattenTopScheme ann.ty).ty
       Right (Tuple (wrapConstraintLambdasNamed zctx.newtypesCF dictPrefix ann.span resolvedCs innerCfTy innerCore) cache1)
     TLiteral ann lit -> do
       Tuple lit' cache1 <- traverseLitState go lit cache
@@ -4250,14 +4310,23 @@ zonkExpr zctx = go
       let
         hasLocal = Map.size localMetas > 0
         merged = if hasLocal then Map.union localMetas zctx.metaNames else zctx.metaNames
-        nextMemo = if hasLocal then zctx.newPtrMemo 32 else zctx.tyMemo
+        nextMemo = if hasLocal then zctx.newPtrMemo 8 else zctx.tyMemo
         bindAnn =
           if isPgFailIdent ident then
             emptyAnn ann.span
-          else case mScheme of
-            Just sc -> typedAnn ann.span (schemeToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF zctx.subst merged sc) ann.meta
-            Nothing -> typedAnn ann.span (tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF zctx.subst merged ann.ty) ann.meta
-      Tuple e' cache1 <- zonkExpr (zctx { metaNames = merged, tyMemo = nextMemo }) e cache
+          else if hasLocal then
+            case mScheme of
+              Just sc -> typedAnn ann.span (schemeToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF zctx.subst merged sc) ann.meta
+              Nothing -> typedAnn ann.span (tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF zctx.subst merged ann.ty) ann.meta
+          else
+            case mScheme of
+              Just sc -> typedAnn ann.span (schemeToCoreFnWithConv tyConv sc) ann.meta
+              Nothing -> typedAnn ann.span (tyConv ann.ty) ann.meta
+      Tuple e' cache1 <-
+        if hasLocal then
+          zonkExpr (zctx { metaNames = merged, tyMemo = nextMemo }) e cache
+        else
+          go e cache
       Right (Tuple (NonRec bindAnn ident e') cache1)
     TRec bs -> do
       Tuple bs' cache1 <- traverseStateEither
@@ -4265,11 +4334,21 @@ zonkExpr zctx = go
           let
             hasLocal = Map.size b.metaNames > 0
             merged = if hasLocal then Map.union b.metaNames zctx.metaNames else zctx.metaNames
-            nextMemo = if hasLocal then zctx.newPtrMemo 32 else zctx.tyMemo
-            bindAnn = case b.scheme of
-              Just sc -> typedAnn b.ann.span (schemeToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF zctx.subst merged sc) b.ann.meta
-              Nothing -> typedAnn b.ann.span (tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF zctx.subst merged b.ann.ty) b.ann.meta
-          Tuple e' c' <- zonkExpr (zctx { metaNames = merged, tyMemo = nextMemo }) b.expr c
+            nextMemo = if hasLocal then zctx.newPtrMemo 8 else zctx.tyMemo
+            bindAnn =
+              if hasLocal then
+                case b.scheme of
+                  Just sc -> typedAnn b.ann.span (schemeToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF zctx.subst merged sc) b.ann.meta
+                  Nothing -> typedAnn b.ann.span (tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF zctx.subst merged b.ann.ty) b.ann.meta
+              else
+                case b.scheme of
+                  Just sc -> typedAnn b.ann.span (schemeToCoreFnWithConv tyConv sc) b.ann.meta
+                  Nothing -> typedAnn b.ann.span (tyConv b.ann.ty) b.ann.meta
+          Tuple e' c' <-
+            if hasLocal then
+              zonkExpr (zctx { metaNames = merged, tyMemo = nextMemo }) b.expr c
+            else
+              go b.expr c
           Right (Tuple { ann: bindAnn, ident: b.ident, expr: e' } c')
         )
         bs
@@ -4294,20 +4373,31 @@ zonkExpr zctx = go
     TConstructorBinder ann tn cn bs -> ConstructorBinder (zAnn ann) tn cn (map zonkBinder bs)
     TNamedBinder ann ident b -> NamedBinder (zAnn ann) ident (zonkBinder b)
 
-zonkInstVar :: Maybe PtrMemo -> Maybe PtrMemo -> Map String (Array NewtypeCFInfo) -> Subst -> Map Int String -> TAnn -> Qualified String -> Scheme -> Array Ty -> Expr
-zonkInstVar mSizeMemo mMemo ntByLast subst metaNames ann q scheme typeArgs =
+schemeToCoreFnWithConv :: (Ty -> CoreFnType) -> Scheme -> CoreFnType
+schemeToCoreFnWithConv tyConv scheme =
   let
-    baseType = schemeToCoreFnMemoWithSize mSizeMemo mMemo ntByLast subst metaNames scheme
+    body0 = tyConv scheme.ty
+    body1 =
+      if Array.null scheme.constraints then body0
+      else CFConstrainedType (map (\c -> Tuple c.classFqn (map tyConv c.args)) scheme.constraints) body0
+  in
+    if Array.null scheme.vars then body1
+    else CFForAll scheme.vars body1
+
+zonkInstVar :: (Ty -> CoreFnType) -> Subst -> TAnn -> Qualified String -> Scheme -> Array Ty -> Expr
+zonkInstVar tyConv subst ann q scheme typeArgs =
+  let
+    baseType = schemeToCoreFnWithConv tyConv scheme
     baseVar = Var (typedAnn ann.span baseType ann.meta) q
     pairs = Array.zip scheme.vars typeArgs
     step state (Tuple varName argTy) =
       let
         resolvedArg = derefMeta subst argTy
-        cfArg = tyToCoreFnMemoWithSize mSizeMemo mMemo ntByLast subst metaNames resolvedArg
+        cfArg = tyConv resolvedArg
         subMap' = Map.insert varName resolvedArg state.subMap
         remVars = Array.drop (state.idx + 1) scheme.vars
         stepTy =
-          schemeToCoreFnMemoWithSize mSizeMemo mMemo ntByLast subst metaNames
+          schemeToCoreFnWithConv tyConv
             { vars: remVars
             , constraints: map (substRigidConstraint subMap') scheme.constraints
             , ty: substRigid subMap' scheme.ty
@@ -4331,15 +4421,19 @@ mapLit f = case _ of
 
 traverseStateEither :: forall e s a b. (a -> s -> Either e (Tuple b s)) -> Array a -> s -> Either e (Tuple (Array b) s)
 traverseStateEither f xs s0 =
-  foldl
-    (\acc x -> case acc of
-      Left err -> Left err
-      Right (Tuple ys s) -> case f x s of
+  case
+    foldl
+      (\acc x -> case acc of
         Left err -> Left err
-        Right (Tuple y s') -> Right (Tuple (Array.snoc ys y) s')
-    )
-    (Right (Tuple [] s0))
-    xs
+        Right (Tuple ys s) -> case f x s of
+          Left err -> Left err
+          Right (Tuple y s') -> Right (Tuple (pushBuf ys y) s')
+      )
+      (Right (Tuple emptyBuf s0))
+      xs
+  of
+    Left err -> Left err
+    Right (Tuple ys s) -> Right (Tuple (finishBuf ys) s)
 
 traverseLitState :: forall e s a b. (a -> s -> Either e (Tuple b s)) -> Literal a -> s -> Either e (Tuple (Literal b) s)
 traverseLitState f lit s = case lit of
@@ -4399,15 +4493,15 @@ lookupClass tctx span mMod name = case mMod of
   Nothing -> case Map.lookup name tctx.classes of
     Just cls -> Right cls
     Nothing -> Left (typeErr span ("unknown type class: " <> name))
-  Just mn -> case Map.lookup (Tuple mn name) tctx.qClasses of
+  Just mn -> case qLookup mn name tctx.qClasses of
     Just cls -> Right cls
     Nothing ->
       if mn == tctx.modName then
         case Map.lookup name tctx.classes of
           Just cls -> Right cls
-          Nothing -> Left (typeErr span ("unknown type class: " <> intercalate "." mn <> "." <> name))
+          Nothing -> Left (typeErr span ("unknown type class: " <> modNameKey mn <> "." <> name))
       else
-        Left (typeErr span ("unknown type class: " <> intercalate "." mn <> "." <> name))
+        Left (typeErr span ("unknown type class: " <> modNameKey mn <> "." <> name))
 
 lowerTypeExpr :: TypeLowerCtx -> Set String -> Set String -> TypeExpr -> Either String Ty
 lowerTypeExpr tctx visited rigids = go
@@ -4671,15 +4765,17 @@ lowerTypeExpr tctx visited rigids = go
 
   traverseMaybe :: forall a b. (a -> Maybe b) -> Array a -> Maybe (Array b)
   traverseMaybe f xs =
-    foldl
-      (\acc x -> case acc of
-        Nothing -> Nothing
-        Just ys -> case f x of
+    map finishBuf
+      (foldl
+        (\acc x -> case acc of
           Nothing -> Nothing
-          Just y -> Just (Array.snoc ys y)
+          Just ys -> case f x of
+            Nothing -> Nothing
+            Just y -> Just (pushBuf ys y)
+        )
+        (Just emptyBuf)
+        xs
       )
-      (Just [])
-      xs
 
   expandRawSyn sp name raw argExprs =
     let nVars = Array.length raw.vars
@@ -4718,7 +4814,7 @@ lookupSyn :: TypeLowerCtx -> Maybe ModuleName -> String -> Maybe TypeSynInfo
 lookupSyn tctx mMod name = case mMod of
   Nothing -> Map.lookup name tctx.syns
   Just mn ->
-    case Map.lookup (Tuple mn name) tctx.qSyns of
+    case qLookup mn name tctx.qSyns of
       Just s -> Just s
       Nothing -> if mn == tctx.modName then Map.lookup name tctx.syns else Nothing
 
@@ -4750,7 +4846,7 @@ resolveTypeCon tctx mMod name args = case mMod of
           Just fqn -> mkAdtApp fqn args
           Nothing -> TAdt (Array.snoc tctx.modName other) args
   Just mn ->
-    case Map.lookup (Tuple mn name) tctx.qTypes of
+    case qLookup mn name tctx.qTypes of
       Just fqn -> mkAdtApp fqn args
       Nothing -> mkAdtApp (Array.snoc mn name) args
 
@@ -4761,14 +4857,15 @@ unwindTypeApp ty acc = case ty of
 
 nubStrings :: Array String -> Array String
 nubStrings xs =
-  (foldl
-    (\acc s ->
-      if Set.member s acc.seen then acc
-      else { seen: Set.insert s acc.seen, out: Array.snoc acc.out s }
-    )
-    { seen: Set.empty, out: [] }
-    xs
-  ).out
+  finishBuf
+    (foldl
+      (\acc s ->
+        if Set.member s acc.seen then acc
+        else { seen: Set.insert s acc.seen, out: pushBuf acc.out s }
+      )
+      { seen: Set.empty, out: emptyBuf }
+      xs
+    ).out
 
 qualifiedIdent :: Qualified String -> String
 qualifiedIdent (Qualified _ s) = s
@@ -4779,12 +4876,14 @@ typeErr sp msg =
 
 traverseEither :: forall e a b. (a -> Either e b) -> Array a -> Either e (Array b)
 traverseEither f xs =
-  foldl
-    (\acc x -> case acc of
-      Left err -> Left err
-      Right ys -> case f x of
+  map finishBuf
+    (foldl
+      (\acc x -> case acc of
         Left err -> Left err
-        Right y -> Right (Array.snoc ys y)
+        Right ys -> case f x of
+          Left err -> Left err
+          Right y -> Right (pushBuf ys y)
+      )
+      (Right emptyBuf)
+      xs
     )
-    (Right [])
-    xs

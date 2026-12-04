@@ -1,6 +1,7 @@
 module Mu.CoreFn.Optimize
   ( optimizeCoreFnDecls
   , optimizeCoreFnDeclsWith
+  , optimizeCoreFnDeclsWithOpts
   ) where
 
 import Prelude
@@ -32,13 +33,16 @@ optimizeCoreFnDecls :: ModuleName -> Array Bind -> Array Bind
 optimizeCoreFnDecls = optimizeCoreFnDeclsWith purePerfOps
 
 optimizeCoreFnDeclsWith :: MuPerfOps -> ModuleName -> Array Bind -> Array Bind
-optimizeCoreFnDeclsWith perf modName decls =
+optimizeCoreFnDeclsWith = optimizeCoreFnDeclsWithOpts false
+
+optimizeCoreFnDeclsWithOpts :: Boolean -> MuPerfOps -> ModuleName -> Array Bind -> Array Bind
+optimizeCoreFnDeclsWithOpts skipUsage perf modName decls =
   let
     applied = map optBindApply decls
     inlined = inlineSingleUseDicts modName applied
     csed = optimizeCSE perf modName inlined
   in
-    annotateUsageDecls csed
+    if skipUsage then csed else annotateUsageDecls csed
 
 --------------------------------------------------------------------------------
 -- 1. Data.Function.apply / applyFlipped elimination
@@ -283,16 +287,20 @@ mergePlurality a b
   | Map.size a <= Map.size b =
       foldl
         (\acc (Tuple k v) ->
-          if Map.member k acc then Map.insert k true acc
-          else Map.insert k v acc
+          case Map.lookup k acc of
+            Just true -> acc
+            Just false -> Map.insert k true acc
+            Nothing -> Map.insert k v acc
         )
         b
         (Map.toUnfoldable a :: Array (Tuple String Boolean))
   | otherwise =
       foldl
         (\acc (Tuple k v) ->
-          if Map.member k acc then Map.insert k true acc
-          else Map.insert k v acc
+          case Map.lookup k acc of
+            Just true -> acc
+            Just false -> Map.insert k true acc
+            Nothing -> Map.insert k v acc
         )
         a
         (Map.toUnfoldable b :: Array (Tuple String Boolean))
@@ -301,10 +309,15 @@ markAllPlural :: Map String Boolean -> Map String Boolean
 markAllPlural m
   | Map.size m == 0 = m
   | otherwise =
-      foldl
-        (\acc (Tuple k _) -> Map.insert k true acc)
-        Map.empty
-        (Map.toUnfoldable m :: Array (Tuple String Boolean))
+      let
+        pairs = Map.toUnfoldable m :: Array (Tuple String Boolean)
+      in
+        if Array.all (\(Tuple _ v) -> v) pairs then m
+        else
+          foldl
+            (\acc (Tuple k v) -> if v then acc else Map.insert k true acc)
+            m
+            pairs
 
 -- | Every deeper scope `> d` already removed itself on exit, so removing `d`
 -- | leaves strictly `{ x | x < d }` in O(log |S|) with zero allocation on miss.
@@ -374,6 +387,35 @@ shouldFloatExpr = case _ of
   App ann fn _ | ann.meta == Just IsSyntheticApp -> isSimpleExpr fn
   _ -> false
 
+hasSyntheticAppExpr :: Expr -> Boolean
+hasSyntheticAppExpr = case _ of
+  Var _ _ -> false
+  Constructor _ _ _ _ -> false
+  Literal _ lit -> case lit of
+    ArrayLiteral xs -> Array.any hasSyntheticAppExpr xs
+    ObjectLiteral fs -> Array.any (\(Tuple _ e) -> hasSyntheticAppExpr e) fs
+    _ -> false
+  Accessor _ _ e -> hasSyntheticAppExpr e
+  ObjectUpdate _ e _ fs -> hasSyntheticAppExpr e || Array.any (\(Tuple _ v) -> hasSyntheticAppExpr v) fs
+  Abs _ _ body -> hasSyntheticAppExpr body
+  App ann fn arg ->
+    ann.meta == Just IsSyntheticApp || hasSyntheticAppExpr fn || hasSyntheticAppExpr arg
+  TypeApp _ e _ -> hasSyntheticAppExpr e
+  Case _ scrs alts ->
+    Array.any hasSyntheticAppExpr scrs || Array.any hasSyntheticAppAlt alts
+  Let _ binds body ->
+    Array.any hasSyntheticAppBind binds || hasSyntheticAppExpr body
+
+hasSyntheticAppAlt :: CaseAlternative -> Boolean
+hasSyntheticAppAlt (CaseAlternative _ rhs) = case rhs of
+  Right e -> hasSyntheticAppExpr e
+  Left gs -> Array.any (\(Tuple g e) -> hasSyntheticAppExpr g || hasSyntheticAppExpr e) gs
+
+hasSyntheticAppBind :: Bind -> Boolean
+hasSyntheticAppBind = case _ of
+  NonRec _ _ e -> hasSyntheticAppExpr e
+  Rec bs -> Array.any (\b -> hasSyntheticAppExpr b.expr) bs
+
 isSimpleExpr :: Expr -> Boolean
 isSimpleExpr = case _ of
   Var _ _ -> true
@@ -421,7 +463,9 @@ handleTopBinds env decls idx len st
         Nothing -> { val: BLNil, summary: emptySummary, state: st }
         Just (NonRec ann ident expr) ->
           let
-            rExpr = handleExpr env expr st
+            rExpr =
+              if hasSyntheticAppExpr expr then handleExpr env expr st
+              else { val: expr, summary: emptySummary, state: st }
             innerEnv = addBoundIdents true [ ident ] { depth: env.depth + 1, isRec: false } (enterScope true env)
             rInnerRaw = handleTopBinds innerEnv decls (idx + 1) len rExpr.state
             rInnerPopped = popScopeBinds innerEnv rInnerRaw
@@ -437,7 +481,9 @@ handleTopBinds env decls idx len st
             d = recEnv0.depth
             idents = map (\b -> b.ident) binds
             recEnvRec = addBoundIdents true idents { depth: d, isRec: true } recEnv0
-            rRec = handleRecBindExprs recEnvRec binds st
+            rRec =
+              if Array.any (\b -> hasSyntheticAppExpr b.expr) binds then handleRecBindExprs recEnvRec binds st
+              else { val: binds, summary: emptySummary, state: st }
             recEnvNonRec = addBoundIdents true idents { depth: d, isRec: false } recEnv0
             rInnerRaw = handleTopBinds recEnvNonRec decls (idx + 1) len rRec.state
             rInnerPopped = popScopeBinds recEnvNonRec rInnerRaw
@@ -509,18 +555,18 @@ handleRecBindExprs
   -> CSEState
   -> CSERes (Array { ann :: Ann, ident :: String, expr :: Expr })
 handleRecBindExprs env binds st0 =
-  go 0 (Array.length binds) [] emptySummary st0
+  go 0 (Array.length binds) Pure.emptyBuf emptySummary st0
   where
   go i len acc sum st
-    | i >= len = { val: acc, summary: sum, state: st }
+    | i >= len = { val: Pure.finishBuf acc, summary: sum, state: st }
     | otherwise =
         case Array.index binds i of
-          Nothing -> { val: acc, summary: sum, state: st }
+          Nothing -> { val: Pure.finishBuf acc, summary: sum, state: st }
           Just b ->
             let
               r = handleExpr env b.expr st
             in
-              go (i + 1) len (Array.snoc acc (b { expr = r.val })) (mergeSummary sum r.summary) r.state
+              go (i + 1) len (Pure.pushBuf acc (b { expr = r.val })) (mergeSummary sum r.summary) r.state
 
 popScopeBinds :: forall a. CSEEnv -> CSERes a -> CSERes { floated :: BindList, rest :: a }
 popScopeBinds env res =
@@ -681,38 +727,38 @@ handleLiteral env lit st = case lit of
     { val: other, summary: emptySummary, state: st }
 
 handleExprArray :: CSEEnv -> Array Expr -> CSEState -> CSERes (Array Expr)
-handleExprArray env xs st0 = go 0 (Array.length xs) [] emptySummary st0
+handleExprArray env xs st0 = go 0 (Array.length xs) Pure.emptyBuf emptySummary st0
   where
   go i len acc sum st
-    | i >= len = { val: acc, summary: sum, state: st }
+    | i >= len = { val: Pure.finishBuf acc, summary: sum, state: st }
     | otherwise = case Array.index xs i of
-        Nothing -> { val: acc, summary: sum, state: st }
+        Nothing -> { val: Pure.finishBuf acc, summary: sum, state: st }
         Just e ->
           let
             r = handleExpr env e st
           in
-            go (i + 1) len (Array.snoc acc r.val) (mergeSummary sum r.summary) r.state
+            go (i + 1) len (Pure.pushBuf acc r.val) (mergeSummary sum r.summary) r.state
 
 handleFieldExprs :: CSEEnv -> Array (Tuple String Expr) -> CSEState -> CSERes (Array (Tuple String Expr))
-handleFieldExprs env fs st0 = go 0 (Array.length fs) [] emptySummary st0
+handleFieldExprs env fs st0 = go 0 (Array.length fs) Pure.emptyBuf emptySummary st0
   where
   go i len acc sum st
-    | i >= len = { val: acc, summary: sum, state: st }
+    | i >= len = { val: Pure.finishBuf acc, summary: sum, state: st }
     | otherwise = case Array.index fs i of
-        Nothing -> { val: acc, summary: sum, state: st }
+        Nothing -> { val: Pure.finishBuf acc, summary: sum, state: st }
         Just (Tuple k e) ->
           let
             r = handleExpr env e st
           in
-            go (i + 1) len (Array.snoc acc (Tuple k r.val)) (mergeSummary sum r.summary) r.state
+            go (i + 1) len (Pure.pushBuf acc (Tuple k r.val)) (mergeSummary sum r.summary) r.state
 
 handleCaseAlts :: CSEEnv -> Array CaseAlternative -> CSEState -> CSERes (Array CaseAlternative)
-handleCaseAlts env alts st0 = go 0 (Array.length alts) [] emptySummary st0
+handleCaseAlts env alts st0 = go 0 (Array.length alts) Pure.emptyBuf emptySummary st0
   where
   go i len acc sum st
-    | i >= len = { val: acc, summary: sum, state: st }
+    | i >= len = { val: Pure.finishBuf acc, summary: sum, state: st }
     | otherwise = case Array.index alts i of
-        Nothing -> { val: acc, summary: sum, state: st }
+        Nothing -> { val: Pure.finishBuf acc, summary: sum, state: st }
         Just (CaseAlternative binders rhs) ->
           let
             idents = collectBinderIdents binders
@@ -724,27 +770,27 @@ handleCaseAlts env alts st0 = go 0 (Array.length alts) [] emptySummary st0
                   rb = handleAndWrapExpr innerEnv body st
                   sFiltered = filterSummaryToDepth innerEnv.depth rb.summary
                 in
-                  go (i + 1) len (Array.snoc acc (CaseAlternative binders (Right rb.val))) (mergeSummary sum sFiltered) rb.state
+                  go (i + 1) len (Pure.pushBuf acc (CaseAlternative binders (Right rb.val))) (mergeSummary sum sFiltered) rb.state
               Left guards ->
                 let
                   rg = handleGuards innerEnv guards st
                   sFiltered = filterSummaryToDepth innerEnv.depth rg.summary
                 in
-                  go (i + 1) len (Array.snoc acc (CaseAlternative binders (Left rg.val))) (mergeSummary sum sFiltered) rg.state
+                  go (i + 1) len (Pure.pushBuf acc (CaseAlternative binders (Left rg.val))) (mergeSummary sum sFiltered) rg.state
 
 handleGuards :: CSEEnv -> Array (Tuple Expr Expr) -> CSEState -> CSERes (Array (Tuple Expr Expr))
-handleGuards env guards st0 = go 0 (Array.length guards) [] emptySummary st0
+handleGuards env guards st0 = go 0 (Array.length guards) Pure.emptyBuf emptySummary st0
   where
   go i len acc sum st
-    | i >= len = { val: acc, summary: sum, state: st }
+    | i >= len = { val: Pure.finishBuf acc, summary: sum, state: st }
     | otherwise = case Array.index guards i of
-        Nothing -> { val: acc, summary: sum, state: st }
+        Nothing -> { val: Pure.finishBuf acc, summary: sum, state: st }
         Just (Tuple g b) ->
           let
             rG = handleAndWrapExpr env g st
             rB = handleAndWrapExpr env b rG.state
           in
-            go (i + 1) len (Array.snoc acc (Tuple rG.val rB.val)) (mergeSummary sum (mergeSummary rG.summary rB.summary)) rB.state
+            go (i + 1) len (Pure.pushBuf acc (Tuple rG.val rB.val)) (mergeSummary sum (mergeSummary rG.summary rB.summary)) rB.state
 
 collectBinderIdents :: Array Binder -> Array String
 collectBinderIdents binders = foldl go [] binders

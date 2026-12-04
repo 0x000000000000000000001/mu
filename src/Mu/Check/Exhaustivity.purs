@@ -49,7 +49,7 @@ checkModuleExhaustivity
   -> Array ModuleName
   -> Array DataDecl
   -> Map String CtorInfo
-  -> Map ModuleName ModuleInterface
+  -> Map String ModuleInterface
   -> Array Bind
   -> ExhaustivityResult
 checkModuleExhaustivity modName filePath importedMods localDataDecls localCtors ifaces decls =
@@ -60,17 +60,24 @@ checkModuleExhaustivity modName filePath importedMods localDataDecls localCtors 
       { errors: [], warnings: [] }
     else
       let
-        modKey = Pure.joinStrings "." modName
+        modKey = modKeyFast modName
         neededMods =
-          foldl (\s mn -> Set.insert mn s) scan.ctorMods importedMods
+          foldl (\s mn -> let k = modKeyFast mn in if Set.member k s then s else Set.insert k s) scan.ctorMods importedMods
         relevantIfaces =
-          Array.mapMaybe (\mn -> Map.lookup mn ifaces) (Array.fromFoldable neededMods)
+          Array.mapMaybe (\mk -> Map.lookup mk ifaces) (Array.fromFoldable neededMods)
         ctorEnv = buildCtorEnv modName localDataDecls localCtors relevantIfaces
         ctx = { modKey, filePath, ctorEnv }
       in
         foldl (checkBind ctx false) { errors: [], warnings: [] } decls
 
-scanDeclsForCases :: Array Bind -> { hasCase :: Boolean, ctorMods :: Set.Set ModuleName }
+modKeyFast :: ModuleName -> String
+modKeyFast = case _ of
+  [ a ] -> a
+  [ a, b ] -> a <> "." <> b
+  [ a, b, c ] -> a <> "." <> b <> "." <> c
+  xs -> Pure.joinStrings "." xs
+
+scanDeclsForCases :: Array Bind -> { hasCase :: Boolean, ctorMods :: Set.Set String }
 scanDeclsForCases = foldl scanBind { hasCase: false, ctorMods: Set.empty }
   where
   scanBind acc = case _ of
@@ -107,12 +114,12 @@ scanDeclsForCases = foldl scanBind { hasCase: false, ctorMods: Set.empty }
   scanBinder acc = case _ of
     ConstructorBinder _ (Qualified mTn _) (Qualified mCn _) bs ->
       let
-        s1 = case mTn of
-          Just mn -> Set.insert mn acc.ctorMods
-          Nothing -> acc.ctorMods
-        s2 = case mCn of
-          Just mn -> Set.insert mn s1
-          Nothing -> s1
+        addMod s = case _ of
+          Just mn ->
+            let k = modKeyFast mn
+            in if Set.member k s then s else Set.insert k s
+          Nothing -> s
+        s2 = addMod (addMod acc.ctorMods mTn) mCn
       in
         foldl scanBinder (acc { ctorMods = s2 }) bs
     NamedBinder _ _ b -> scanBinder acc b

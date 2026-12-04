@@ -90,7 +90,15 @@ allBucketInsts :: ClassInstBucket -> Array InstanceInfo
 allBucketInsts b =
   b.wildcard <> Array.concat (Array.fromFoldable (Map.values b.byHead))
 
-type InstanceIndex = Map (Array String) ClassInstBucket
+type InstanceIndex = Map String ClassInstBucket
+
+fqnKey :: Array String -> String
+fqnKey = case _ of
+  [ a ] -> a
+  [ a, b ] -> a <> "." <> b
+  [ a, b, c ] -> a <> "." <> b <> "." <> c
+  [ a, b, c, d ] -> a <> "." <> b <> "." <> c <> "." <> d
+  xs -> Pure.joinStrings "." xs
 
 tyHeadKey :: Ty -> Maybe String
 tyHeadKey = case _ of
@@ -104,8 +112,8 @@ tyHeadKey = case _ of
   TFunc _ _ -> Just "Prim.Function"
   TRecord _ -> Just "Prim.Record"
   TRow _ _ -> Just "Prim.Row"
-  TAdt fqn _ -> Just (Pure.joinStrings "." fqn)
-  TApp (TAdt fqn _) _ -> Just (Pure.joinStrings "." fqn)
+  TAdt fqn _ -> Just (fqnKey fqn)
+  TApp (TAdt fqn _) _ -> Just (fqnKey fqn)
   _ -> Nothing
 
 instArgHeadKey :: Int -> InstanceInfo -> Maybe String
@@ -241,11 +249,12 @@ appendInstances idx insts
       foldl
         (\m inst ->
           let
-            existing = case Map.lookup inst.classFqn m of
+            k = fqnKey inst.classFqn
+            existing = case Map.lookup k m of
               Just b -> b
               Nothing -> emptyBucket
           in
-            Map.insert inst.classFqn (snocBucket existing inst) m
+            Map.insert k (snocBucket existing inst) m
         )
         idx
         insts
@@ -255,26 +264,27 @@ appendInstances idx insts
           foldl
             (\m inst ->
               let
-                b = case Map.lookup inst.classFqn m of
+                k = fqnKey inst.classFqn
+                b = case Map.lookup k m of
                   Just cur -> cur
                   Nothing -> emptyBucketBuf
               in
-                Map.insert inst.classFqn (pushBucketBuf b inst) m
+                Map.insert k (pushBucketBuf b inst) m
             )
             Map.empty
             insts
       in
         foldl
-          (\m (Tuple fqn buf) ->
+          (\m (Tuple k buf) ->
             let
-              existing = case Map.lookup fqn m of
+              existing = case Map.lookup k m of
                 Just b -> b
                 Nothing -> emptyBucket
             in
-              Map.insert fqn (mergeBufIntoBucket existing buf) m
+              Map.insert k (mergeBufIntoBucket existing buf) m
           )
           idx
-          (Map.toUnfoldable grouped :: Array (Tuple (Array String) BucketBuf))
+          (Map.toUnfoldable grouped :: Array (Tuple String BucketBuf))
 
 prependInstances :: Array InstanceInfo -> InstanceIndex -> InstanceIndex
 prependInstances insts idx =
@@ -282,16 +292,16 @@ prependInstances insts idx =
     localGrouped = appendInstances Map.empty insts
   in
     foldl
-      (\m (Tuple fqn localBucket) ->
-        case Map.lookup fqn m of
-          Nothing -> Map.insert fqn localBucket m
-          Just existing -> Map.insert fqn (mergeBucketPrefix localBucket existing) m
+      (\m (Tuple k localBucket) ->
+        case Map.lookup k m of
+          Nothing -> Map.insert k localBucket m
+          Just existing -> Map.insert k (mergeBucketPrefix localBucket existing) m
       )
       idx
-      (Map.toUnfoldable localGrouped :: Array (Tuple (Array String) ClassInstBucket))
+      (Map.toUnfoldable localGrouped :: Array (Tuple String ClassInstBucket))
 
 lookupMatchingInstances :: Array String -> Array Ty -> InstanceIndex -> Array InstanceInfo
-lookupMatchingInstances fqn args idx = case Map.lookup fqn idx of
+lookupMatchingInstances fqn args idx = case Map.lookup (fqnKey fqn) idx of
   Nothing -> []
   Just b ->
     let
@@ -316,7 +326,7 @@ lookupMatchingInstances fqn args idx = case Map.lookup fqn idx of
     Just hs -> if Array.null wild then hs else hs <> wild
 
 lookupMatchingForFd :: Array String -> Array Ty -> Array Int -> InstanceIndex -> Array InstanceInfo
-lookupMatchingForFd fqn args lhsIdxs idx = case Map.lookup fqn idx of
+lookupMatchingForFd fqn args lhsIdxs idx = case Map.lookup (fqnKey fqn) idx of
   Nothing -> []
   Just b ->
     let
@@ -347,7 +357,7 @@ lookupMatchingForFd fqn args lhsIdxs idx = case Map.lookup fqn idx of
     Just hs -> if Array.null wild then hs else hs <> wild
 
 lookupInstancesForFd :: Array String -> Array Ty -> Array Int -> InstanceIndex -> Array InstanceInfo
-lookupInstancesForFd fqn args lhsIdxs idx = case Map.lookup fqn idx of
+lookupInstancesForFd fqn args lhsIdxs idx = case Map.lookup (fqnKey fqn) idx of
   Nothing -> []
   Just b ->
     let
@@ -413,7 +423,7 @@ normalizeConstraint subst metaNames c =
 expandGivens
   :: Map String (Array NewtypeCFInfo)
   -> SourceSpan
-  -> Map (Array String) ClassInfo
+  -> Map String ClassInfo
   -> Array GivenDict
   -> Array GivenDict
 expandGivens ntByLast span classMap initial =
@@ -428,7 +438,7 @@ expandGivens ntByLast span classMap initial =
         go (depth - 1) next (acc <> next)
 
   expandOne :: GivenDict -> Array GivenDict
-  expandOne g = case Map.lookup g.constraint.classFqn classMap of
+  expandOne g = case Map.lookup (fqnKey g.constraint.classFqn) classMap of
     Nothing -> []
     Just cls ->
       let
@@ -468,7 +478,7 @@ solveConstraintCached
   :: SourceSpan
   -> Subst
   -> Map Int String
-  -> Map (Array String) ClassInfo
+  -> Map String ClassInfo
   -> Array GivenDict
   -> InstanceIndex
   -> Set String
@@ -604,7 +614,7 @@ hoistGroundDict span forbidNames key wanted expr cache = case expr of
 solveRec
   :: Int
   -> SourceSpan
-  -> Map (Array String) ClassInfo
+  -> Map String ClassInfo
   -> Array GivenDict
   -> InstanceIndex
   -> Set String
@@ -794,7 +804,7 @@ synthesizeReflectableString span sym =
 synthesizeEqFromEq1
   :: Int
   -> SourceSpan
-  -> Map (Array String) ClassInfo
+  -> Map String ClassInfo
   -> Array GivenDict
   -> InstanceIndex
   -> Set String
@@ -841,7 +851,7 @@ synthesizeEqFromEq1 depth span classMap givens instances forbidNames appTy fCon 
 synthesizeOrdFromOrd1
   :: Int
   -> SourceSpan
-  -> Map (Array String) ClassInfo
+  -> Map String ClassInfo
   -> Array GivenDict
   -> InstanceIndex
   -> Set String
@@ -892,7 +902,7 @@ synthesizeOrdFromOrd1 depth span classMap givens instances forbidNames appTy fCo
 synthesizeRecordEq
   :: Int
   -> SourceSpan
-  -> Map (Array String) ClassInfo
+  -> Map String ClassInfo
   -> Array GivenDict
   -> InstanceIndex
   -> Set String
@@ -967,7 +977,7 @@ synthesizeRecordEq depth span classMap givens instances forbidNames recTy fields
 synthesizeRecordOrd
   :: Int
   -> SourceSpan
-  -> Map (Array String) ClassInfo
+  -> Map String ClassInfo
   -> Array GivenDict
   -> InstanceIndex
   -> Set String
@@ -1283,7 +1293,7 @@ constraintEqRow a b =
 -- | and built-in Prim.Row / Prim.RowList constraints) run to a fixpoint before zonking.
 improveConstraints
   :: SourceSpan
-  -> Map (Array String) ClassInfo
+  -> Map String ClassInfo
   -> Array GivenDict
   -> InstanceIndex
   -> Array TyConstraint
@@ -1311,7 +1321,7 @@ isPrimImprovable = case _ of
 improveConstraintsDepth
   :: Int
   -> SourceSpan
-  -> Map (Array String) ClassInfo
+  -> Map String ClassInfo
   -> Array GivenDict
   -> InstanceIndex
   -> Array TyConstraint
@@ -1328,7 +1338,7 @@ improveConstraintsDepth depth span classMap expGivens instances wanteds st0 =
             else
               let
                 isPrim = isPrimImprovable c.classFqn
-                mCls = case Map.lookup c.classFqn classMap of
+                mCls = case Map.lookup (fqnKey c.classFqn) classMap of
                   Just cls | not (Array.null cls.fundeps) -> Just cls
                   _ -> Nothing
               in
@@ -1518,6 +1528,17 @@ improvePrimConstraint span w st = case w.classFqn of
         Tuple (TRow fs1 Nothing) (Tuple (TRow fs2 mTl) (TMeta _)) -> do
           st' <- unify span uArg (TRow (fs1 <> fs2) mTl) st
           Right (Tuple true st')
+        Tuple (TRow fs1 Nothing) (Tuple (TRow fs2 mTl) (TRow _ _)) ->
+          let expected = TRow (fs1 <> fs2) mTl
+          in if expected == uArg then Right (Tuple false st)
+            else do
+              st' <- unify span uArg expected st
+              let
+                changed =
+                  applySubst st'.subst lArg /= lArg
+                    || applySubst st'.subst rArg /= rArg
+                    || applySubst st'.subst uArg /= uArg
+              Right (Tuple changed st')
         Tuple (TRow fs1 Nothing) (Tuple (TMeta _) (TRow fsU mTl)) -> do
           let removed = subtractFields fs1 fsU
           st' <- unify span rArg (TRow removed mTl) st
@@ -1701,7 +1722,7 @@ improveFromGivens span cls expGivens w st0 =
 improveFromInstances
   :: Int
   -> SourceSpan
-  -> Map (Array String) ClassInfo
+  -> Map String ClassInfo
   -> Array GivenDict
   -> ClassInfo
   -> InstanceIndex
@@ -1709,7 +1730,7 @@ improveFromInstances
   -> UnifyState
   -> Either String (Tuple Boolean UnifyState)
 improveFromInstances depth span classMap expGivens cls instances w st0 =
-  if not (Map.member w.classFqn instances) then Right (Tuple false st0)
+  if not (Map.member (fqnKey w.classFqn) instances) then Right (Tuple false st0)
   else foldl stepFd (Right (Tuple false st0)) cls.fundeps
   where
   wArgLen = Array.length w.args

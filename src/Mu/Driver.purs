@@ -13,9 +13,12 @@ module Mu.Driver
   , compileIncrementalWith
   , CacheSession
   , openCacheSession
+  , openCacheSessionWithOpts
   , materializeFromSession
   , compileModulesFromCache
+  , compileModulesFromCacheWithOpts
   , compileSourceFromCache
+  , compileSourceFromCacheWithOpts
   ) where
 
 import Prelude
@@ -31,7 +34,7 @@ import Data.Set as Set
 import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
 import Effect (Effect)
-import Mu.Check (GlobalEnv, checkModuleWithPerf, emptyGlobalEnv, extendGlobalEnv)
+import Mu.Check (GlobalEnv, checkModuleWithOpts, emptyGlobalEnv, extendGlobalEnv)
 import Mu.Check.SCC (SCC(..), computeSCCs)
 import Mu.CoreFn.ToJson (moduleToJson, moduleToJsonWith)
 import Mu.CoreFn.Types (ModuleName)
@@ -84,6 +87,7 @@ type IncrementalOptions =
   { outputDir :: String
   , cacheDir :: String
   , emitCoreFnJson :: Boolean
+  , skipSourceUsage :: Boolean
   , quiet :: Boolean
   , forceAll :: Boolean
   , pruneFilter :: Maybe PruneFilter
@@ -147,7 +151,7 @@ type ModHashes =
 
 type IncState =
   { curHashes :: Map String ModHashes
-  , loadedIfaces :: Map ModuleName ModuleInterface
+  , loadedIfaces :: Map String ModuleInterface
   , loadedIfaceKeys :: Set String
   , pendingCleanInsts :: ChunkBuf String
   , globalEnv :: GlobalEnv
@@ -219,7 +223,7 @@ compileModulesMemWith perf emitJson inputs = do
                     }
                 in
                   { out: pushBuf s.out mem
-                  , ifaces: Map.insert r.moduleName r.interface s.ifaces
+                  , ifaces: Map.insert r.modKey r.interface s.ifaces
                   , globalEnv: extendGlobalEnv r.localClasses r.localInstances r.localNewtypes s.globalEnv
                   }
               )
@@ -240,6 +244,7 @@ compileIncremental host outputDir quiet paths = do
       { outputDir
       , cacheDir: outputDir <> "/.mu-cache"
       , emitCoreFnJson: true
+      , skipSourceUsage: false
       , quiet
       , forceAll: false
       , pruneFilter: Nothing
@@ -415,7 +420,11 @@ compileIncrementalWith host opts onLevel paths = do
                           , cachedKeys: finishBuf finalSt.cachedKeys
                           , orderedKeys
                           , moduleEntries: map (manifestEntryToSummary host) finalManifest
-                          , interfaces: finalSt.loadedIfaces
+                          , interfaces:
+                              foldl
+                                (\m iface -> Map.insert iface.moduleName iface m)
+                                Map.empty
+                                (Map.values finalSt.loadedIfaces)
                           , warnings: finishBuf finalSt.warnings
                           }
                         )
@@ -502,9 +511,41 @@ compileIncrementalWith host opts onLevel paths = do
               Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
               Right readContents -> do
                 let
+                  cleanNodesArr0 = finishBuf partitioned.cleanNodes
                   statByPath =
                     foldl (\m st -> Map.insert st.path st m) Map.empty toReadStatsArr
+                Tuple cleanNodesToUse readContentsToParse <- case opts.pruneFilter of
+                  Nothing -> pure (Tuple cleanNodesArr0 readContents)
+                  Just pf -> do
+                    let
+                      scanEntry it =
+                        case scanModuleHeader perf it.value of
+                          Just hdr -> Right { name: hdr.key, path: it.path, depsCsv: hdr.depsCsv }
+                          Nothing -> case parseOneWith perf { path: it.path, source: it.value } of
+                            Left err -> Left err
+                            Right p -> Right { name: p.key, path: it.path, depsCsv: p.depsCsv }
+                      scannedRes = host.parMap scanEntry readContents
+                    case collectEither scannedRes of
+                      Left _ -> pure (Tuple cleanNodesArr0 readContents)
+                      Right headerItems -> do
+                        let
+                          cleanItems = map (\n -> { name: n.modKey, path: n.path, depsCsv: n.depsCsv }) cleanNodesArr0
+                        keepSet <- pf.select (cleanItems <> headerItems)
+                        if Set.isEmpty keepSet then
+                          pure (Tuple cleanNodesArr0 readContents)
+                        else
+                          let
+                            keptPaths =
+                              foldl
+                                (\s h -> if Set.member h.name keepSet then Set.insert h.path s else s)
+                                Set.empty
+                                headerItems
+                            keptClean = Array.filter (\n -> Set.member n.modKey keepSet) cleanNodesArr0
+                            keptRead = Array.filter (\it -> Set.member it.path keptPaths) readContents
+                          in
+                            pure (Tuple keptClean keptRead)
 
+                let
                   hashed =
                     host.parMap
                       (\it ->
@@ -545,12 +586,17 @@ compileIncrementalWith host opts onLevel paths = do
                                     , parsed: Just p
                                     }
                       )
-                      readContents
+                      readContentsToParse
 
                 case collectEither hashed of
                   Left err -> pure (Left err)
                   Right readNodes ->
-                    runWithNodes true (finishBuf partitioned.cleanNodes) readNodes
+                    let
+                      needPrune = case opts.pruneFilter of
+                        Nothing -> true
+                        Just _ -> false
+                    in
+                      runWithNodes needPrune cleanNodesToUse readNodes
 
   -- Fast scoped path when `--main` prune scope matches the previous manifest:
   -- only stat the previously reachable modules (~1,292 instead of 2,710). If all
@@ -695,7 +741,7 @@ compileIncrementalWith host opts onLevel paths = do
 
 type DagEnv =
   { curHashes :: Map String ModHashes
-  , ifaces :: Map ModuleName ModuleInterface
+  , ifaces :: Map String ModuleInterface
   , globalEnv :: GlobalEnv
   }
 
@@ -748,7 +794,7 @@ runColdDag host opts onLevel outputDir manifestPath packPath orderedNodes depOff
           case node.parsed of
             Nothing -> Left [ diagnosticFromErrorString (Just node.modKey) (Just node.path) ("internal error: missing parsed AST for " <> node.modKey) ]
             Just parsed -> do
-              res <- checkModuleWithPerf perf snap.ifaces snap.globalEnv node.path parsed.surf
+              res <- checkModuleWithOpts opts.skipSourceUsage perf snap.ifaces snap.globalEnv node.path parsed.surf
               let
                 Tuple writeErr mDeferredJson =
                   if opts.emitCoreFnJson then
@@ -813,7 +859,7 @@ runColdDag host opts onLevel outputDir manifestPath packPath orderedNodes depOff
       Left _ -> env
       Right r ->
         { curHashes: Map.insert r.modKey { ifaceHash: r.ifaceHash, transInstHash: r.transInstHash } env.curHashes
-        , ifaces: Map.insert r.moduleName r.interface env.ifaces
+        , ifaces: Map.insert r.modKey r.interface env.ifaces
         , globalEnv:
             if r.hasInsts then extendGlobalEnv r.localClasses r.localInstances r.localNewtypes env.globalEnv
             else env.globalEnv
@@ -1070,7 +1116,7 @@ runLevels host opts onLevel packPath ifaceKey instsKey dagCtx byKey levels idx s
                       Right jobs -> do
                         let
                           compiledRes =
-                            host.parMap (compileOneInc host opts.emitCoreFnJson loadedIfaces1 globalEnv1 st.curHashes) jobs
+                            host.parMap (compileOneInc host opts.emitCoreFnJson opts.skipSourceUsage loadedIfaces1 globalEnv1 st.curHashes) jobs
                         case collectLevelErrors compiledRes of
                           Left err -> pure (Left err)
                           Right compiledArr -> do
@@ -1143,7 +1189,7 @@ runLevels host opts onLevel packPath ifaceKey instsKey dagCtx byKey levels idx s
                                         in
                                           { st:
                                               { curHashes: Map.insert r.modKey { ifaceHash: r.ifaceHash, transInstHash: r.transInstHash } s.curHashes
-                                              , loadedIfaces: Map.insert r.moduleName r.interface s.loadedIfaces
+                                              , loadedIfaces: Map.insert r.modKey r.interface s.loadedIfaces
                                               , loadedIfaceKeys: Set.insert r.modKey s.loadedIfaceKeys
                                               , pendingCleanInsts: s.pendingCleanInsts
                                               , globalEnv: extendGlobalEnv r.localClasses r.localInstances r.localNewtypes s.globalEnv
@@ -1222,10 +1268,10 @@ loadInterfaces
   -> String
   -> (String -> String)
   -> Map String ModHashes
-  -> Map ModuleName ModuleInterface
+  -> Map String ModuleInterface
   -> Set String
   -> Array String
-  -> Effect (Either String { ifaces :: Map ModuleName ModuleInterface, keys :: Set String })
+  -> Effect (Either String { ifaces :: Map String ModuleInterface, keys :: Set String })
 loadInterfaces host packPath ifaceKey curHashes ifaces0 keys0 keysToLoad =
   if Array.null keysToLoad then pure (Right { ifaces: ifaces0, keys: keys0 })
   else do
@@ -1246,7 +1292,7 @@ loadInterfaces host packPath ifaceKey curHashes ifaces0 keys0 keysToLoad =
                     (\acc iface ->
                       let k = perf.joinStrings "." iface.moduleName
                       in
-                        { ifaces: Map.insert iface.moduleName iface acc.ifaces
+                        { ifaces: Map.insert k iface acc.ifaces
                         , keys: Set.insert k acc.keys
                         }
                     )
@@ -1273,9 +1319,12 @@ loadInterfaces host packPath ifaceKey curHashes ifaces0 keys0 keysToLoad =
               else
                 loadInterfaces host packPath ifaceKey curHashes st1.ifaces st1.keys (Array.fromFoldable opTargetKeys)
 
-compileOnePureWith :: MuPerfOps -> Boolean -> Map ModuleName ModuleInterface -> GlobalEnv -> ParsedInput -> Either (Array Diagnostic) LevelCompiled
-compileOnePureWith perf emitJson ifaces globalEnv p = do
-  res <- checkModuleWithPerf perf ifaces globalEnv p.path p.surf
+compileOnePureWith :: MuPerfOps -> Boolean -> Map String ModuleInterface -> GlobalEnv -> ParsedInput -> Either (Array Diagnostic) LevelCompiled
+compileOnePureWith perf emitJson = compileOnePureWithOpts perf emitJson false
+
+compileOnePureWithOpts :: MuPerfOps -> Boolean -> Boolean -> Map String ModuleInterface -> GlobalEnv -> ParsedInput -> Either (Array Diagnostic) LevelCompiled
+compileOnePureWithOpts perf emitJson skipUsage ifaces globalEnv p = do
+  res <- checkModuleWithOpts skipUsage perf ifaces globalEnv p.path p.surf
   let json = if emitJson then Just (moduleToJsonWith perf res.coreModule) else Nothing
   Right
     { modKey: p.key
@@ -1300,14 +1349,15 @@ compileOnePureWith perf emitJson ifaces globalEnv p = do
 compileOneInc
   :: MuHost
   -> Boolean
-  -> Map ModuleName ModuleInterface
+  -> Boolean
+  -> Map String ModuleInterface
   -> GlobalEnv
   -> Map String ModHashes
   -> { node :: ModuleNode, parsed :: ParsedInput, localDeps :: Array String }
   -> Either (Array Diagnostic) LevelCompiled
-compileOneInc host emitJson ifaces globalEnv curHashes job = do
+compileOneInc host emitJson skipUsage ifaces globalEnv curHashes job = do
   let perf = host.perf
-  res <- checkModuleWithPerf perf ifaces globalEnv job.node.path job.parsed.surf
+  res <- checkModuleWithOpts skipUsage perf ifaces globalEnv job.node.path job.parsed.surf
   let
     json = if emitJson then Just (encodeModuleJsonWith host res.coreModule) else Nothing
     ifaceStr = encodeInterfaceWith perf res.interface
@@ -1411,6 +1461,7 @@ manifestEntryToSummary host e =
 -- | or re-decoding ancestor `.insts`/`.iface` entries).
 newtype CacheSession = CacheSession
   { packPath :: String
+  , skipSourceUsage :: Boolean
   , byKey :: Map String ManifestEntry
   , orderedEntries :: Array ManifestEntry
   , idxByKey :: Map String Int
@@ -1419,12 +1470,15 @@ newtype CacheSession = CacheSession
   , curHashes :: Map String ModHashes
   , loadedInstKeys :: Set String
   , globalEnv :: GlobalEnv
-  , loadedIfaces :: Map ModuleName ModuleInterface
+  , loadedIfaces :: Map String ModuleInterface
   , loadedIfaceKeys :: Set String
   }
 
 openCacheSession :: MuHost -> String -> Effect (Either String CacheSession)
-openCacheSession host cacheDir = do
+openCacheSession host = openCacheSessionWithOpts host false
+
+openCacheSessionWithOpts :: MuHost -> Boolean -> String -> Effect (Either String CacheSession)
+openCacheSessionWithOpts host skipSourceUsage cacheDir = do
   let
     perf = host.perf
     manifestPath = cacheDir <> "/manifest.txt"
@@ -1456,6 +1510,7 @@ openCacheSession host cacheDir = do
           (Right
             (CacheSession
               { packPath
+              , skipSourceUsage
               , byKey
               , orderedEntries
               , idxByKey
@@ -1598,13 +1653,13 @@ materializeFromSession host origSess@(CacheSession sess) targetKeys sourceOverri
                             Just ks ->
                               let
                                 jobs = Array.mapMaybe (\k -> Map.lookup k parsedByKey) ks
-                                compiledRes = host.parMap (compileOnePureWith perf false ifaces gEnv) jobs
+                                compiledRes = host.parMap (compileOnePureWithOpts perf false sess.skipSourceUsage ifaces gEnv) jobs
                               in
                                 case collectLevelErrors compiledRes of
                                   Left err -> Left err
                                   Right compiledArr ->
                                     let
-                                      nextIfaces = foldl (\m r -> Map.insert r.moduleName r.interface m) ifaces compiledArr
+                                      nextIfaces = foldl (\m r -> Map.insert r.modKey r.interface m) ifaces compiledArr
                                       nextGEnv =
                                         extendGlobalEnv
                                           (Array.concatMap (\r -> r.localClasses) compiledArr)
@@ -1645,8 +1700,16 @@ compileModulesFromCache
   -> String
   -> Array String
   -> Effect (Either (Array Diagnostic) (Array CompiledModuleMem))
-compileModulesFromCache host cacheDir targetKeys = do
-  eSess <- openCacheSession host cacheDir
+compileModulesFromCache host = compileModulesFromCacheWithOpts host false
+
+compileModulesFromCacheWithOpts
+  :: MuHost
+  -> Boolean
+  -> String
+  -> Array String
+  -> Effect (Either (Array Diagnostic) (Array CompiledModuleMem))
+compileModulesFromCacheWithOpts host skipSourceUsage cacheDir targetKeys = do
+  eSess <- openCacheSessionWithOpts host skipSourceUsage cacheDir
   case eSess of
     Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
     Right sess -> do
@@ -1661,8 +1724,17 @@ compileSourceFromCache
   -> String
   -> String
   -> Effect (Either (Array Diagnostic) CompiledModuleMem)
-compileSourceFromCache host cacheDir modKey sourceText = do
-  eSess <- openCacheSession host cacheDir
+compileSourceFromCache host = compileSourceFromCacheWithOpts host false
+
+compileSourceFromCacheWithOpts
+  :: MuHost
+  -> Boolean
+  -> String
+  -> String
+  -> String
+  -> Effect (Either (Array Diagnostic) CompiledModuleMem)
+compileSourceFromCacheWithOpts host skipSourceUsage cacheDir modKey sourceText = do
+  eSess <- openCacheSessionWithOpts host skipSourceUsage cacheDir
   case eSess of
     Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
     Right sess -> do
@@ -1683,6 +1755,183 @@ wrapStrErr :: forall a. Either String a -> Either (Array Diagnostic) a
 wrapStrErr = case _ of
   Left err -> Left [ diagnosticFromErrorString Nothing Nothing err ]
   Right x -> Right x
+
+-- | Lightweight header-only PureScript module & import scanner used before
+-- | `--main` reachability pruning so unreachable modules skip full lex/parse/hash.
+-- | Returns `Nothing` on any unusual syntax to trigger full-parser fallback.
+scanModuleHeader :: MuPerfOps -> String -> Maybe { key :: String, depsCsv :: String }
+scanModuleHeader perf src =
+  let
+    len = SCU.length src
+    ch i = SCU.charAt i src
+    isSpace c = c == ' ' || c == '\t' || c == '\r' || c == '\n'
+    isUpper c = c >= 'A' && c <= 'Z'
+    isLower c = c >= 'a' && c <= 'z'
+    isDigit c = c >= '0' && c <= '9'
+    isIdentChar c = isUpper c || isLower c || isDigit c || c == '_' || c == '\''
+
+    skipLine i =
+      if i >= len then len
+      else case ch i of
+        Just '\n' -> i + 1
+        _ -> skipLine (i + 1)
+
+    skipBlock i depth =
+      if i >= len then -1
+      else case ch i of
+        Just '{' -> case ch (i + 1) of
+          Just '-' -> skipBlock (i + 2) (depth + 1)
+          _ -> skipBlock (i + 1) depth
+        Just '-' -> case ch (i + 1) of
+          Just '}' ->
+            if depth <= 1 then i + 2
+            else skipBlock (i + 2) (depth - 1)
+          _ -> skipBlock (i + 1) depth
+        _ -> skipBlock (i + 1) depth
+
+    skipWS i =
+      if i < 0 || i >= len then i
+      else case ch i of
+        Just c | isSpace c -> skipWS (i + 1)
+        Just '-' -> case ch (i + 1) of
+          Just '-' ->
+            -- PureScript line comment starts with `--` not immediately followed by another symbol char
+            -- (header context has no `--` operators outside parens)
+            skipWS (skipLine (i + 2))
+          _ -> i
+        Just '{' -> case ch (i + 1) of
+          Just '-' ->
+            let j = skipBlock (i + 2) 1
+            in if j < 0 then -1 else skipWS j
+          _ -> i
+        _ -> i
+
+    skipParens i depth =
+      if i < 0 || i >= len then -1
+      else case ch i of
+        Just '(' -> skipParens (i + 1) (depth + 1)
+        Just ')' ->
+          if depth <= 1 then i + 1
+          else skipParens (i + 1) (depth - 1)
+        Just '-' -> case ch (i + 1) of
+          Just '-' -> skipParens (skipLine (i + 2)) depth
+          _ -> skipParens (i + 1) depth
+        Just '{' -> case ch (i + 1) of
+          Just '-' ->
+            let j = skipBlock (i + 2) 1
+            in if j < 0 then -1 else skipParens j depth
+          _ -> skipParens (i + 1) depth
+        _ -> skipParens (i + 1) depth
+
+    readWordEnd i =
+      if i >= len then i
+      else case ch i of
+        Just c | isIdentChar c -> readWordEnd (i + 1)
+        _ -> i
+
+    matchKw i kw =
+      let
+        klen = SCU.length kw
+        end = i + klen
+      in
+        if end <= len && SCU.slice i end src == kw then
+          case ch end of
+            Just c | isIdentChar c -> -1
+            _ -> end
+        else -1
+
+    readModName i =
+      case ch i of
+        Just c | isUpper c ->
+          let
+            goSeg j =
+              let segEnd = readWordEnd (j + 1)
+              in case ch segEnd of
+                Just '.' -> case ch (segEnd + 1) of
+                  Just c2 | isUpper c2 -> goSeg (segEnd + 1)
+                  _ -> segEnd
+                _ -> segEnd
+            end = goSeg i
+          in
+            Just { name: SCU.slice i end src, next: end }
+        _ -> Nothing
+
+    skipImportTail i =
+      let j = skipWS i
+      in
+        if j < 0 then -1
+        else if j >= len then j
+        else
+          let afterHiding = matchKw j "hiding"
+          in
+            if afterHiding >= 0 then skipImportTail afterHiding
+            else case ch j of
+              Just '(' ->
+                let afterP = skipParens (j + 1) 1
+                in if afterP < 0 then -1 else skipImportTail afterP
+              _ ->
+                let afterAs = matchKw j "as"
+                in
+                  if afterAs >= 0 then
+                    let k = skipWS afterAs
+                    in case readModName k of
+                      Just mn -> skipImportTail mn.next
+                      Nothing -> -1
+                  else j
+
+    readImports i deps =
+      let j = skipWS i
+      in
+        if j < 0 then Nothing
+        else if j >= len then Just deps
+        else
+          let afterImp = matchKw j "import"
+          in
+            if afterImp < 0 then Just deps
+            else
+              let k = skipWS afterImp
+              in case readModName k of
+                Nothing -> Nothing
+                Just dep ->
+                  let
+                    deps' = if Set.member dep.name deps then deps else Set.insert dep.name deps
+                    nextPos = skipImportTail dep.next
+                  in
+                    if nextPos < 0 then Nothing
+                    else readImports nextPos deps'
+
+    p0 = skipWS 0
+  in
+    if p0 < 0 then Nothing
+    else
+      let afterMod = matchKw p0 "module"
+      in
+        if afterMod < 0 then Nothing
+        else
+          let p1 = skipWS afterMod
+          in case readModName p1 of
+            Nothing -> Nothing
+            Just modInfo ->
+              let
+                p2 = skipWS modInfo.next
+                p3 =
+                  if p2 < 0 then -1
+                  else case ch p2 of
+                    Just '(' ->
+                      let ap = skipParens (p2 + 1) 1
+                      in if ap < 0 then -1 else skipWS ap
+                    _ -> p2
+              in
+                if p3 < 0 then Nothing
+                else
+                  let afterWhere = matchKw p3 "where"
+                  in
+                    if afterWhere < 0 then Nothing
+                    else case readImports afterWhere Set.empty of
+                      Nothing -> Nothing
+                      Just deps ->
+                        let depList = Array.fromFoldable deps
+                        in Just { key: modInfo.name, depsCsv: perf.joinStrings "," depList }
 
 parseOneWith :: MuPerfOps -> SourceInput -> Either (Array Diagnostic) ParsedInput
 parseOneWith perf inp =

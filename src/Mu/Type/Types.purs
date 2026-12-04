@@ -43,7 +43,7 @@ import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (CoreFnType(..), NewtypeCFInfo)
-import Mu.Pure (PtrMemo, ptrMemoApply)
+import Mu.Pure (PtrMemo, emptyBuf, finishBuf, ptrMemoApply, pushBuf)
 
 -- | Internal inference type representation.
 data Ty
@@ -122,42 +122,73 @@ applySubstNonEmpty s ty =
     Just t' -> t'
 
   mapTyOpt :: Array Ty -> Maybe (Array Ty)
-  mapTyOpt xs =
-    let
-      n = Array.length xs
-      scan i =
-        if i >= n then Nothing
-        else case Array.index xs i of
-          Nothing -> Nothing
-          Just x -> case goOpt x of
-            Nothing -> scan (i + 1)
-            Just x' ->
-              let
-                prefix = Array.slice 0 i xs
-                rest = Array.slice (i + 1) n xs
-              in
-                Just (prefix <> [ x' ] <> map go rest)
-    in
-      scan 0
+  mapTyOpt xs = case xs of
+    [] -> Nothing
+    [ a ] -> case goOpt a of
+      Nothing -> Nothing
+      Just a' -> Just [ a' ]
+    [ a, b ] -> case goOpt a, goOpt b of
+      Nothing, Nothing -> Nothing
+      Just a', Nothing -> Just [ a', b ]
+      Nothing, Just b' -> Just [ a, b' ]
+      Just a', Just b' -> Just [ a', b' ]
+    _ ->
+      let
+        n = Array.length xs
+        scan i =
+          if i >= n then Nothing
+          else case Array.index xs i of
+            Nothing -> Nothing
+            Just x -> case goOpt x of
+              Nothing -> scan (i + 1)
+              Just x' ->
+                let
+                  copyPrefix j buf =
+                    if j >= i then buf
+                    else case Array.index xs j of
+                      Nothing -> buf
+                      Just y -> copyPrefix (j + 1) (pushBuf buf y)
+                  fillRest j buf =
+                    if j >= n then finishBuf buf
+                    else case Array.index xs j of
+                      Nothing -> finishBuf buf
+                      Just y -> fillRest (j + 1) (pushBuf buf (go y))
+                in
+                  Just (fillRest (i + 1) (pushBuf (copyPrefix 0 emptyBuf) x'))
+      in
+        scan 0
 
   mapFieldOpt :: Array (Tuple String Ty) -> Maybe (Array (Tuple String Ty))
-  mapFieldOpt xs =
-    let
-      n = Array.length xs
-      scan i =
-        if i >= n then Nothing
-        else case Array.index xs i of
-          Nothing -> Nothing
-          Just (Tuple k v) -> case goOpt v of
-            Nothing -> scan (i + 1)
-            Just v' ->
-              let
-                prefix = Array.slice 0 i xs
-                rest = Array.slice (i + 1) n xs
-              in
-                Just (prefix <> [ Tuple k v' ] <> map (\(Tuple k2 v2) -> Tuple k2 (go v2)) rest)
-    in
-      scan 0
+  mapFieldOpt xs = case xs of
+    [] -> Nothing
+    [ Tuple k v ] -> case goOpt v of
+      Nothing -> Nothing
+      Just v' -> Just [ Tuple k v' ]
+    _ ->
+      let
+        n = Array.length xs
+        scan i =
+          if i >= n then Nothing
+          else case Array.index xs i of
+            Nothing -> Nothing
+            Just (Tuple k v) -> case goOpt v of
+              Nothing -> scan (i + 1)
+              Just v' ->
+                let
+                  copyPrefix j buf =
+                    if j >= i then buf
+                    else case Array.index xs j of
+                      Nothing -> buf
+                      Just y -> copyPrefix (j + 1) (pushBuf buf y)
+                  fillRest j buf =
+                    if j >= n then finishBuf buf
+                    else case Array.index xs j of
+                      Nothing -> finishBuf buf
+                      Just (Tuple k2 v2) -> fillRest (j + 1) (pushBuf buf (Tuple k2 (go v2)))
+                in
+                  Just (fillRest (i + 1) (pushBuf (copyPrefix 0 emptyBuf) (Tuple k v')))
+      in
+        scan 0
 
   mapConstraintOpt :: Array TyConstraint -> Maybe (Array TyConstraint)
   mapConstraintOpt xs =
@@ -313,10 +344,10 @@ applySubstNonEmpty s ty =
           Just cs', Just body' -> Just (TConstrained cs' body')
 
   rawMetas :: Ty -> Array Int
-  rawMetas = goM []
+  rawMetas t0 = finishBuf (goM emptyBuf t0)
     where
     goM acc = case _ of
-      TMeta n -> Array.snoc acc n
+      TMeta n -> pushBuf acc n
       TArray t -> goM acc t
       TAdt _ args -> foldl goM acc args
       TApp c args -> foldl goM (goM acc c) args
@@ -365,33 +396,72 @@ substRigidNonEmpty m ty =
     Nothing -> t
     Just t' -> t'
 
-  mapTyOpt xs =
-    let
-      n = Array.length xs
-      scan i =
-        if i >= n then Nothing
-        else case Array.index xs i of
-          Nothing -> Nothing
-          Just x -> case goOpt x of
-            Nothing -> scan (i + 1)
-            Just x' ->
-              Just (Array.slice 0 i xs <> [ x' ] <> map go (Array.slice (i + 1) n xs))
-    in
-      scan 0
+  mapTyOpt xs = case xs of
+    [] -> Nothing
+    [ a ] -> case goOpt a of
+      Nothing -> Nothing
+      Just a' -> Just [ a' ]
+    [ a, b ] -> case goOpt a, goOpt b of
+      Nothing, Nothing -> Nothing
+      Just a', Nothing -> Just [ a', b ]
+      Nothing, Just b' -> Just [ a, b' ]
+      Just a', Just b' -> Just [ a', b' ]
+    _ ->
+      let
+        n = Array.length xs
+        scan i =
+          if i >= n then Nothing
+          else case Array.index xs i of
+            Nothing -> Nothing
+            Just x -> case goOpt x of
+              Nothing -> scan (i + 1)
+              Just x' ->
+                let
+                  copyPrefix j buf =
+                    if j >= i then buf
+                    else case Array.index xs j of
+                      Nothing -> buf
+                      Just y -> copyPrefix (j + 1) (pushBuf buf y)
+                  fillRest j buf =
+                    if j >= n then finishBuf buf
+                    else case Array.index xs j of
+                      Nothing -> finishBuf buf
+                      Just y -> fillRest (j + 1) (pushBuf buf (go y))
+                in
+                  Just (fillRest (i + 1) (pushBuf (copyPrefix 0 emptyBuf) x'))
+      in
+        scan 0
 
-  mapFieldOpt xs =
-    let
-      n = Array.length xs
-      scan i =
-        if i >= n then Nothing
-        else case Array.index xs i of
-          Nothing -> Nothing
-          Just (Tuple k v) -> case goOpt v of
-            Nothing -> scan (i + 1)
-            Just v' ->
-              Just (Array.slice 0 i xs <> [ Tuple k v' ] <> map (\(Tuple k2 v2) -> Tuple k2 (go v2)) (Array.slice (i + 1) n xs))
-    in
-      scan 0
+  mapFieldOpt xs = case xs of
+    [] -> Nothing
+    [ Tuple k v ] -> case goOpt v of
+      Nothing -> Nothing
+      Just v' -> Just [ Tuple k v' ]
+    _ ->
+      let
+        n = Array.length xs
+        scan i =
+          if i >= n then Nothing
+          else case Array.index xs i of
+            Nothing -> Nothing
+            Just (Tuple k v) -> case goOpt v of
+              Nothing -> scan (i + 1)
+              Just v' ->
+                let
+                  copyPrefix j buf =
+                    if j >= i then buf
+                    else case Array.index xs j of
+                      Nothing -> buf
+                      Just y -> copyPrefix (j + 1) (pushBuf buf y)
+                  fillRest j buf =
+                    if j >= n then finishBuf buf
+                    else case Array.index xs j of
+                      Nothing -> finishBuf buf
+                      Just (Tuple k2 v2) -> fillRest (j + 1) (pushBuf buf (Tuple k2 (go v2)))
+                in
+                  Just (fillRest (i + 1) (pushBuf (copyPrefix 0 emptyBuf) (Tuple k v')))
+      in
+        scan 0
 
   mapConstraintOpt xs =
     let
@@ -754,7 +824,7 @@ tyToCoreFnMemo :: Maybe PtrMemo -> Map String (Array NewtypeCFInfo) -> Subst -> 
 tyToCoreFnMemo = tyToCoreFnMemoWithSize Nothing
 
 tyToCoreFnMemoWithSize :: Maybe PtrMemo -> Maybe PtrMemo -> Map String (Array NewtypeCFInfo) -> Subst -> Map Int String -> Ty -> CoreFnType
-tyToCoreFnMemoWithSize mSizeMemo mMemo ntByLast subst metaNames ty0 = go ty0
+tyToCoreFnMemoWithSize mSizeMemo mMemo ntByLast subst metaNames = go
   where
   hasSub :: Boolean
   hasSub = Map.size subst > 0
@@ -1068,10 +1138,11 @@ constraintToCoreFn = constraintToCoreFnWith Map.empty
 schemeToCoreFnMemoWithSize :: Maybe PtrMemo -> Maybe PtrMemo -> Map String (Array NewtypeCFInfo) -> Subst -> Map Int String -> Scheme -> CoreFnType
 schemeToCoreFnMemoWithSize mSizeMemo mMemo ntByLast subst metaNames scheme =
   let
-    body0 = tyToCoreFnMemoWithSize mSizeMemo mMemo ntByLast subst metaNames scheme.ty
+    tyConv = tyToCoreFnMemoWithSize mSizeMemo mMemo ntByLast subst metaNames
+    body0 = tyConv scheme.ty
     body1 =
       if Array.null scheme.constraints then body0
-      else CFConstrainedType (map (constraintToCoreFnMemoWithSize mSizeMemo mMemo ntByLast subst metaNames) scheme.constraints) body0
+      else CFConstrainedType (map (\c -> Tuple c.classFqn (map tyConv c.args)) scheme.constraints) body0
   in
     if Array.null scheme.vars then body1
     else CFForAll scheme.vars body1

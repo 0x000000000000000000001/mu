@@ -17,11 +17,21 @@ import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (SourceSpan)
 import Mu.Module.Interface (OpInfo)
+import Mu.Pure as Pure
 import Mu.Syntax.Ast (Associativity(..), BinderOpSegment, CaseBranch, DoStmt(..), LetBinding(..), OpSegment, SurfaceBinder(..), SurfaceExpr(..))
+
+type QOpMap = Map String (Map String OpInfo)
+
+modKeyFast :: Array String -> String
+modKeyFast = case _ of
+  [ a ] -> a
+  [ a, b ] -> a <> "." <> b
+  [ a, b, c ] -> a <> "." <> b <> "." <> c
+  xs -> Pure.joinStrings "." xs
 
 -- | Desugar operator chains (shunting-yard precedence/associativity), parenthesized
 -- | operator variables `(+)`, and `do` notation into plain function application / lambdas.
-desugarExpr :: Map String OpInfo -> Map (Tuple (Array String) String) OpInfo -> Boolean -> SurfaceExpr -> Either String SurfaceExpr
+desugarExpr :: Map String OpInfo -> QOpMap -> Boolean -> SurfaceExpr -> Either String SurfaceExpr
 desugarExpr ops qOps hasDiscard = go
   where
   go = case _ of
@@ -49,53 +59,81 @@ desugarExpr ops qOps hasDiscard = go
         Nothing -> Right (ExprVar sp m n)
     ExprArray sp xs -> do
       let
-        Tuple { params, exprs } _ =
-          foldl
-            (\(Tuple acc idx) x -> case x of
-              ExprWildcard wsp ->
-                let w = "$w" <> show idx
-                in Tuple { params: Array.snoc acc.params (PatVar wsp w), exprs: Array.snoc acc.exprs (ExprVar wsp Nothing w) } (idx + 1)
-              _ -> Tuple { params: acc.params, exprs: Array.snoc acc.exprs x } idx
-            )
-            (Tuple { params: [], exprs: [] } 0)
-            xs
-      xs' <- traverseEither go exprs
-      let arrE = ExprArray sp xs'
-      Right (if Array.null params then arrE else ExprLam sp params arrE)
+        hasWildcard = Array.any (\x -> case x of
+          ExprWildcard _ -> true
+          _ -> false) xs
+      if not hasWildcard then do
+        xs' <- traverseEither go xs
+        Right (ExprArray sp xs')
+      else do
+        let
+          Tuple { params, exprs } _ =
+            foldl
+              (\(Tuple acc idx) x -> case x of
+                ExprWildcard wsp ->
+                  let w = "$w" <> show idx
+                  in Tuple { params: Pure.pushBuf acc.params (PatVar wsp w), exprs: Pure.pushBuf acc.exprs (ExprVar wsp Nothing w) } (idx + 1)
+                _ -> Tuple { params: acc.params, exprs: Pure.pushBuf acc.exprs x } idx
+              )
+              (Tuple { params: Pure.emptyBuf, exprs: Pure.emptyBuf } 0)
+              xs
+        xs' <- traverseEither go (Pure.finishBuf exprs)
+        let arrE = ExprArray sp xs'
+        Right (ExprLam sp (Pure.finishBuf params) arrE)
     ExprRecord sp fs -> do
       let
-        Tuple { params, fields } _ =
-          foldl
-            (\(Tuple acc idx) (Tuple k v) -> case v of
-              ExprWildcard wsp ->
-                let w = "$w" <> show idx
-                in Tuple { params: Array.snoc acc.params (PatVar wsp w), fields: Array.snoc acc.fields (Tuple k (ExprVar wsp Nothing w)) } (idx + 1)
-              _ -> Tuple { params: acc.params, fields: Array.snoc acc.fields (Tuple k v) } idx
-            )
-            (Tuple { params: [], fields: [] } 0)
-            fs
-      fs' <- traverseEither (\(Tuple k v) -> map (Tuple k) (go v)) fields
-      let recE = ExprRecord sp fs'
-      Right (if Array.null params then recE else ExprLam sp params recE)
+        hasWildcard = Array.any (\(Tuple _ v) -> case v of
+          ExprWildcard _ -> true
+          _ -> false) fs
+      if not hasWildcard then do
+        fs' <- traverseEither (\(Tuple k v) -> map (Tuple k) (go v)) fs
+        Right (ExprRecord sp fs')
+      else do
+        let
+          Tuple { params, fields } _ =
+            foldl
+              (\(Tuple acc idx) (Tuple k v) -> case v of
+                ExprWildcard wsp ->
+                  let w = "$w" <> show idx
+                  in Tuple { params: Pure.pushBuf acc.params (PatVar wsp w), fields: Pure.pushBuf acc.fields (Tuple k (ExprVar wsp Nothing w)) } (idx + 1)
+                _ -> Tuple { params: acc.params, fields: Pure.pushBuf acc.fields (Tuple k v) } idx
+              )
+              (Tuple { params: Pure.emptyBuf, fields: Pure.emptyBuf } 0)
+              fs
+        fs' <- traverseEither (\(Tuple k v) -> map (Tuple k) (go v)) (Pure.finishBuf fields)
+        let recE = ExprRecord sp fs'
+        Right (ExprLam sp (Pure.finishBuf params) recE)
     ExprRecordUpdate sp base fs -> do
       let
-        Tuple { params: p0, baseE } idx0 = case base of
-          ExprWildcard wsp -> Tuple { params: [ PatVar wsp "$w0" ], baseE: ExprVar wsp Nothing "$w0" } 1
-          _ -> Tuple { params: [], baseE: base } 0
-        Tuple { params, fields } _ =
-          foldl
-            (\(Tuple acc idx) (Tuple k v) -> case v of
-              ExprWildcard wsp ->
-                let w = "$w" <> show idx
-                in Tuple { params: Array.snoc acc.params (PatVar wsp w), fields: Array.snoc acc.fields (Tuple k (ExprVar wsp Nothing w)) } (idx + 1)
-              _ -> Tuple { params: acc.params, fields: Array.snoc acc.fields (Tuple k v) } idx
-            )
-            (Tuple { params: p0, fields: [] } idx0)
-            fs
-      base' <- go baseE
-      fs' <- traverseEither (\(Tuple k v) -> map (Tuple k) (go v)) fields
-      let updE = ExprRecordUpdate sp base' fs'
-      Right (if Array.null params then updE else ExprLam sp params updE)
+        baseIsWildcard = case base of
+          ExprWildcard _ -> true
+          _ -> false
+        fieldsHaveWildcard = Array.any (\(Tuple _ v) -> case v of
+          ExprWildcard _ -> true
+          _ -> false) fs
+      if not baseIsWildcard && not fieldsHaveWildcard then do
+        base' <- go base
+        fs' <- traverseEither (\(Tuple k v) -> map (Tuple k) (go v)) fs
+        Right (ExprRecordUpdate sp base' fs')
+      else do
+        let
+          Tuple { params: p0, baseE } idx0 = case base of
+            ExprWildcard wsp -> Tuple { params: Pure.pushBuf Pure.emptyBuf (PatVar wsp "$w0"), baseE: ExprVar wsp Nothing "$w0" } 1
+            _ -> Tuple { params: Pure.emptyBuf, baseE: base } 0
+          Tuple { params, fields } _ =
+            foldl
+              (\(Tuple acc idx) (Tuple k v) -> case v of
+                ExprWildcard wsp ->
+                  let w = "$w" <> show idx
+                  in Tuple { params: Pure.pushBuf acc.params (PatVar wsp w), fields: Pure.pushBuf acc.fields (Tuple k (ExprVar wsp Nothing w)) } (idx + 1)
+                _ -> Tuple { params: acc.params, fields: Pure.pushBuf acc.fields (Tuple k v) } idx
+              )
+              (Tuple { params: p0, fields: Pure.emptyBuf } idx0)
+              fs
+        base' <- go baseE
+        fs' <- traverseEither (\(Tuple k v) -> map (Tuple k) (go v)) (Pure.finishBuf fields)
+        let updE = ExprRecordUpdate sp base' fs'
+        Right (ExprLam sp (Pure.finishBuf params) updE)
     ExprAccess sp e f ->
       case unwindWildcardAccess (ExprAccess sp e f) [] of
         Just { wsp, fields } ->
@@ -224,7 +262,7 @@ desugarExpr ops qOps hasDiscard = go
     DoLet sp binds -> map (DoLet sp) (traverseEither (desugarLetBinding ops qOps hasDiscard) binds)
     DoExpr sp e -> map (DoExpr sp) (go e)
 
-desugarLetBinding :: Map String OpInfo -> Map (Tuple (Array String) String) OpInfo -> Boolean -> LetBinding -> Either String LetBinding
+desugarLetBinding :: Map String OpInfo -> QOpMap -> Boolean -> LetBinding -> Either String LetBinding
 desugarLetBinding ops qOps hasDiscard = case _ of
   LetVal lb -> do
     ps' <- traverseEither (desugarBinder ops qOps) lb.params
@@ -235,7 +273,7 @@ desugarLetBinding ops qOps hasDiscard = case _ of
     val' <- desugarExpr ops qOps hasDiscard val
     Right (LetPat sp pat' val')
 
-desugarBinder :: Map String OpInfo -> Map (Tuple (Array String) String) OpInfo -> SurfaceBinder -> Either String SurfaceBinder
+desugarBinder :: Map String OpInfo -> QOpMap -> SurfaceBinder -> Either String SurfaceBinder
 desugarBinder ops qOps = go
   where
   go = case _ of
@@ -266,12 +304,14 @@ desugarBinder ops qOps = go
       segs' <- traverseEither (\s -> map (\r -> s { rhs = r }) (go s.rhs)) segs
       resolveBinderOpChain ops qOps first' segs'
 
-lookupOp :: Map String OpInfo -> Map (Tuple (Array String) String) OpInfo -> Maybe (Array String) -> String -> Maybe OpInfo
+lookupOp :: Map String OpInfo -> QOpMap -> Maybe (Array String) -> String -> Maybe OpInfo
 lookupOp ops qOps mMod op = case mMod of
   Nothing -> Map.lookup op ops
-  Just mn -> Map.lookup (Tuple mn op) qOps
+  Just mn -> case Map.lookup (modKeyFast mn) qOps of
+    Nothing -> Nothing
+    Just m -> Map.lookup op m
 
-resolveBinderOpChain :: Map String OpInfo -> Map (Tuple (Array String) String) OpInfo -> SurfaceBinder -> Array BinderOpSegment -> Either String SurfaceBinder
+resolveBinderOpChain :: Map String OpInfo -> QOpMap -> SurfaceBinder -> Array BinderOpSegment -> Either String SurfaceBinder
 resolveBinderOpChain ops qOps first segs = do
   res <- foldl step (Right { vals: [ first ], opStack: [] }) segs
   drainAll res.vals res.opStack
@@ -412,7 +452,7 @@ type PendingOp =
   , targetName :: String
   }
 
-resolveOpChain :: Map String OpInfo -> Map (Tuple (Array String) String) OpInfo -> SurfaceExpr -> Array OpSegment -> Either String SurfaceExpr
+resolveOpChain :: Map String OpInfo -> QOpMap -> SurfaceExpr -> Array OpSegment -> Either String SurfaceExpr
 resolveOpChain ops qOps first segs = do
   res <- foldl step (Right { vals: [ first ], opStack: [] }) segs
   drainAll res.vals res.opStack
@@ -531,15 +571,19 @@ unwindAppExpr expr acc = case expr of
 
 traverseEither :: forall e a b. (a -> Either e b) -> Array a -> Either e (Array b)
 traverseEither f xs =
-  foldl
-    (\acc x -> case acc of
-      Left err -> Left err
-      Right ys -> case f x of
+  case
+    foldl
+      (\acc x -> case acc of
         Left err -> Left err
-        Right y -> Right (Array.snoc ys y)
-    )
-    (Right [])
-    xs
+        Right buf -> case f x of
+          Left err -> Left err
+          Right y -> Right (Pure.pushBuf buf y)
+      )
+      (Right Pure.emptyBuf)
+      xs
+  of
+    Left err -> Left err
+    Right buf -> Right (Pure.finishBuf buf)
 
 foldrEither :: forall e a b. (a -> b -> Either e b) -> b -> Array a -> Either e b
 foldrEither f init xs = go (Array.length xs - 1) init

@@ -9,6 +9,7 @@ import Data.Either (Either(..))
 import Data.Maybe (Maybe(..))
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (ModuleName, SourceSpan)
+import Mu.Pure (emptyBuf, finishBuf, pushBuf)
 import Mu.Syntax.Ast (Associativity(..), ClassMemberDecl, ConstraintExpr, DataCtorDecl, Decl(..), DoStmt(..), ExportItem(..), FunDep, ImportDecl, ImportItem(..), InstanceMethodDecl, LetBinding(..), SurfaceBinder(..), SurfaceExpr(..), SurfaceModule, TypeExpr(..))
 import Mu.Syntax.Token (Token, TokenKind(..), tokenKind, tokenSpan)
 
@@ -1507,8 +1508,8 @@ pCase :: Int -> P SurfaceExpr
 pCase minCol st0 = do
   Tuple caseTok st1 <- expect TokCase st0
   Tuple scrutinees st2 <- pCaseScrutinees minCol st1 []
-  Tuple _ st3 <- expect TokOf st2
-  Tuple branches st4 <- pCaseBlock (tokenSpan caseTok) st3
+  Tuple ofTok st3 <- expect TokOf st2
+  Tuple branches st4 <- pCaseBlock minCol (tokenSpan caseTok) (tokenSpan ofTok) st3
   let
     endSp = case Array.last branches of
       Just lastBr -> lastBr.span
@@ -1548,12 +1549,14 @@ type ParsedCaseBranch =
   , body :: Maybe SurfaceExpr
   }
 
-pCaseBlock :: SourceSpan -> P (Array ParsedCaseBranch)
-pCaseBlock caseSpan st = case peekToken st of
+pCaseBlock :: Int -> SourceSpan -> SourceSpan -> P (Array ParsedCaseBranch)
+pCaseBlock minCol caseSpan ofSpan st = case peekToken st of
   Nothing -> Left (spanErr caseSpan "unexpected EOF after `of`")
   Just firstAltTok -> do
-    let altCol = (tokenSpan firstAltTok).start.column
-    Tuple branches st1 <- pCaseBranches altCol st []
+    let
+      altCol = (tokenSpan firstAltTok).start.column
+      inlineAlt = (tokenSpan firstAltTok).start.line == ofSpan.start.line
+    Tuple branches st1 <- pCaseBranches minCol inlineAlt altCol st []
     if Array.null branches then
       Left (spanErr caseSpan "`case` requires at least one branch")
     else
@@ -1567,8 +1570,8 @@ pCaseScrutinees minCol st0 acc = do
     TokComma -> pCaseScrutinees minCol (advance st1) acc'
     _ -> Right (Tuple acc' st1)
 
-pCaseBranches :: Int -> ParseState -> Array ParsedCaseBranch -> Either String (Tuple (Array ParsedCaseBranch) ParseState)
-pCaseBranches altCol st acc =
+pCaseBranches :: Int -> Boolean -> Int -> ParseState -> Array ParsedCaseBranch -> Either String (Tuple (Array ParsedCaseBranch) ParseState)
+pCaseBranches outerMinCol inlineAlt altCol st acc =
   case peekToken st of
     Nothing -> Right (Tuple acc st)
     Just tok ->
@@ -1599,11 +1602,20 @@ pCaseBranches altCol st acc =
                   Just g -> exprSpan g.body
                   Nothing -> (tokenSpan tok)
             let br = { span: mergeSpan (tokenSpan tok) endSp, binders, guards: guards', body: Nothing }
-            pCaseBranches altCol st3 (Array.snoc acc br)
+            pCaseBranches outerMinCol false altCol st3 (Array.snoc acc br)
           _ -> do
-            Tuple _ st2 <- expect TokArrow st1
-            Tuple rawBody st3 <- pExpr (altCol + 1) st2
-            Tuple whereBinds st4 <- pOptionalWhere (altCol + 1) st3
+            Tuple arrowTok st2 <- expect TokArrow st1
+            let
+              bodyCol =
+                if inlineAlt then
+                  case peekToken st2 of
+                    Just nextTok | (tokenSpan nextTok).start.line > (tokenSpan arrowTok).start.line ->
+                      min (altCol + 1) (max outerMinCol (tokenSpan nextTok).start.column)
+                    _ -> altCol + 1
+                else
+                  altCol + 1
+            Tuple rawBody st3 <- pExpr bodyCol st2
+            Tuple whereBinds st4 <- pOptionalWhere bodyCol st3
             let
               body =
                 if Array.null whereBinds then rawBody
@@ -1612,7 +1624,7 @@ pCaseBranches altCol st acc =
                 Just b -> letBindingSpan b
                 Nothing -> exprSpan rawBody
             let br = { span: mergeSpan (tokenSpan tok) endSp, binders, guards: [], body: Just body }
-            pCaseBranches altCol st4 (Array.snoc acc br)
+            pCaseBranches outerMinCol false altCol st4 (Array.snoc acc br)
 
 pBranchGuards :: Int -> ParseState -> Array ParsedGuard -> Either String (Tuple (Array ParsedGuard) ParseState)
 pBranchGuards minCol st acc =
@@ -1937,16 +1949,16 @@ pArrayLiteral startSpan st0 = case peekKind st0 of
   TokRBracket -> do
     Tuple endTok st1 <- expect TokRBracket st0
     Right (Tuple (ExprArray (mergeSpan startSpan (tokenSpan endTok)) []) st1)
-  _ -> loop [] st0
+  _ -> loop emptyBuf st0
   where
   loop acc st = do
     Tuple elem st1 <- pExpr 1 st
-    let acc' = Array.snoc acc elem
+    let acc' = pushBuf acc elem
     case peekKind st1 of
       TokComma -> loop acc' (advance st1)
       TokRBracket -> do
         Tuple endTok st2 <- expect TokRBracket st1
-        Right (Tuple (ExprArray (mergeSpan startSpan (tokenSpan endTok)) acc') st2)
+        Right (Tuple (ExprArray (mergeSpan startSpan (tokenSpan endTok)) (finishBuf acc')) st2)
       _ -> Left (unexpectedErr st1 "`,` or `]` in array literal")
 
 pRecordLiteral :: SourceSpan -> P SurfaceExpr
@@ -1954,19 +1966,19 @@ pRecordLiteral startSpan st0 = case peekKind st0 of
   TokRBrace -> do
     Tuple endTok st1 <- expect TokRBrace st0
     Right (Tuple (ExprRecord (mergeSpan startSpan (tokenSpan endTok)) []) st1)
-  _ -> loop [] st0
+  _ -> loop emptyBuf st0
   where
   loop acc st = do
     Tuple labelTok st1 <- expectRecordLabel st
     Tuple val st2 <- case peekKind st1 of
       TokColon -> pExpr 1 (advance st1)
       _ -> Right (Tuple (ExprVar labelTok.span Nothing labelTok.name) st1)
-    let acc' = Array.snoc acc (Tuple labelTok.name val)
+    let acc' = pushBuf acc (Tuple labelTok.name val)
     case peekKind st2 of
       TokComma -> loop acc' (advance st2)
       TokRBrace -> do
         Tuple endTok st3 <- expect TokRBrace st2
-        Right (Tuple (ExprRecord (mergeSpan startSpan (tokenSpan endTok)) acc') st3)
+        Right (Tuple (ExprRecord (mergeSpan startSpan (tokenSpan endTok)) (finishBuf acc')) st3)
       _ -> Left (unexpectedErr st2 "`,` or `}` in record literal")
 
 pQualifiedUpper :: P { span :: SourceSpan, modName :: Maybe ModuleName, name :: String }
