@@ -26,7 +26,7 @@ Because the guiding philosophy is to keep software as close as possible to **pur
 
 So… the higher the share of PureScript in your codebase, the better. This engine will make that easier for compiler backends.
 
-In doing so, `mu` picks up the torch of an attempt first undertaken 12 years ago with [`purescript-in-purescript`](https://github.com/purescript/purescript-in-purescript), and revisited in several variations since (often split into separate pieces).
+In doing so, `mu` picks up the torch of an attempt first undertaken and aborted years ago with [`purescript-in-purescript`](https://github.com/purescript/purescript-in-purescript), and revisited in several variations since (often split into separate pieces).
 
 ---
 
