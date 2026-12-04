@@ -42,6 +42,9 @@ module Mu.FFI.Host
   , PtrMemo
   , newPtrMemo
   , ptrMemoApply
+  , StrInterner
+  , newStrInterner
+  , strIntern
   , StrBuf
   , newStrBuf
   , sbWrite
@@ -150,6 +153,9 @@ foreign import ttEntriesJson :: TypeTableBuf -> String
 foreign import data PtrMemo :: Type
 foreign import newPtrMemo :: Int -> PtrMemo
 foreign import ptrMemoApply :: forall a b. PtrMemo -> (a -> b) -> a -> b
+foreign import data StrInterner :: Type
+foreign import newStrInterner :: Int -> StrInterner
+foreign import strIntern :: StrInterner -> String -> String
 foreign import data StrBuf :: Type
 foreign import newStrBuf :: Int -> StrBuf
 foreign import sbWrite :: StrBuf -> String -> StrBuf

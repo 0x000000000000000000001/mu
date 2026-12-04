@@ -28,7 +28,7 @@ import Mu.Diagnostic (Diagnostic, mkError)
 import Mu.Driver (CacheSession, CompiledModuleMem, ModuleManifestEntry, PruneFilter, SourceInput) as ReExport
 import Mu.Driver (CacheSession, CompiledModuleMem, ModuleManifestEntry, PruneFilter, SourceInput, compileIncrementalWith, compileModulesMem, compileModulesMemWith)
 import Mu.Driver as Driver
-import Mu.Host (CodePointSource, DagPlan, MuHost, MuMinimalHost, MuPerfOps, PtrMemo(..), ReadFileItem, ReadResult, StatItem, WriteFileItem, WriteOutputItem, WriteResult, mkMuHost, ptrMemoApply, purePerfOps, purePtrMemo, runDagPure) as ReExport
+import Mu.Host (CodePointSource, DagPlan, MuHost, MuMinimalHost, MuPerfOps, PtrMemo(..), ReadFileItem, ReadResult, StatItem, StrInterner(..), WriteFileItem, WriteOutputItem, WriteResult, internStr, mkMuHost, ptrMemoApply, purePerfOps, purePtrMemo, pureStrInterner, runDagPure) as ReExport
 import Mu.Host (MuHost, MuPerfOps)
 import Mu.Module.Interface (ModuleInterface)
 

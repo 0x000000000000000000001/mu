@@ -261,6 +261,15 @@ export const ptrMemoApply = (m) => (f) => (v) => {
   return f(v);
 };
 
+export const newStrInterner = (_cap) => new Map();
+export const strIntern = (m) => (s) => {
+  const hit = m.get(s);
+  if (hit !== undefined) return hit;
+  const id = "#" + m.size;
+  m.set(s, id);
+  return id;
+};
+
 export const newStrBuf = (_cap) => ({ parts: [], lines: 0 });
 export const sbWrite = (b) => (s) => { b.parts.push(s); return b; };
 export const sbWriteInt = (b) => (n) => { b.parts.push(String(n)); return b; };

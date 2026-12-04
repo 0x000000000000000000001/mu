@@ -30,7 +30,7 @@ import Mu.Module.Interface (ClassFunDep, ClassInfo, CtorInfo, InstanceInfo, Modu
 import Mu.Syntax.Ast (Associativity, CaseBranch, ClassMemberDecl, ConstraintExpr, DataCtorDecl, Decl(..), ExportItem(..), FunDep, ImportDecl, ImportItem(..), InstanceMethodDecl, LetBinding(..), SurfaceBinder(..), SurfaceExpr(..), SurfaceModule, TypeExpr(..))
 import Mu.Syntax.Desugar (desugarBinder, desugarExpr, desugarLetBinding)
 import Mu.Type.Entailment (DictCache, GivenDict, InstanceIndex, appendInstances, emptyDictCacheWith, finishDictCache, improveConstraints, prependInstances, solveConstraintCached)
-import Mu.Type.Types (TyConstraint, Scheme, Subst, Ty(..), applySubst, emptySubst, freeMetas, freeRigidVars, mkAdtApp, monoScheme, schemeToCoreFnMemo, schemeToCoreFnWith, substRigid, substRigidConstraint, tyToCoreFn, tyToCoreFnMemo, tyToCoreFnWith)
+import Mu.Type.Types (TyConstraint, Scheme, Subst, Ty(..), applySubst, derefMeta, emptySubst, freeMetas, freeRigidVars, mkAdtApp, monoScheme, schemeToCoreFnMemoWithSize, schemeToCoreFnWith, substRigid, substRigidConstraint, tyToCoreFn, tyToCoreFnMemoWithSize, tyToCoreFnWith)
 import Mu.Type.Unify (UnifyState, emptyUnifyState, freshMeta, freshName, generalize, generalizeLocal, instantiate, instantiateWithArgs, unify)
 
 type CheckOutput =
@@ -187,6 +187,7 @@ type CheckCtx =
   , newtypes :: Map (Array String) { typeVars :: Array String, fieldType :: Ty }
   , newtypesCF :: Map String (Array NewtypeCFInfo)
   , perf :: MuPerfOps
+  , sizeMemo :: PtrMemo
   }
 
 type ZonkCtx =
@@ -200,6 +201,7 @@ type ZonkCtx =
   , newtypesCF :: Map String (Array NewtypeCFInfo)
   , newPtrMemo :: Int -> PtrMemo
   , tyMemo :: PtrMemo
+  , sizeMemo :: PtrMemo
   }
 
 -- | Full module checker returning structured `Diagnostic` errors & warnings
@@ -549,6 +551,7 @@ checkModuleCore perf depIfaces globalEnv modulePath surf = do
             ntResults
       , newtypesCF: allNewtypesCF
       , perf
+      , sizeMemo: perf.newPtrMemo 256
       }
 
   -- Pass 3: compute topological SCCs and typecheck top-level value declarations
@@ -2375,6 +2378,7 @@ checkInstanceDecl ctx localInstNames { raw, info, cls } cache0 = do
       , newtypesCF: ctx.newtypesCF
       , newPtrMemo: ctx.perf.newPtrMemo
       , tyMemo: ctx.perf.newPtrMemo 64
+      , sizeMemo: ctx.sizeMemo
       }
 
   if raw.isNewtypeDerive then do
@@ -2387,7 +2391,7 @@ checkInstanceDecl ctx localInstNames { raw, info, cls } cache0 = do
     let underlyingC = { classFqn: info.classFqn, args: Array.snoc initArgs underlyingTy }
     Tuple dictExpr cache1 <- solveConstraintCached raw.span emptySubst Map.empty ctx.allClassesByFqn givens ctx.instances localInstNames underlyingC cache0
     let
-      instHeadCfTy = tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty instHeadTy
+      instHeadCfTy = tyToCoreFnMemoWithSize (Just ctx.sizeMemo) Nothing ctx.newtypesCF emptySubst Map.empty instHeadTy
       fullExpr = wrapConstraintLambdas ctx.newtypesCF raw.span info.constraints instHeadCfTy dictExpr
       bindAnn = typedAnn raw.span instCoreTy Nothing
     if exprMentionsIdent ctx.modName raw.name fullExpr then
@@ -2422,9 +2426,10 @@ checkInstanceDecl ctx localInstNames { raw, info, cls } cache0 = do
             Tuple tExpr st2 <- checkExpr ctx impl.span wrapped expectedSc.ty emptyUnifyState
             let allMethodGivens = givens <> methodGivens
             st3 <- improveConstraints impl.span ctx.allClassesByFqn allMethodGivens ctx.instances (collectTExprConstraints tExpr) st2
-            Tuple coreE0 c' <- zonkExpr (zctx { subst = st3.subst, nextMeta = st3.nextMeta, givens = allMethodGivens, tyMemo = ctx.perf.newPtrMemo 64 }) tExpr c
+            let methodMemo = ctx.perf.newPtrMemo 64
+            Tuple coreE0 c' <- zonkExpr (zctx { subst = st3.subst, nextMeta = st3.nextMeta, givens = allMethodGivens, tyMemo = methodMemo }) tExpr c
             let
-              innerCfTy = tyToCoreFnWith ctx.newtypesCF st3.subst Map.empty expectedSc.ty
+              innerCfTy = tyToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just methodMemo) ctx.newtypesCF st3.subst Map.empty expectedSc.ty
               coreE = wrapConstraintLambdasNamed ctx.newtypesCF "mdict_" impl.span expectedSc.constraints innerCfTy coreE0
             Right (Tuple (Tuple mName coreE) c')
       )
@@ -2452,7 +2457,7 @@ checkInstanceDecl ctx localInstNames { raw, info, cls } cache0 = do
     -- Build `App (TypeApp... (Var Mod.Class$Dict) info.args...) (ObjectLiteral fields)`
     let
       methodRowFields =
-        map (\(Tuple mName mRawTy) -> Tuple mName (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty (substRigid varMap mRawTy))) cls.methods
+        map (\(Tuple mName mRawTy) -> Tuple mName (tyToCoreFnMemoWithSize (Just ctx.sizeMemo) Nothing ctx.newtypesCF emptySubst Map.empty (substRigid varMap mRawTy))) cls.methods
       superRowFields =
         Array.mapWithIndex
           (\idx sc ->
@@ -2461,17 +2466,17 @@ checkInstanceDecl ctx localInstNames { raw, info, cls } cache0 = do
               sname = case Array.last sc.classFqn of
                 Just s -> s <> show idx
                 Nothing -> "Super" <> show idx
-              sTy = CFFunc [ CFUnit ] (CFAdt instSuper.classFqn (map (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty) instSuper.args))
+              sTy = CFFunc [ CFUnit ] (CFAdt instSuper.classFqn (map (tyToCoreFnMemoWithSize (Just ctx.sizeMemo) Nothing ctx.newtypesCF emptySubst Map.empty) instSuper.args))
             in
               Tuple sname sTy
           )
           cls.superclasses
       dictRecTy = CFRecord (CFRow (methodRowFields <> superRowFields) Nothing)
-      instHeadCfTy = tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty instHeadTy
+      instHeadCfTy = tyToCoreFnMemoWithSize (Just ctx.sizeMemo) Nothing ctx.newtypesCF emptySubst Map.empty instHeadTy
 
       dictCtorBaseTy =
         let
-          rawMethodRows = map (\(Tuple mName mRawTy) -> Tuple mName (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty mRawTy)) cls.methods
+          rawMethodRows = map (\(Tuple mName mRawTy) -> Tuple mName (tyToCoreFnMemoWithSize (Just ctx.sizeMemo) Nothing ctx.newtypesCF emptySubst Map.empty mRawTy)) cls.methods
           rawSuperRows =
             Array.mapWithIndex
               (\idx sc ->
@@ -2885,12 +2890,13 @@ checkOneTopSCC ctx sigSchemes valMap scc cache0 = do
                 , newtypesCF: ctx.newtypesCF
                 , newPtrMemo: ctx.perf.newPtrMemo
                 , tyMemo: mMemo
+                , sizeMemo: ctx.sizeMemo
                 }
             Tuple coreBody cache' <- zonkExpr zctx item.expr st.cache
             let
-              bodyCfTy = tyToCoreFnMemo (Just mMemo) ctx.newtypesCF stImp.subst Map.empty explicitScheme.ty
+              bodyCfTy = tyToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just mMemo) ctx.newtypesCF stImp.subst Map.empty explicitScheme.ty
               coreExpr = wrapConstraintLambdas ctx.newtypesCF item.span explicitScheme.constraints bodyCfTy coreBody
-              coreTy = schemeToCoreFnMemo (Just mMemo) ctx.newtypesCF stImp.subst Map.empty explicitScheme
+              coreTy = schemeToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just mMemo) ctx.newtypesCF stImp.subst Map.empty explicitScheme
               ann = typedAnn item.span coreTy Nothing
               env' = Map.insert item.name
                 { scheme: explicitScheme
@@ -2915,10 +2921,11 @@ checkOneTopSCC ctx sigSchemes valMap scc cache0 = do
                 , newtypesCF: ctx.newtypesCF
                 , newPtrMemo: ctx.perf.newPtrMemo
                 , tyMemo: mMemo
+                , sizeMemo: ctx.sizeMemo
                 }
             Tuple coreExpr cache' <- zonkExpr zctx item.expr st.cache
             let
-              coreTy = schemeToCoreFnMemo (Just mMemo) ctx.newtypesCF stImp.subst gen.metaNames gen.scheme
+              coreTy = schemeToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just mMemo) ctx.newtypesCF stImp.subst gen.metaNames gen.scheme
               ann = typedAnn item.span coreTy Nothing
               env' = Map.insert item.name
                 { scheme: gen.scheme
@@ -4158,7 +4165,7 @@ zonkExpr :: ZonkCtx -> TExpr -> DictCache -> Either String (Tuple Expr DictCache
 zonkExpr zctx = go
   where
   zAnn :: TAnn -> Ann
-  zAnn a = typedAnn a.span (tyToCoreFnMemo (Just zctx.tyMemo) zctx.newtypesCF zctx.subst zctx.metaNames a.ty) a.meta
+  zAnn a = typedAnn a.span (tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just zctx.tyMemo) zctx.newtypesCF zctx.subst zctx.metaNames a.ty) a.meta
 
   isPgFailIdent :: String -> Boolean
   isPgFailIdent name = SCU.take 8 name == "$pgfail_"
@@ -4171,11 +4178,11 @@ zonkExpr zctx = go
     TInstVar ann q@(Qualified Nothing name) _ _ | isPgFailIdent name ->
       Right (Tuple (Var (emptyAnn ann.span) q) cache)
     TInstVar ann q scheme typeArgs ->
-      Right (Tuple (zonkInstVar (Just zctx.tyMemo) zctx.newtypesCF zctx.subst zctx.metaNames ann q scheme typeArgs) cache)
+      Right (Tuple (zonkInstVar (Just zctx.sizeMemo) (Just zctx.tyMemo) zctx.newtypesCF zctx.subst zctx.metaNames ann q scheme typeArgs) cache)
     TDictApp ann inner constraint -> do
       Tuple innerCore cache1 <- go inner cache
       Tuple dictExpr cache2 <- solveConstraintCached ann.span zctx.subst zctx.metaNames zctx.classMap zctx.givens zctx.instances zctx.forbidNames constraint cache1
-      Right (Tuple (App (typedAnn ann.span (tyToCoreFnMemo (Just zctx.tyMemo) zctx.newtypesCF zctx.subst zctx.metaNames ann.ty) (Just IsSyntheticApp)) innerCore dictExpr) cache2)
+      Right (Tuple (App (typedAnn ann.span (tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just zctx.tyMemo) zctx.newtypesCF zctx.subst zctx.metaNames ann.ty) (Just IsSyntheticApp)) innerCore dictExpr) cache2)
     TAbsDicts ann cs inner -> do
       let
         dictPrefix = "$rdict_" <> show (Array.length zctx.givens) <> "_"
@@ -4185,7 +4192,7 @@ zonkExpr zctx = go
             (\i c ->
               let
                 dName = dictPrefix <> show i
-                dTy = CFAdt c.classFqn (map (tyToCoreFnMemo (Just zctx.tyMemo) zctx.newtypesCF zctx.subst zctx.metaNames) c.args)
+                dTy = CFAdt c.classFqn (map (tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just zctx.tyMemo) zctx.newtypesCF zctx.subst zctx.metaNames) c.args)
               in
                 { constraint: c
                 , expr: Var (typedAnn ann.span dTy Nothing) (Qualified Nothing dName)
@@ -4202,7 +4209,7 @@ zonkExpr zctx = go
       let
         nextMemo = if Array.null innerCs then zctx.tyMemo else zctx.newPtrMemo 64
       Tuple innerCore cache1 <- zonkExpr (zctx { subst = stImp.subst, nextMeta = stImp.nextMeta, givens = nextGivens, tyMemo = nextMemo }) inner cache
-      let innerCfTy = tyToCoreFnMemo (Just nextMemo) zctx.newtypesCF stImp.subst zctx.metaNames (flattenTopScheme ann.ty).ty
+      let innerCfTy = tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF stImp.subst zctx.metaNames (flattenTopScheme ann.ty).ty
       Right (Tuple (wrapConstraintLambdasNamed zctx.newtypesCF dictPrefix ann.span resolvedCs innerCfTy innerCore) cache1)
     TLiteral ann lit -> do
       Tuple lit' cache1 <- traverseLitState go lit cache
@@ -4248,8 +4255,8 @@ zonkExpr zctx = go
           if isPgFailIdent ident then
             emptyAnn ann.span
           else case mScheme of
-            Just sc -> typedAnn ann.span (schemeToCoreFnMemo (Just nextMemo) zctx.newtypesCF zctx.subst merged sc) ann.meta
-            Nothing -> typedAnn ann.span (tyToCoreFnMemo (Just nextMemo) zctx.newtypesCF zctx.subst merged ann.ty) ann.meta
+            Just sc -> typedAnn ann.span (schemeToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF zctx.subst merged sc) ann.meta
+            Nothing -> typedAnn ann.span (tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF zctx.subst merged ann.ty) ann.meta
       Tuple e' cache1 <- zonkExpr (zctx { metaNames = merged, tyMemo = nextMemo }) e cache
       Right (Tuple (NonRec bindAnn ident e') cache1)
     TRec bs -> do
@@ -4260,8 +4267,8 @@ zonkExpr zctx = go
             merged = if hasLocal then Map.union b.metaNames zctx.metaNames else zctx.metaNames
             nextMemo = if hasLocal then zctx.newPtrMemo 32 else zctx.tyMemo
             bindAnn = case b.scheme of
-              Just sc -> typedAnn b.ann.span (schemeToCoreFnMemo (Just nextMemo) zctx.newtypesCF zctx.subst merged sc) b.ann.meta
-              Nothing -> typedAnn b.ann.span (tyToCoreFnMemo (Just nextMemo) zctx.newtypesCF zctx.subst merged b.ann.ty) b.ann.meta
+              Just sc -> typedAnn b.ann.span (schemeToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF zctx.subst merged sc) b.ann.meta
+              Nothing -> typedAnn b.ann.span (tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF zctx.subst merged b.ann.ty) b.ann.meta
           Tuple e' c' <- zonkExpr (zctx { metaNames = merged, tyMemo = nextMemo }) b.expr c
           Right (Tuple { ann: bindAnn, ident: b.ident, expr: e' } c')
         )
@@ -4287,20 +4294,20 @@ zonkExpr zctx = go
     TConstructorBinder ann tn cn bs -> ConstructorBinder (zAnn ann) tn cn (map zonkBinder bs)
     TNamedBinder ann ident b -> NamedBinder (zAnn ann) ident (zonkBinder b)
 
-zonkInstVar :: Maybe PtrMemo -> Map String (Array NewtypeCFInfo) -> Subst -> Map Int String -> TAnn -> Qualified String -> Scheme -> Array Ty -> Expr
-zonkInstVar mMemo ntByLast subst metaNames ann q scheme typeArgs =
+zonkInstVar :: Maybe PtrMemo -> Maybe PtrMemo -> Map String (Array NewtypeCFInfo) -> Subst -> Map Int String -> TAnn -> Qualified String -> Scheme -> Array Ty -> Expr
+zonkInstVar mSizeMemo mMemo ntByLast subst metaNames ann q scheme typeArgs =
   let
-    baseType = schemeToCoreFnMemo mMemo ntByLast subst metaNames scheme
+    baseType = schemeToCoreFnMemoWithSize mSizeMemo mMemo ntByLast subst metaNames scheme
     baseVar = Var (typedAnn ann.span baseType ann.meta) q
     pairs = Array.zip scheme.vars typeArgs
     step state (Tuple varName argTy) =
       let
-        appliedArg = applySubst subst argTy
-        cfArg = tyToCoreFnMemo mMemo ntByLast subst metaNames argTy
-        subMap' = Map.insert varName appliedArg state.subMap
+        resolvedArg = derefMeta subst argTy
+        cfArg = tyToCoreFnMemoWithSize mSizeMemo mMemo ntByLast subst metaNames resolvedArg
+        subMap' = Map.insert varName resolvedArg state.subMap
         remVars = Array.drop (state.idx + 1) scheme.vars
         stepTy =
-          schemeToCoreFnMemo mMemo ntByLast subst metaNames
+          schemeToCoreFnMemoWithSize mSizeMemo mMemo ntByLast subst metaNames
             { vars: remVars
             , constraints: map (substRigidConstraint subMap') scheme.constraints
             , ty: substRigid subMap' scheme.ty

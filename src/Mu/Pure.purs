@@ -2,7 +2,11 @@ module Mu.Pure
   ( PtrMemo(..)
   , purePtrMemo
   , ptrMemoApply
+  , StrInterner(..)
+  , pureStrInterner
+  , internStr
   , ChunkList
+  , BufTail
   , ChunkBuf
   , emptyBuf
   , pushBuf
@@ -56,9 +60,27 @@ purePtrMemo = PtrMemo (\f x -> f x)
 ptrMemoApply :: forall a b. PtrMemo -> (a -> b) -> a -> b
 ptrMemoApply (PtrMemo run) f x = run f x
 
+newtype StrInterner = StrInterner (String -> String)
+
+pureStrInterner :: StrInterner
+pureStrInterner = StrInterner identity
+
+internStr :: StrInterner -> String -> String
+internStr (StrInterner f) s = f s
+
 --------------------------------------------------------------------------------
 -- Pure O(1)-amortized chunked array builder
 --------------------------------------------------------------------------------
+
+data BufTail a
+  = BT0
+  | BT1 a
+  | BT2 a a
+  | BT3 a a a
+  | BT4 a a a a
+  | BT5 a a a a a
+  | BT6 a a a a a a
+  | BT7 a a a a a a a
 
 data ChunkList a
   = CLNil
@@ -66,28 +88,83 @@ data ChunkList a
 
 type ChunkBuf a =
   { chunks :: ChunkList a
-  , cur :: Array a
+  , tail :: BufTail a
   , len :: Int
   }
 
 emptyBuf :: forall a. ChunkBuf a
-emptyBuf = { chunks: CLNil, cur: [], len: 0 }
+emptyBuf = { chunks: CLNil, tail: BT0, len: 0 }
 
 pushBuf :: forall a. ChunkBuf a -> a -> ChunkBuf a
-pushBuf b x =
-  if Array.length b.cur >= 64 then
-    { chunks: CLCons b.cur b.chunks, cur: [ x ], len: b.len + 1 }
-  else
-    { chunks: b.chunks, cur: Array.snoc b.cur x, len: b.len + 1 }
+pushBuf b x = case b.tail of
+  BT0 -> { chunks: b.chunks, tail: BT1 x, len: b.len + 1 }
+  BT1 a0 -> { chunks: b.chunks, tail: BT2 a0 x, len: b.len + 1 }
+  BT2 a0 a1 -> { chunks: b.chunks, tail: BT3 a0 a1 x, len: b.len + 1 }
+  BT3 a0 a1 a2 -> { chunks: b.chunks, tail: BT4 a0 a1 a2 x, len: b.len + 1 }
+  BT4 a0 a1 a2 a3 -> { chunks: b.chunks, tail: BT5 a0 a1 a2 a3 x, len: b.len + 1 }
+  BT5 a0 a1 a2 a3 a4 -> { chunks: b.chunks, tail: BT6 a0 a1 a2 a3 a4 x, len: b.len + 1 }
+  BT6 a0 a1 a2 a3 a4 a5 -> { chunks: b.chunks, tail: BT7 a0 a1 a2 a3 a4 a5 x, len: b.len + 1 }
+  BT7 a0 a1 a2 a3 a4 a5 a6 ->
+    { chunks: CLCons [ a0, a1, a2, a3, a4, a5, a6, x ] b.chunks, tail: BT0, len: b.len + 1 }
+
+tailToArray :: forall a. BufTail a -> Array a
+tailToArray = case _ of
+  BT0 -> []
+  BT1 a0 -> [ a0 ]
+  BT2 a0 a1 -> [ a0, a1 ]
+  BT3 a0 a1 a2 -> [ a0, a1, a2 ]
+  BT4 a0 a1 a2 a3 -> [ a0, a1, a2, a3 ]
+  BT5 a0 a1 a2 a3 a4 -> [ a0, a1, a2, a3, a4 ]
+  BT6 a0 a1 a2 a3 a4 a5 -> [ a0, a1, a2, a3, a4, a5 ]
+  BT7 a0 a1 a2 a3 a4 a5 a6 -> [ a0, a1, a2, a3, a4, a5, a6 ]
 
 finishBuf :: forall a. ChunkBuf a -> Array a
 finishBuf b =
   if b.len == 0 then []
-  else Array.concat (revChunks (CLCons b.cur b.chunks) [])
+  else case b.chunks of
+    CLNil -> tailToArray b.tail
+    _ ->
+      let
+        withTail = case b.tail of
+          BT0 -> b.chunks
+          _ -> CLCons (tailToArray b.tail) b.chunks
+      in
+        flattenCL (revCL withTail CLNil)
   where
-  revChunks cs out = case cs of
-    CLNil -> out
-    CLCons c rest -> revChunks rest (Array.cons c out)
+  revCL cs acc = case cs of
+    CLNil -> acc
+    CLCons c rest -> revCL rest (CLCons c acc)
+
+  flattenCL cs = case cs of
+    CLNil -> []
+    CLCons a CLNil -> a
+    CLCons a (CLCons b1 CLNil) -> a <> b1
+    CLCons a (CLCons b1 (CLCons c CLNil)) -> Array.concat [ a, b1, c ]
+    CLCons a (CLCons b1 (CLCons c (CLCons d CLNil))) -> Array.concat [ a, b1, c, d ]
+    CLCons a (CLCons b1 (CLCons c (CLCons d (CLCons e CLNil)))) -> Array.concat [ a, b1, c, d, e ]
+    CLCons a (CLCons b1 (CLCons c (CLCons d (CLCons e (CLCons f CLNil))))) -> Array.concat [ a, b1, c, d, e, f ]
+    CLCons a (CLCons b1 (CLCons c (CLCons d (CLCons e (CLCons f (CLCons g CLNil)))))) -> Array.concat [ a, b1, c, d, e, f, g ]
+    CLCons a (CLCons b1 (CLCons c (CLCons d (CLCons e (CLCons f (CLCons g (CLCons h CLNil))))))) -> Array.concat [ a, b1, c, d, e, f, g, h ]
+    _ -> flattenCL (revCL (group8 cs CLNil) CLNil)
+
+  group8 cs acc = case cs of
+    CLNil -> acc
+    CLCons a (CLCons b1 (CLCons c (CLCons d (CLCons e (CLCons f (CLCons g (CLCons h rest))))))) ->
+      group8 rest (CLCons (Array.concat [ a, b1, c, d, e, f, g, h ]) acc)
+    CLCons a (CLCons b1 (CLCons c (CLCons d (CLCons e (CLCons f (CLCons g CLNil)))))) ->
+      CLCons (Array.concat [ a, b1, c, d, e, f, g ]) acc
+    CLCons a (CLCons b1 (CLCons c (CLCons d (CLCons e (CLCons f CLNil))))) ->
+      CLCons (Array.concat [ a, b1, c, d, e, f ]) acc
+    CLCons a (CLCons b1 (CLCons c (CLCons d (CLCons e CLNil)))) ->
+      CLCons (Array.concat [ a, b1, c, d, e ]) acc
+    CLCons a (CLCons b1 (CLCons c (CLCons d CLNil))) ->
+      CLCons (Array.concat [ a, b1, c, d ]) acc
+    CLCons a (CLCons b1 (CLCons c CLNil)) ->
+      CLCons (Array.concat [ a, b1, c ]) acc
+    CLCons a (CLCons b1 CLNil) ->
+      CLCons (a <> b1) acc
+    CLCons a CLNil ->
+      CLCons a acc
 
 --------------------------------------------------------------------------------
 -- DAG Plan & Overridable Algorithmic Performance Hooks
@@ -106,6 +183,7 @@ type CodePointSource =
 
 type MuPerfOps =
   { newPtrMemo :: Int -> PtrMemo
+  , newStrInterner :: Int -> StrInterner
   , joinStrings :: String -> Array String -> String
   , joinInts :: String -> Array Int -> String
   , escapeJsonString :: String -> String
@@ -128,6 +206,7 @@ type MuPerfOps =
 purePerfOps :: MuPerfOps
 purePerfOps =
   { newPtrMemo: \_ -> purePtrMemo
+  , newStrInterner: \_ -> pureStrInterner
   , joinStrings
   , joinInts
   , escapeJsonString

@@ -956,74 +956,115 @@ func TopoSort(names []string, depOffsets []int64, depFlat []string) []int64 {
 	return order
 }
 
-func ExpandGlobs(patterns []string) []string {
-	seen := make(map[string]struct{}, len(patterns)*4)
-	out := make([]string, 0, len(patterns)*4)
-	add := func(p string) {
-		if _, ok := seen[p]; !ok {
-			seen[p] = struct{}{}
-			out = append(out, p)
-		}
+func expandOneGlob(pat string) []string {
+	if !strings.ContainsAny(pat, "*?[") {
+		return []string{pat}
 	}
-	for _, pat := range patterns {
-		if !strings.ContainsAny(pat, "*?[") {
-			if info, err := os.Stat(pat); err == nil && !info.IsDir() {
-				add(pat)
-			} else if !strings.HasSuffix(pat, ".purs") {
-				add(pat)
-			} else {
-				add(pat)
-			}
-			continue
+	if idx := strings.Index(pat, "**"); idx >= 0 {
+		prefix := strings.TrimSuffix(pat[:idx], "/")
+		if prefix == "" {
+			prefix = "."
 		}
-		if idx := strings.Index(pat, "**"); idx >= 0 {
-			prefix := strings.TrimSuffix(pat[:idx], "/")
-			if prefix == "" {
-				prefix = "."
+		suffix := strings.TrimPrefix(pat[idx+2:], "/")
+		walkRoot := prefix
+		if fi, lerr := os.Lstat(prefix); lerr == nil && (fi.Mode()&os.ModeSymlink) != 0 {
+			if resolved, rerr := filepath.EvalSymlinks(prefix); rerr == nil {
+				walkRoot = resolved
 			}
-			suffix := strings.TrimPrefix(pat[idx+2:], "/")
-			walkRoot := prefix
-			if fi, lerr := os.Lstat(prefix); lerr == nil && (fi.Mode()&os.ModeSymlink) != 0 {
-				if resolved, rerr := filepath.EvalSymlinks(prefix); rerr == nil {
-					walkRoot = resolved
+		}
+		hasSlash := strings.Contains(suffix, "/")
+		extSuffix := ""
+		if !hasSlash && strings.HasPrefix(suffix, "*.") && !strings.ContainsAny(suffix[2:], "*?[") {
+			extSuffix = suffix[1:]
+		}
+		var matched []string
+		_ = filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			relPath := path
+			if walkRoot != prefix {
+				if rel, rerr := filepath.Rel(walkRoot, path); rerr == nil {
+					relPath = filepath.Join(prefix, rel)
 				}
 			}
-			var matched []string
-			_ = filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, err error) error {
-				if err != nil || d.IsDir() {
-					return nil
-				}
-				relPath := path
-				if walkRoot != prefix {
-					if rel, rerr := filepath.Rel(walkRoot, path); rerr == nil {
-						relPath = filepath.Join(prefix, rel)
-					}
-				}
-				if suffix == "" {
-					matched = append(matched, relPath)
-					return nil
-				}
-				target := d.Name()
-				if strings.Contains(suffix, "/") {
-					if rel, rerr := filepath.Rel(prefix, relPath); rerr == nil {
-						target = filepath.ToSlash(rel)
-					}
-				}
-				if ok, _ := filepath.Match(suffix, target); ok {
+			if suffix == "" {
+				matched = append(matched, relPath)
+				return nil
+			}
+			if extSuffix != "" {
+				if strings.HasSuffix(d.Name(), extSuffix) {
 					matched = append(matched, relPath)
 				}
 				return nil
-			})
-			sort.Strings(matched)
-			for _, m := range matched {
-				add(m)
 			}
-			continue
+			target := d.Name()
+			if hasSlash {
+				if rel, rerr := filepath.Rel(prefix, relPath); rerr == nil {
+					target = filepath.ToSlash(rel)
+				}
+			}
+			if ok, _ := filepath.Match(suffix, target); ok {
+				matched = append(matched, relPath)
+			}
+			return nil
+		})
+		sort.Strings(matched)
+		return matched
+	}
+	if matches, err := filepath.Glob(pat); err == nil {
+		sort.Strings(matches)
+		return matches
+	}
+	return nil
+}
+
+func ExpandGlobs(patterns []string) []string {
+	n := len(patterns)
+	if n == 0 {
+		return []string{}
+	}
+	perPat := make([][]string, n)
+	if n <= 2 {
+		for i, pat := range patterns {
+			perPat[i] = expandOneGlob(pat)
 		}
-		if matches, err := filepath.Glob(pat); err == nil {
-			sort.Strings(matches)
-			for _, m := range matches {
-				add(m)
+	} else {
+		workers := runtime.GOMAXPROCS(0) * 2
+		if workers > 16 {
+			workers = 16
+		}
+		if workers > n {
+			workers = n
+		}
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(next.Add(1) - 1)
+					if i >= n {
+						return
+					}
+					perPat[i] = expandOneGlob(patterns[i])
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	total := 0
+	for _, ms := range perPat {
+		total += len(ms)
+	}
+	seen := make(map[string]struct{}, total)
+	out := make([]string, 0, total)
+	for _, ms := range perPat {
+		for _, m := range ms {
+			if _, ok := seen[m]; !ok {
+				seen[m] = struct{}{}
+				out = append(out, m)
 			}
 		}
 	}
@@ -1327,6 +1368,27 @@ func PtrMemoApply(m *PtrMemo, f gopurs_runtime.Value, v gopurs_runtime.Value) go
 	res := gopurs_runtime.Apply(f, v)
 	m.byPtr[p] = res
 	return res
+}
+
+type StrInterner struct {
+	byStr map[string]string
+}
+
+func NewStrInterner(capHint int64) *StrInterner {
+	c := int(capHint)
+	if c < 16 {
+		c = 16
+	}
+	return &StrInterner{byStr: make(map[string]string, c)}
+}
+
+func StrIntern(m *StrInterner, s string) string {
+	if id, ok := m.byStr[s]; ok {
+		return id
+	}
+	id := "#" + strconv.Itoa(len(m.byStr))
+	m.byStr[s] = id
+	return id
 }
 
 type StrBuf struct {

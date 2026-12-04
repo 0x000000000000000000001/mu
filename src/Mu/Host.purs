@@ -20,7 +20,7 @@ import Data.Set as Set
 import Data.String.CodeUnits as SCU
 import Effect (Effect)
 import Mu.CoreFn.Types (Module)
-import Mu.Pure (CodePointSource, DagPlan, MuPerfOps, PtrMemo(..), purePerfOps, purePtrMemo, ptrMemoApply, runDagPure) as ReExport
+import Mu.Pure (CodePointSource, DagPlan, MuPerfOps, PtrMemo(..), StrInterner(..), internStr, purePerfOps, purePtrMemo, pureStrInterner, ptrMemoApply, runDagPure) as ReExport
 import Mu.Pure (MuPerfOps, emptyBuf, finishBuf, joinStrings, purePerfOps, pushBuf, runDagPure, splitLines)
 
 type ReadResult =

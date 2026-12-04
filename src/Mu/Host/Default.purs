@@ -24,6 +24,7 @@ import Mu.Api
   , MuHost
   , MuPerfOps
   , PtrMemo(..)
+  , StrInterner(..)
   , compileFilesStreamingWithHost
   , compileFilesWithHost
   , compileModulesFromCacheWithHost
@@ -42,6 +43,9 @@ defaultPerfOps =
   { newPtrMemo: \capHint ->
       let m = Host.newPtrMemo capHint
       in PtrMemo (\f x -> Host.ptrMemoApply m f x)
+  , newStrInterner: \capHint ->
+      let m = Host.newStrInterner capHint
+      in StrInterner (\s -> Host.strIntern m s)
   , joinStrings: \sep xs -> Host.joinStrings sep xs
   , joinInts: \sep xs -> Host.joinInts sep xs
   , escapeJsonString: \s -> Host.escapeJsonString s
