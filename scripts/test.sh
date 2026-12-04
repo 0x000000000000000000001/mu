@@ -252,6 +252,31 @@ expect_reject "non-assoc-op" "ambiguous/non-associative operator precedence" \
 expect_reject "unknown-op" "unknown operator" \
   $'module Bad where\nx = 1 +++ 2'
 
+expect_reject "non-exhaustive-adt" "PartialCase" \
+  $'module Bad where\ndata Color = Red | Green | Blue\nf c = case c of\n  Red -> 1\n  Green -> 2'
+
+expect_reject "non-exhaustive-bool" "PartialCase" \
+  $'module Bad where\nf b = case b of\n  true -> 1'
+
+# Partial constraint allows partial pattern matching, and redundant branch emits RedundantPattern warning in --json-errors
+cat << 'EOF' > "$TMP/ExhWarn.purs"
+module ExhWarn where
+data Color = Red | Green
+fPartial :: Partial => Color -> Int
+fPartial Red = 1
+fRedundant :: Color -> Int
+fRedundant c = case c of
+  Red -> 1
+  Green -> 2
+  _ -> 3
+EOF
+json_warn_out="$("$MU_BIN" purs compile "$TMP/ExhWarn.purs" -o "$TMP/exh-warn-out" --json-errors 2>&1)"
+if echo "$json_warn_out" | grep -q '"errorCode":"RedundantPattern"' && echo "$json_warn_out" | grep -q '"errors":\[\]'; then
+  ok "exhaustivity: Partial accepted + RedundantPattern emitted in --json-errors"
+else
+  ko "exhaustivity warning/Partial check failed: $json_warn_out"
+fi
+
 # Cyclic module import test
 printf "module CycA where\nimport CycB\na = 1\n" > "$TMP/CycA.purs"
 printf "module CycB where\nimport CycA\nb = 2\n" > "$TMP/CycB.purs"
@@ -334,6 +359,18 @@ def has_type_app(node):
         return any(has_type_app(v) for v in node)
     return False
 assert has_type_app(user["decls"]), "missing TypeApp in User decls"
+
+# bindingUsage & variableUse (M8.1 CoreFn Usage parity)
+def has_key(node, target):
+    if isinstance(node, dict):
+        if target in node:
+            return True
+        return any(has_key(v, target) for v in node.values())
+    if isinstance(node, list):
+        return any(has_key(v, target) for v in node)
+    return False
+assert has_key(base["decls"], "bindingUsage"), "missing bindingUsage in Base decls"
+assert has_key(base["decls"], "variableUse"), "missing variableUse in Base decls"
 PY
 then
   ok "tcorefn JSON schema v1/v2/v3 (typeTable, dataDecls, classDecls, TypeApp, ConstrainedType, ordered Row, foreignAnnotations)"
@@ -432,6 +469,215 @@ if [[ "$api_out" == "$expected_api" && "$json_count" == "0" ]]; then
   ok "Mu.Api in-memory + streaming levels + zero corefn.json on disk + warm cache reuse"
 else
   ko "Mu.Api consumer failed: out='$api_out' json_count=$json_count"
+fi
+
+echo "=== 6. M8.2 Exhaustivity, RedundantPattern & Multi-clause Pattern Guards ==="
+mkdir -p "$TMP/exhaustivity/src"
+cat << 'EOF' > "$TMP/exhaustivity/src/PartialBad.purs"
+module PartialBad where
+data Color = Red | Green | Blue
+toNum :: Color -> Int
+toNum Red = 1
+toNum Green = 2
+EOF
+partial_json="$("$MU_BIN" compile --json-errors "$TMP/exhaustivity/src/PartialBad.purs" -o "$TMP/exhaustivity/out-bad" 2>&1 || true)"
+if python3 - "$partial_json" <<'PY'
+import json, sys
+doc = json.loads(sys.argv[1])
+errs = doc.get("errors", [])
+assert len(errs) >= 1, f"expected >=1 error, got {doc}"
+assert any(e.get("errorCode") == "PartialCase" and "Blue" in e.get("message", "") for e in errs), f"unexpected errors: {errs}"
+PY
+then
+  ok "M8.2 PartialCase detected with missing constructor & --json-errors"
+else
+  ko "M8.2 PartialCase detection failed: $partial_json"
+fi
+
+cat << 'EOF' > "$TMP/exhaustivity/src/RedundantWarn.purs"
+module RedundantWarn where
+data Color = Red | Green
+toNum :: Color -> Int
+toNum Red = 1
+toNum Green = 2
+toNum _ = 3
+EOF
+red_json="$("$MU_BIN" compile --json-errors "$TMP/exhaustivity/src/RedundantWarn.purs" -o "$TMP/exhaustivity/out-warn" 2>/dev/null)"
+if python3 - "$red_json" <<'PY'
+import json, sys
+doc = json.loads(sys.argv[1])
+assert doc.get("errors") == [], f"expected 0 errors, got {doc}"
+warns = doc.get("warnings", [])
+assert any(w.get("errorCode") == "RedundantPattern" for w in warns), f"expected RedundantPattern warning, got {warns}"
+PY
+then
+  ok "M8.2 RedundantPattern warning emitted cleanly"
+else
+  ko "M8.2 RedundantPattern warning failed: $red_json"
+fi
+
+cat << 'EOF' > "$TMP/exhaustivity/src/GuardsMain.purs"
+module Main where
+import Prelude
+import Data.Maybe (Maybe(..))
+import Effect (Effect)
+import Mu.FFI.Host as Host
+
+data Item = Pair Int (Maybe Int) | Single Int
+
+-- Multi-clause with fallible pattern guard falling through to clause 2, plus single-clause `otherwise`
+extract :: Item -> Int
+extract (Pair a mb) | Just b <- mb, b > 10 = a + b
+extract (Pair a _) = a
+extract (Single n)
+  | n > 0 = n * 2
+  | otherwise = 0
+
+main :: Effect Unit
+main = do
+  Host.printLine
+    ( show (extract (Pair 3 (Just 20)))
+      <> "," <> show (extract (Pair 3 (Just 5)))
+      <> "," <> show (extract (Pair 3 Nothing))
+      <> "," <> show (extract (Single 4))
+      <> "," <> show (extract (Single (0 - 1)))
+    )
+EOF
+G_SRCS=()
+while IFS= read -r f; do
+  G_SRCS+=("$f")
+done < <(find "$ROOT/bootstrap/lib" -name '*.purs' | sort)
+G_SRCS+=("$ROOT/src/Mu/FFI/Host.purs" "$TMP/exhaustivity/src/GuardsMain.purs")
+(cd "$TMP/exhaustivity" && "$MU_BIN" compile "${G_SRCS[@]}" -o output >/dev/null 2>&1)
+(cd "$TMP/exhaustivity" && "$GOPURS_BIN" --dev --main Main >/dev/null 2>&1)
+(cd "$TMP/exhaustivity/output" && GOWORK=off GOPROXY=off GOTOOLCHAIN=local go build -o "$TMP/exhaustivity/app" ./main)
+g_out="$("$TMP/exhaustivity/app")"
+if [[ "$g_out" == "23,3,3,8,0" ]]; then
+  ok "M8.2 multi-clause pattern-guard fallthrough + otherwise runtime & exhaustivity ($g_out)"
+else
+  ko "M8.2 pattern-guard runtime failed: got '$g_out', expected '23,3,3,8,0'"
+fi
+
+echo "=== 7. M8.3 Structured Diagnostics, Essential Warnings & --censor-codes ==="
+mkdir -p "$TMP/m83/src"
+cat << 'EOF' > "$TMP/m83/src/DepA.purs"
+module DepA (Foo(..), helperA, unusedVal) where
+data Foo = MkFoo Int | MkBar Int
+helperA :: Int -> Int
+helperA x = x
+unusedVal :: Int
+unusedVal = 0
+EOF
+cat << 'EOF' > "$TMP/m83/src/DepB.purs"
+module DepB (valB) where
+valB :: Int
+valB = 1
+EOF
+cat << 'EOF' > "$TMP/m83/src/WarnAll.purs"
+module WarnAll where
+import DepA (Foo(MkFoo, MkBar), helperA, unusedVal)
+import DepB as B
+import DepB
+import DepB
+
+wildFn :: _ -> Int
+wildFn x = helperA x
+
+shadowAndUnused :: Int -> Int
+shadowAndUnused x =
+  let
+    dead = 99
+    f x = case MkFoo x of
+      MkFoo n -> n
+      MkBar n -> n
+  in f x
+EOF
+m83_json="$("$MU_BIN" compile --json-errors "$TMP/m83/src/DepA.purs" "$TMP/m83/src/DepB.purs" "$TMP/m83/src/WarnAll.purs" -o "$TMP/m83/out-warn" 2>/dev/null)"
+if python3 - "$m83_json" <<'PY'
+import json, sys
+doc = json.loads(sys.argv[1])
+assert doc.get("errors") == [], f"expected 0 errors, got {doc}"
+codes = {w["errorCode"] for w in doc.get("warnings", [])}
+expected = {
+    "UnusedImport",
+    "UnusedExplicitImport",
+    "DuplicateImport",
+    "ShadowedName",
+    "UnusedName",
+    "WildcardInferredType",
+}
+missing = expected - codes
+assert not missing, f"missing warning codes: {missing} (got {codes})"
+for w in doc["warnings"]:
+    assert w.get("position") is not None and w["position"]["startLine"] > 0, f"missing position in {w}"
+    assert w.get("moduleName") == "WarnAll", f"unexpected moduleName in {w}"
+PY
+then
+  ok "M8.3 warnings emitted with exact spans (UnusedImport, UnusedExplicitImport, DuplicateImport, ShadowedName, UnusedName, WildcardInferredType)"
+else
+  ko "M8.3 warnings check failed: $m83_json"
+fi
+
+# UnusedDctorExplicitImport (type Foo used, MkFoo used, MkBar unused)
+cat << 'EOF' > "$TMP/m83/src/DctorWarn.purs"
+module DctorWarn where
+import DepA (Foo(MkFoo, MkBar))
+mk :: Int -> Foo
+mk n = MkFoo n
+EOF
+dctor_json="$("$MU_BIN" compile --json-errors "$TMP/m83/src/DepA.purs" "$TMP/m83/src/DctorWarn.purs" -o "$TMP/m83/out-dctor" 2>/dev/null)"
+if python3 - "$dctor_json" <<'PY'
+import json, sys
+doc = json.loads(sys.argv[1])
+codes = [w["errorCode"] for w in doc.get("warnings", [])]
+assert "UnusedDctorExplicitImport" in codes, f"expected UnusedDctorExplicitImport, got {codes}"
+PY
+then
+  ok "M8.3 UnusedDctorExplicitImport emitted cleanly"
+else
+  ko "M8.3 UnusedDctorExplicitImport failed: $dctor_json"
+fi
+
+# --censor-codes filters out censored warnings & --strict fails on uncensored warnings
+censored_json="$("$MU_BIN" compile --json-errors --censor-codes=UnusedDctorExplicitImport "$TMP/m83/src/DepA.purs" "$TMP/m83/src/DctorWarn.purs" -o "$TMP/m83/out-censor" 2>/dev/null)"
+if python3 - "$censored_json" <<'PY'
+import json, sys
+doc = json.loads(sys.argv[1])
+assert doc["warnings"] == [] and doc["errors"] == [], f"expected empty warnings/errors, got {doc}"
+PY
+then
+  ok "M8.3 --censor-codes filters warnings cleanly"
+else
+  ko "M8.3 --censor-codes failed: $censored_json"
+fi
+
+if "$MU_BIN" compile --json-errors --strict "$TMP/m83/src/DepA.purs" "$TMP/m83/src/DctorWarn.purs" -o "$TMP/m83/out-strict" >/dev/null 2>&1; then
+  ko "M8.3 --strict unexpectedly succeeded with warnings"
+else
+  ok "M8.3 --strict rejects uncensored warnings"
+fi
+
+# Structured error code & position for type error in --json-errors
+cat << 'EOF' > "$TMP/m83/src/TypeBad.purs"
+module TypeBad where
+x :: Int
+x = "oops"
+EOF
+type_json="$("$MU_BIN" compile --json-errors "$TMP/m83/src/TypeBad.purs" -o "$TMP/m83/out-typebad" 2>/dev/null || true)"
+if python3 - "$type_json" <<'PY'
+import json, sys
+doc = json.loads(sys.argv[1])
+errs = doc.get("errors", [])
+assert len(errs) == 1, f"expected 1 error, got {doc}"
+e = errs[0]
+assert e["errorCode"] == "TypesDoNotUnify", f"expected TypesDoNotUnify, got {e}"
+assert e["moduleName"] == "TypeBad", f"expected TypeBad, got {e}"
+assert e["position"] is not None and e["position"]["startLine"] == 3, f"expected line 3, got {e}"
+PY
+then
+  ok "M8.3 structured TypesDoNotUnify JSON error with exact line/col & moduleName"
+else
+  ko "M8.3 structured type error check failed: $type_json"
 fi
 
 echo "=== Summary: $pass passed, $fail failed ==="

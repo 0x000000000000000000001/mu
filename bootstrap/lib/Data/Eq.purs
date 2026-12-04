@@ -6,7 +6,7 @@ module Data.Eq
   , (/=)
   ) where
 
-import Data.HeytingAlgebra (not, (&&))
+import Data.HeytingAlgebra (not)
 import Data.Ordering (Ordering(..))
 import Data.PrimArray as PA
 import Data.Semiring ((+))

@@ -7,14 +7,25 @@ import Prelude
 import Data.Array as Array
 import Data.Either (Either(..))
 import Data.Maybe (Maybe(..))
+import Data.Set (Set)
+import Data.Set as Set
 import Data.String.CodeUnits as SCU
 import Effect (Effect)
-import Mu.Api (Diagnostic, compileFiles, defaultCompileOptions, version)
+import Mu.Api (Diagnostic, compileFiles, defaultCompileOptions, diagnosticsToPursJson, formatDiagnosticText, version)
 import Mu.FFI.Host as Host
+
+type CompileCfg =
+  { files :: Array String
+  , outputDir :: String
+  , jsonErrors :: Boolean
+  , quiet :: Boolean
+  , censorCodes :: Set String
+  , strictWarnings :: Boolean
+  }
 
 data CliCommand
   = CmdVersion Boolean
-  | CmdCompile { files :: Array String, outputDir :: String, jsonErrors :: Boolean, quiet :: Boolean }
+  | CmdCompile CompileCfg
 
 main :: Effect Unit
 main = do
@@ -49,7 +60,7 @@ parseArgs args = case Array.uncons args of
             Just { head: "compile", tail } -> tail
             _ -> args
         in
-          parseCompileArgs false rest [] Nothing false
+          parseCompileArgs false rest [] Nothing false Set.empty false
 
 parsePursArgs :: Array String -> Either String CliCommand
 parsePursArgs args = case args of
@@ -61,52 +72,93 @@ parsePursArgs args = case args of
         Just { head: "compile", tail } -> tail
         _ -> args
     in
-      parseCompileArgs true rest [] Nothing false
+      parseCompileArgs true rest [] Nothing false Set.empty false
 
-parseCompileArgs :: Boolean -> Array String -> Array String -> Maybe String -> Boolean -> Either String CliCommand
-parseCompileArgs pursCompat remaining files mOut jsonErrors = case Array.uncons remaining of
+parseCompileArgs
+  :: Boolean
+  -> Array String
+  -> Array String
+  -> Maybe String
+  -> Boolean
+  -> Set String
+  -> Boolean
+  -> Either String CliCommand
+parseCompileArgs pursCompat remaining files mOut jsonErrors censorCodes strictWarnings = case Array.uncons remaining of
   Nothing ->
     case mOut of
       Just outDir ->
         if Array.null files then Left "mu: no input files specified"
-        else Right (CmdCompile { files, outputDir: outDir, jsonErrors, quiet: pursCompat })
+        else Right (CmdCompile { files, outputDir: outDir, jsonErrors, quiet: pursCompat || jsonErrors, censorCodes, strictWarnings })
       Nothing ->
         if pursCompat then
           if Array.null files then Left "mu: no input files specified"
-          else Right (CmdCompile { files, outputDir: "output", jsonErrors, quiet: true })
+          else Right (CmdCompile { files, outputDir: "output", jsonErrors, quiet: true, censorCodes, strictWarnings })
         else
           -- Backwards-compatible positional form: `mu <input.purs> <output-dir>`
           case files of
             [ singleFile, outDir ] ->
-              Right (CmdCompile { files: [ singleFile ], outputDir: outDir, jsonErrors, quiet: false })
+              Right (CmdCompile { files: [ singleFile ], outputDir: outDir, jsonErrors, quiet: jsonErrors, censorCodes, strictWarnings })
             _ ->
               Left "mu: missing output directory (pass `-o <output-dir>` or `<input.purs> <output-dir>`)"
   Just { head: flag, tail } | flag == "-o" || flag == "--output" ->
     case Array.uncons tail of
       Nothing -> Left ("mu: missing argument after " <> flag)
       Just { head: outDir, tail: tail2 } ->
-        parseCompileArgs pursCompat tail2 files (Just outDir) jsonErrors
-  Just { head: flag, tail } | flag == "-g" || flag == "--codegen" || flag == "--censor-codes" || flag == "--strict-censor-codes" ->
+        parseCompileArgs pursCompat tail2 files (Just outDir) jsonErrors censorCodes strictWarnings
+  Just { head: flag, tail } | flag == "-g" || flag == "--codegen" ->
     case Array.uncons tail of
       Nothing -> Left ("mu: missing argument after " <> flag)
       Just { head: _, tail: tail2 } ->
-        parseCompileArgs pursCompat tail2 files mOut jsonErrors
+        parseCompileArgs pursCompat tail2 files mOut jsonErrors censorCodes strictWarnings
+  Just { head: flag, tail } | flag == "--censor-codes" || flag == "--strict-censor-codes" ->
+    case Array.uncons tail of
+      Nothing -> Left ("mu: missing argument after " <> flag)
+      Just { head: codesArg, tail: tail2 } ->
+        let
+          censorCodes' = addCsvCodes codesArg censorCodes
+        in
+          parseCompileArgs pursCompat tail2 files mOut jsonErrors censorCodes' strictWarnings
   Just { head: flag, tail } | flag == "--json-errors" ->
-    parseCompileArgs pursCompat tail files mOut true
+    parseCompileArgs pursCompat tail files mOut true censorCodes strictWarnings
+  Just { head: flag, tail } | flag == "--strict" ->
+    parseCompileArgs pursCompat tail files mOut jsonErrors censorCodes true
   Just { head: flag, tail }
     | flag == "--verbose-errors"
     || flag == "--comments"
     || flag == "--source-maps"
     || flag == "--no-prefix"
     || flag == "--stash"
+    || flag == "--censor-lib"
+    || flag == "--censor-stats"
     || flag == "-v" ->
-    parseCompileArgs pursCompat tail files mOut jsonErrors
+    parseCompileArgs pursCompat tail files mOut jsonErrors censorCodes strictWarnings
   Just { head: arg, tail } ->
     case stripPrefix "--output=" arg of
-      Just outDir -> parseCompileArgs pursCompat tail files (Just outDir) jsonErrors
+      Just outDir -> parseCompileArgs pursCompat tail files (Just outDir) jsonErrors censorCodes strictWarnings
       Nothing -> case stripPrefix "--codegen=" arg of
-        Just _ -> parseCompileArgs pursCompat tail files mOut jsonErrors
-        Nothing -> parseCompileArgs pursCompat tail (Array.snoc files arg) mOut jsonErrors
+        Just _ -> parseCompileArgs pursCompat tail files mOut jsonErrors censorCodes strictWarnings
+        Nothing -> case stripPrefix "--censor-codes=" arg of
+          Just codesArg -> parseCompileArgs pursCompat tail files mOut jsonErrors (addCsvCodes codesArg censorCodes) strictWarnings
+          Nothing -> case stripPrefix "--strict-censor-codes=" arg of
+            Just codesArg -> parseCompileArgs pursCompat tail files mOut jsonErrors (addCsvCodes codesArg censorCodes) strictWarnings
+            Nothing -> parseCompileArgs pursCompat tail (Array.snoc files arg) mOut jsonErrors censorCodes strictWarnings
+
+addCsvCodes :: String -> Set String -> Set String
+addCsvCodes s acc = go 0 0 acc
+  where
+  len = SCU.length s
+  go start i cur =
+    if i >= len then
+      let piece = SCU.slice start len s
+      in if piece == "" then cur else Set.insert piece cur
+    else case SCU.charAt i s of
+      Just ',' ->
+        let
+          piece = SCU.slice start i s
+          cur' = if piece == "" then cur else Set.insert piece cur
+        in
+          go (i + 1) (i + 1) cur'
+      _ -> go start (i + 1) cur
 
 stripPrefix :: String -> String -> Maybe String
 stripPrefix pfx s =
@@ -115,7 +167,7 @@ stripPrefix pfx s =
     if SCU.take plen s == pfx then Just (SCU.drop plen s)
     else Nothing
 
-runCompile :: { files :: Array String, outputDir :: String, jsonErrors :: Boolean, quiet :: Boolean } -> Effect Unit
+runCompile :: CompileCfg -> Effect Unit
 runCompile cfg = do
   let
     opts =
@@ -127,38 +179,27 @@ runCompile cfg = do
   res <- compileFiles opts cfg.files
   case res of
     Left diags ->
-      reportErrors cfg.jsonErrors diags
-    Right _ -> do
-      if cfg.jsonErrors then
-        Host.printLine "{\"warnings\":[],\"errors\":[]}"
-      else
-        pure unit
-      Host.finishProfile
+      reportErrors cfg.jsonErrors [] diags
+    Right r -> do
+      let
+        visibleWarnings =
+          if Set.isEmpty cfg.censorCodes then r.warnings
+          else Array.filter (\w -> not (Set.member w.code cfg.censorCodes)) r.warnings
+      if cfg.strictWarnings && not (Array.null visibleWarnings) then
+        reportErrors cfg.jsonErrors [] visibleWarnings
+      else do
+        if cfg.jsonErrors then
+          Host.printLine (diagnosticsToPursJson visibleWarnings [])
+        else if not cfg.quiet && not (Array.null visibleWarnings) then
+          Host.printErrLine (Host.joinStrings "\n" (map formatDiagnosticText visibleWarnings))
+        else
+          pure unit
+        Host.finishProfile
 
-reportErrors :: Boolean -> Array Diagnostic -> Effect Unit
-reportErrors jsonErrors diags = do
+reportErrors :: Boolean -> Array Diagnostic -> Array Diagnostic -> Effect Unit
+reportErrors jsonErrors warnings diags = do
   if jsonErrors then
-    let
-      items = map diagToJson diags
-    in
-      Host.printLine ("{\"warnings\":[],\"errors\":[" <> Host.joinStrings "," items <> "]}")
+    Host.printLine (diagnosticsToPursJson warnings diags)
   else
-    Host.printErrLine (Host.joinStrings "\n" (map (\d -> d.message) diags))
+    Host.printErrLine (Host.joinStrings "\n" (map formatDiagnosticText diags))
   Host.exitCode 1
-
-diagToJson :: Diagnostic -> String
-diagToJson d =
-  "{\"message\":" <> quoteJson d.message
-    <> ",\"errorCode\":" <> quoteJson d.code
-    <> ",\"errorLink\":\"\""
-    <> ",\"moduleName\":" <> optStrJson d.moduleName
-    <> ",\"filename\":" <> optStrJson d.filename
-    <> ",\"position\":null,\"suggestion\":null,\"allSpans\":[]}"
-
-optStrJson :: Maybe String -> String
-optStrJson m = case m of
-  Nothing -> "null"
-  Just s -> quoteJson s
-
-quoteJson :: String -> String
-quoteJson s = "\"" <> Host.escapeJsonString s <> "\""

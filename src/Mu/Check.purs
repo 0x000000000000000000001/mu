@@ -17,9 +17,12 @@ import Data.Maybe (Maybe(..))
 import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
+import Mu.Check.Exhaustivity (checkModuleExhaustivity)
 import Mu.Check.SCC (SCC(..), computeSCCs, freeVarsExpr)
+import Mu.Check.Warnings (checkModuleWarnings)
 import Mu.CoreFn.Optimize (optimizeCoreFnDecls)
 import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ClassDecl, ConstructorType(..), CoreFnType(..), DataConstructor, DataDecl, Expr(..), Literal(..), Meta(..), Module, ModuleName, Qualified(..), SourceSpan, emptyAnn, typedAnn)
+import Mu.Diagnostic (Diagnostic, diagnosticFromErrorString)
 import Mu.Module.Interface (ClassFunDep, ClassInfo, CtorInfo, InstanceInfo, ModuleInterface, OpInfo, TypeSynInfo, VarBinding)
 import Mu.Syntax.Ast (Associativity, CaseBranch, ClassMemberDecl, ConstraintExpr, DataCtorDecl, Decl(..), ExportItem(..), FunDep, ImportDecl, ImportItem(..), InstanceMethodDecl, LetBinding(..), SurfaceBinder(..), SurfaceExpr(..), SurfaceModule, TypeExpr(..))
 import Mu.Syntax.Desugar (desugarBinder, desugarExpr, desugarLetBinding)
@@ -32,6 +35,7 @@ type CheckOutput =
   , interface :: ModuleInterface
   , localClasses :: Array ClassInfo
   , localInstances :: Array InstanceInfo
+  , warnings :: Array Diagnostic
   }
 
 type GlobalEnv =
@@ -139,12 +143,45 @@ type ZonkCtx =
   , forbidNames :: Set String
   }
 
--- | Full Milestone-2 module checker:
--- | Multi-module imports/exports, operators, record updates, `newtype`, guarded `case`,
--- | `do` notation, type classes (`classDecls`, `ConstrainedType`, dictionary passing),
--- | Hindley-Milner + row polymorphism + TAST v3 `TypeApp`.
-checkModule :: Map ModuleName ModuleInterface -> GlobalEnv -> String -> SurfaceModule -> Either String CheckOutput
-checkModule depIfaces globalEnv modulePath surf = do
+-- | Full module checker returning structured `Diagnostic` errors & warnings
+-- | (typechecking, entailment, TAST v3 `TypeApp`, exhaustivity, and lint warnings).
+checkModule :: Map ModuleName ModuleInterface -> GlobalEnv -> String -> SurfaceModule -> Either (Array Diagnostic) CheckOutput
+checkModule depIfaces globalEnv modulePath surf =
+  case checkModuleCore depIfaces globalEnv modulePath surf of
+    Left errMsg ->
+      Left [ diagnosticFromErrorString (Just (intercalate "." surf.name)) (Just modulePath) errMsg ]
+    Right raw ->
+      let
+        exh = checkModuleExhaustivity surf.name modulePath raw.coreModule.dataDecls raw.localCtorMap depIfaces raw.checkedBinds
+      in
+        if not (Array.null exh.errors) then
+          Left exh.errors
+        else
+          let
+            lintWarns = checkModuleWarnings surf.name modulePath surf raw.coreModule depIfaces
+          in
+            Right
+              { coreModule: raw.coreModule
+              , interface: raw.interface
+              , localClasses: raw.localClasses
+              , localInstances: raw.localInstances
+              , warnings: exh.warnings <> lintWarns
+              }
+
+checkModuleCore
+  :: Map ModuleName ModuleInterface
+  -> GlobalEnv
+  -> String
+  -> SurfaceModule
+  -> Either String
+       { coreModule :: Module
+       , interface :: ModuleInterface
+       , localClasses :: Array ClassInfo
+       , localInstances :: Array InstanceInfo
+       , localCtorMap :: Map String CtorInfo
+       , checkedBinds :: Array Bind
+       }
+checkModuleCore depIfaces globalEnv modulePath surf = do
   -- Pass 0: resolve imports from compiled dependencies (O(1) global classes/instances)
   imported <- resolveImports depIfaces globalEnv surf.imports
 
@@ -493,8 +530,14 @@ checkModule depIfaces globalEnv modulePath surf = do
       , classDecls: coreClassDecls
       , builtWith: "0.15.17"
       }
-
-  Right { coreModule, interface: exported.interface, localClasses: localClassInfos, localInstances }
+  Right
+    { coreModule
+    , interface: exported.interface
+    , localClasses: localClassInfos
+    , localInstances
+    , localCtorMap
+    , checkedBinds: valueBinds <> instBinds
+    }
 
 -- | Import resolution.
 type ImportedEnv =
@@ -1008,7 +1051,7 @@ buildExports modName mExports modImports depIfaces vals ctors types typeCtors sy
 
 extractForeignData :: Decl -> Maybe String
 extractForeignData = case _ of
-  DeclForeignData _ name -> Just name
+  DeclForeignData _ name _ -> Just name
   _ -> Nothing
 
 extractTypeSyn :: Decl -> Maybe { name :: String, vars :: Array String, body :: TypeExpr }

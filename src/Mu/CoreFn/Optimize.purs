@@ -16,6 +16,7 @@ import Data.Set as Set
 import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ConstructorType(..), CoreFnType(..), Expr(..), Literal(..), Meta(..), ModuleName, Qualified(..), emptySpan)
+import Mu.CoreFn.Usage (annotateUsageDecls)
 import Mu.FFI.Host as Host
 
 -- | CoreFn optimization pass matching PureScript's CoreFn.Optimizer + CoreFn.CSE:
@@ -30,8 +31,9 @@ optimizeCoreFnDecls modName decls =
   let
     applied = map optBindApply decls
     inlined = inlineSingleUseDicts modName applied
+    csed = optimizeCSE modName inlined
   in
-    optimizeCSE modName inlined
+    annotateUsageDecls csed
 
 --------------------------------------------------------------------------------
 -- 1. Data.Function.apply / applyFlipped elimination
@@ -355,6 +357,7 @@ generatedAnn e =
     { sourceSpan: emptySpan
     , typ: ann.typ
     , meta: Nothing
+    , usage: Nothing
     }
 
 shouldFloatExpr :: Expr -> Boolean

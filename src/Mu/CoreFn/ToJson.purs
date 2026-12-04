@@ -274,8 +274,36 @@ annToJson tb ann =
     tyStr = case ann.typ of
       Nothing -> "null"
       Just ty -> show (internType tb ty)
+    usageStr = case ann.usage of
+      Nothing -> ""
+      Just u ->
+        let
+          bStr = case u.bindingUsage of
+            Nothing -> ""
+            Just bu ->
+              let
+                muStr = case bu.maxUses of
+                  Nothing -> "null"
+                  Just n -> show n
+                escStr = case bu.hasEscapingUseContext of
+                  Nothing -> "null"
+                  Just true -> "true"
+                  Just false -> "false"
+              in
+                ",\"bindingUsage\":{\"bindingId\":" <> show bu.bindingId
+                  <> ",\"hasEscapingUseContext\":" <> escStr
+                  <> ",\"maxUses\":" <> muStr
+                  <> "}"
+          vStr = case u.variableUse of
+            Nothing -> ""
+            Just vu ->
+              ",\"variableUse\":{\"bindingId\":" <> show vu.bindingId
+                <> ",\"lastLocalUse\":" <> (if vu.lastLocalUse then "true" else "null")
+                <> "}"
+        in
+          bStr <> vStr
   in
-    "{\"meta\":" <> metaStr <> ",\"sourceSpan\":" <> spStr <> ",\"type\":" <> tyStr <> "}"
+    "{\"meta\":" <> metaStr <> ",\"sourceSpan\":" <> spStr <> ",\"type\":" <> tyStr <> usageStr <> "}"
 
 metaToJson :: Meta -> String
 metaToJson = case _ of

@@ -98,7 +98,7 @@ type InstanceMethodDecl =
 
 data Decl
   = DeclForeignImport SourceSpan String TypeExpr
-  | DeclForeignData SourceSpan String
+  | DeclForeignData SourceSpan String TypeExpr
   | DeclKindSig SourceSpan String TypeExpr
   | DeclData SourceSpan String (Array String) (Array DataCtorDecl)
   | DeclNewtype SourceSpan String (Array String) String TypeExpr

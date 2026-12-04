@@ -904,7 +904,7 @@ buildInstanceExpr span inst varMap subDictExprs =
     else
       let
         baseVar = Var (emptyAnn span) (Qualified (Just inst.modName) inst.name)
-        synthEmptyAnn = { sourceSpan: span, typ: Nothing, meta: Just IsSyntheticApp }
+        synthEmptyAnn = { sourceSpan: span, typ: Nothing, meta: Just IsSyntheticApp, usage: Nothing }
         finalAnn = typedAnn span instantiatedHeadCfTy (Just IsSyntheticApp)
         afterDictApps =
           foldl

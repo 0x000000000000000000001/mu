@@ -6,6 +6,9 @@ module Mu.CoreFn.Types
   , CoreFnType(..)
   , ConstructorType(..)
   , Meta(..)
+  , BindingUsage
+  , VariableUse
+  , UsageInfo
   , Ann
   , Literal(..)
   , Expr(..)
@@ -86,10 +89,27 @@ data Meta
 derive instance Eq Meta
 derive instance Ord Meta
 
+type BindingUsage =
+  { bindingId :: Int
+  , maxUses :: Maybe Int
+  , hasEscapingUseContext :: Maybe Boolean
+  }
+
+type VariableUse =
+  { bindingId :: Int
+  , lastLocalUse :: Boolean
+  }
+
+type UsageInfo =
+  { bindingUsage :: Maybe BindingUsage
+  , variableUse :: Maybe VariableUse
+  }
+
 type Ann =
   { sourceSpan :: SourceSpan
   , typ :: Maybe CoreFnType
   , meta :: Maybe Meta
+  , usage :: Maybe UsageInfo
   }
 
 data Literal a
@@ -172,6 +192,7 @@ emptyAnn sourceSpan =
   { sourceSpan
   , typ: Nothing
   , meta: Nothing
+  , usage: Nothing
   }
 
 typedAnn :: SourceSpan -> CoreFnType -> Maybe Meta -> Ann
@@ -179,4 +200,5 @@ typedAnn sourceSpan ty meta =
   { sourceSpan
   , typ: Just ty
   , meta
+  , usage: Nothing
   }

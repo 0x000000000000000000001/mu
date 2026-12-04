@@ -23,6 +23,7 @@ module Data.Array
   , concat
   , mapWithIndex
   , replicate
+  , reverse
   , fromFoldable
   , foldl
   , foldr
@@ -81,6 +82,13 @@ take n xs = PA.slice 0 n xs
 
 slice :: forall a. Int -> Int -> Array a -> Array a
 slice = PA.slice
+
+reverse :: forall a. Array a -> Array a
+reverse xs = go (PA.length xs - 1) []
+  where
+  go i acc =
+    if i < 0 then acc
+    else go (i - 1) (PA.snoc acc (PA.unsafeIndex xs i))
 
 zip :: forall a b. Array a -> Array b -> Array (Tuple a b)
 zip xs ys = zipWith Tuple xs ys

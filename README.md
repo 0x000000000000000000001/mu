@@ -15,7 +15,7 @@
 
 ## Motivation
 
-Keep software as close as possible to **pure mathematical concepts**, decoupled from hardware contingencies (memory management, diverse and future compute architectures, and low-level machine details), and let deterministic compilers handle the translation to specific targets.
+Keep software as close as possible to **pure mathematical concepts**, decoupled from hardware contingencies (memory management, diverse and future compute architectures, and low-level machine details), and let deterministic compilers handle the translation to specific targets. This projects will therefore avoid low-level languages like Rust, C, Zig, etc. (They will preferably be at the center of dedicated and autonomous backends, like [`gopurs`](https://github.com/0x000000000000000000001/gopurs), [`purust`](https://github.com/0x000000000000000000001/purust)....)
 
 This repository is the second step of a two-part question:
 

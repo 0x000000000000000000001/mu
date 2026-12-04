@@ -2,8 +2,6 @@ module Mu.Api
   ( CompileOptions
   , defaultCompileOptions
   , CompileResult
-  , DiagnosticSeverity(..)
-  , Diagnostic
   , mkErrorDiagnostic
   , compileFiles
   , compileFilesStreaming
@@ -19,7 +17,9 @@ import Data.Map (Map)
 import Data.Maybe (Maybe(..))
 import Effect (Effect)
 import Mu.CoreFn.ToJson (moduleToJson) as ReExport
-import Mu.CoreFn.Types (ModuleName, SourceSpan)
+import Mu.CoreFn.Types (ModuleName)
+import Mu.Diagnostic (Diagnostic, DiagnosticSeverity(..), diagnosticsToPursJson, formatDiagnosticText, mkError) as ReExport
+import Mu.Diagnostic (Diagnostic, mkError)
 import Mu.Driver (CompiledModuleMem, SourceInput) as ReExport
 import Mu.Driver (CompiledModuleMem, SourceInput, compileIncrementalWith, compileModulesMem)
 import Mu.FFI.Host as Host
@@ -28,30 +28,8 @@ import Mu.Module.Interface (ModuleInterface)
 version :: String
 version = "0.0.2"
 
-data DiagnosticSeverity
-  = SevError
-  | SevWarning
-
-derive instance Eq DiagnosticSeverity
-
-type Diagnostic =
-  { severity :: DiagnosticSeverity
-  , code :: String
-  , message :: String
-  , moduleName :: Maybe String
-  , filename :: Maybe String
-  , span :: Maybe SourceSpan
-  }
-
 mkErrorDiagnostic :: String -> String -> Diagnostic
-mkErrorDiagnostic code message =
-  { severity: SevError
-  , code
-  , message
-  , moduleName: Nothing
-  , filename: Nothing
-  , span: Nothing
-  }
+mkErrorDiagnostic = mkError
 
 type CompileOptions =
   { outputDir :: String
@@ -108,19 +86,17 @@ compileFilesStreaming opts inputs onLevel = do
       }
   res <- compileIncrementalWith incOpts onLevel paths
   pure case res of
-    Left err -> Left [ mkErrorDiagnostic "MuError" err ]
+    Left diags -> Left diags
     Right r ->
       Right
         { compiled: r.compiled
         , cachedKeys: r.cachedKeys
         , orderedKeys: r.orderedKeys
         , interfaces: r.interfaces
-        , warnings: []
+        , warnings: r.warnings
         }
 
 -- | Pure in-memory multi-module compilation from `(path, source)` pairs (zero disk I/O, zero JSON).
 compileSourcesInMemory :: Array SourceInput -> Either (Array Diagnostic) (Array CompiledModuleMem)
 compileSourcesInMemory inputs =
-  case compileModulesMem false inputs of
-    Left err -> Left [ mkErrorDiagnostic "MuError" err ]
-    Right mods -> Right mods
+  compileModulesMem false inputs

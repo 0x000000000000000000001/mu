@@ -404,7 +404,10 @@ showTy subst ty = go (applySubst subst ty)
     TChar -> "Char"
     TUnit -> "Unit"
     TAny -> "Any"
-    TArray e -> "Array (" <> go e <> ")"
+    TArray e -> "Array " <> goAtom e
+    TAdt [ "Prim", "Symbol", s ] [] -> "\"" <> s <> "\""
+    TAdt [ "Prim", name ] args ->
+      if Array.null args then name else name <> " " <> intercalate " " (map goAtom args)
     TAdt fqn args ->
       let base = intercalate "." fqn
       in if Array.null args then base else base <> " " <> intercalate " " (map goAtom args)
@@ -413,6 +416,8 @@ showTy subst ty = go (applySubst subst ty)
     TFunc a b ->
       let lhs = case a of
             TFunc _ _ -> "(" <> go a <> ")"
+            TForall _ _ -> "(" <> go a <> ")"
+            TConstrained _ _ -> "(" <> go a <> ")"
             _ -> go a
       in lhs <> " -> " <> go b
     TRecord r -> case r of
@@ -428,6 +433,8 @@ showTy subst ty = go (applySubst subst ty)
     TAdt _ args | not (Array.null args) -> "(" <> go t <> ")"
     TApp _ _ -> "(" <> go t <> ")"
     TArray _ -> "(" <> go t <> ")"
+    TRecord (TRow _ _) -> go t
+    TRecord _ -> "(" <> go t <> ")"
     _ -> go t
   showRow = case _ of
     TRow fields mTail ->
@@ -443,5 +450,18 @@ showTy subst ty = go (applySubst subst ty)
 
 showConstraint :: Subst -> TyConstraint -> String
 showConstraint subst c =
-  intercalate "." c.classFqn
-    <> (if Array.null c.args then "" else " " <> intercalate " " (map (showTy subst) c.args))
+  let
+    clsName = case c.classFqn of
+      [ "Prim", name ] -> name
+      _ -> intercalate "." c.classFqn
+    showArg t = case applySubst subst t of
+      TFunc _ _ -> "(" <> showTy subst t <> ")"
+      TForall _ _ -> "(" <> showTy subst t <> ")"
+      TConstrained _ _ -> "(" <> showTy subst t <> ")"
+      TAdt _ args | not (Array.null args) -> "(" <> showTy subst t <> ")"
+      TApp _ _ -> "(" <> showTy subst t <> ")"
+      TArray _ -> "(" <> showTy subst t <> ")"
+      _ -> showTy subst t
+  in
+    clsName
+      <> (if Array.null c.args then "" else " " <> intercalate " " (map showArg c.args))

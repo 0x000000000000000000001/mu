@@ -27,6 +27,7 @@ import Mu.Check.SCC (SCC(..), computeSCCs)
 import Mu.CoreFn.ToJson (moduleToJson)
 import Mu.CoreFn.Types (ModuleName)
 import Mu.CoreFn.Types as CoreFn
+import Mu.Diagnostic (Diagnostic, diagnosticFromErrorString, formatDiagnosticText)
 import Mu.FFI.Host as Host
 import Mu.Module.Externs (ManifestEntry, decodeInterface, decodeLocalInsts, decodeManifest, encodeInterface, encodeLocalInsts, encodeManifest)
 import Mu.Module.Interface (ClassInfo, InstanceInfo, ModuleInterface)
@@ -53,6 +54,7 @@ type CompiledModuleMem =
   , ifaceHash :: String
   , transInstHash :: String
   , json :: Maybe String
+  , warnings :: Array Diagnostic
   }
 
 type IncrementalOptions =
@@ -67,6 +69,7 @@ type IncrementalResult =
   , cachedKeys :: Array String
   , orderedKeys :: Array String
   , interfaces :: Map ModuleName ModuleInterface
+  , warnings :: Array Diagnostic
   }
 
 type ParsedInput =
@@ -85,6 +88,7 @@ type LevelCompiled =
   , interface :: ModuleInterface
   , localClasses :: Array ClassInfo
   , localInstances :: Array InstanceInfo
+  , warnings :: Array Diagnostic
   , ifaceStr :: String
   , ifaceHash :: String
   , hasInsts :: Boolean
@@ -147,6 +151,7 @@ type IncState =
   , recompiled :: ChunkBuf Host.WriteOutputItem
   , compiledMem :: ChunkBuf CompiledModuleMem
   , cachedKeys :: ChunkBuf String
+  , warnings :: ChunkBuf Diagnostic
   , cacheWrites :: ChunkBuf Host.WriteFileItem
   , newManifest :: ChunkBuf ManifestEntry
   , manifestDirty :: Boolean
@@ -155,20 +160,23 @@ type IncState =
 -- | Pure in-memory multi-module compiler (no disk cache, emits corefn JSON strings).
 compileModules :: Array SourceInput -> Either String (Array CompiledModule)
 compileModules inputs =
-  map
-    (map
-      (\m ->
-        { moduleName: m.moduleName
-        , json: case m.json of
-            Just j -> j
-            Nothing -> moduleToJson m.coreModule
-        }
-      )
-    )
-    (compileModulesMem true inputs)
+  case compileModulesMem true inputs of
+    Left diags -> Left (Host.joinStrings "\n" (map formatDiagnosticText diags))
+    Right mods ->
+      Right
+        (map
+          (\m ->
+            { moduleName: m.moduleName
+            , json: case m.json of
+                Just j -> j
+                Nothing -> moduleToJson m.coreModule
+            }
+          )
+          mods
+        )
 
 -- | Pure in-memory multi-module compiler returning full TAST `CoreFn.Module` values.
-compileModulesMem :: Boolean -> Array SourceInput -> Either String (Array CompiledModuleMem)
+compileModulesMem :: Boolean -> Array SourceInput -> Either (Array Diagnostic) (Array CompiledModuleMem)
 compileModulesMem emitJson inputs = do
   parsed <- collectEither (Host.parMap parseOne inputs)
   let
@@ -176,7 +184,7 @@ compileModulesMem emitJson inputs = do
     byKey = foldl (\m p -> Map.insert p.key p m) Map.empty parsed
     depNodes = map (\p -> { name: p.key, deps: p.deps }) parsed
     sccs = computeSCCs depNodes
-  orderedKeys <- flattenAcyclic sccs
+  orderedKeys <- wrapStrErr (flattenAcyclic sccs)
   let
     depMap = foldl (\m p -> Map.insert p.key p.deps m) Map.empty parsed
     levels = groupIntoLevels orderedKeys depMap
@@ -184,8 +192,8 @@ compileModulesMem emitJson inputs = do
     (\acc levelKeys -> case acc of
       Left err -> Left err
       Right st -> do
-        levelInputs <- lookupParsedLevel byKey levelKeys
-        levelRes <- collectEither (Host.parMap (compileOnePure emitJson st.ifaces st.globalEnv) levelInputs)
+        levelInputs <- wrapStrErr (lookupParsedLevel byKey levelKeys)
+        levelRes <- collectLevelErrors (Host.parMap (compileOnePure emitJson st.ifaces st.globalEnv) levelInputs)
         let
           merged =
             foldl
@@ -200,6 +208,7 @@ compileModulesMem emitJson inputs = do
                     , ifaceHash: r.ifaceHash
                     , transInstHash: r.transInstHash
                     , json: r.json
+                    , warnings: r.warnings
                     }
                 in
                   { out: pushBuf s.out mem
@@ -227,7 +236,9 @@ compileIncremental outputDir quiet paths = do
       }
       (\_ -> pure unit)
       paths
-  pure (map (\_ -> unit) res)
+  pure case res of
+    Left diags -> Left (Host.joinStrings "\n" (map formatDiagnosticText diags))
+    Right _ -> Right unit
 
 -- | Configurable incremental + DAG-parallel compiler supporting pure in-memory TAST delivery
 -- | (`emitCoreFnJson: false`) and per-level streaming callbacks (`onLevel`).
@@ -235,7 +246,7 @@ compileIncrementalWith
   :: IncrementalOptions
   -> (Array CompiledModuleMem -> Effect Unit)
   -> Array String
-  -> Effect (Either String IncrementalResult)
+  -> Effect (Either (Array Diagnostic) IncrementalResult)
 compileIncrementalWith opts onLevel paths = do
   let
     outputDir = opts.outputDir
@@ -268,7 +279,7 @@ compileIncrementalWith opts onLevel paths = do
   srcStats <- Host.statFilesPar paths
   case findMissingStat srcStats of
     Just missingPath ->
-      pure (Left ("mu: failed to read " <> missingPath <> ": file not found"))
+      pure (Left [ diagnosticFromErrorString Nothing (Just missingPath) ("mu: failed to read " <> missingPath <> ": file not found") ])
     Nothing -> do
       -- 3. Verify corefn.json exists only when JSON emission is enabled (pack keys already checked in memory)
       let
@@ -326,6 +337,7 @@ compileIncrementalWith opts onLevel paths = do
             , cachedKeys: cleanKeys
             , orderedKeys: cleanKeys
             , interfaces: Map.empty
+            , warnings: []
             }
           )
       else do
@@ -335,7 +347,7 @@ compileIncrementalWith opts onLevel paths = do
           else Host.readTextFilesPar (map (\st -> st.path) toReadStatsArr)
 
         case collectReadErrors readItems of
-          Left err -> pure (Left err)
+          Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
           Right readContents -> do
             let
               statByPath =
@@ -393,7 +405,7 @@ compileIncrementalWith opts onLevel paths = do
                   depNodes = map (\n -> { name: n.modKey, deps: n.deps }) allNodes
                   sccs = computeSCCs depNodes
                 case flattenAcyclic sccs of
-                  Left err -> pure (Left err)
+                  Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
                   Right orderedKeys -> do
                     let
                       levels = groupIntoLevels orderedKeys depMap
@@ -407,6 +419,7 @@ compileIncrementalWith opts onLevel paths = do
                         , recompiled: emptyBuf
                         , compiledMem: emptyBuf
                         , cachedKeys: emptyBuf
+                        , warnings: emptyBuf
                         , cacheWrites: emptyBuf
                         , newManifest: emptyBuf
                         , manifestDirty: not (Array.null readNodes) || Array.length allNodes /= Map.size manifestByPath
@@ -422,7 +435,7 @@ compileIncrementalWith opts onLevel paths = do
                           if not opts.emitCoreFnJson || Array.null recompiledArr then pure { ok: true, error: "" }
                           else Host.writeOutputsPar outputDir opts.quiet recompiledArr
                         if not wrOut.ok then
-                          pure (Left wrOut.error)
+                          pure (Left [ diagnosticFromErrorString Nothing Nothing wrOut.error ])
                         else do
                           wrPack <-
                             if Array.null cacheWritesArr && not isColdManifest then
@@ -430,7 +443,7 @@ compileIncrementalWith opts onLevel paths = do
                             else
                               Host.writePackEntries packPath isColdManifest cacheWritesArr
                           if not wrPack.ok then
-                            pure (Left wrPack.error)
+                            pure (Left [ diagnosticFromErrorString Nothing Nothing wrPack.error ])
                           else do
                             wrManifest <-
                               if finalSt.manifestDirty || not (Array.null cacheWritesArr) then
@@ -442,7 +455,7 @@ compileIncrementalWith opts onLevel paths = do
                               else
                                 pure { ok: true, error: "" }
                             if not wrManifest.ok then
-                              pure (Left wrManifest.error)
+                              pure (Left [ diagnosticFromErrorString Nothing Nothing wrManifest.error ])
                             else
                               pure
                                 (Right
@@ -450,6 +463,7 @@ compileIncrementalWith opts onLevel paths = do
                                   , cachedKeys: finishBuf finalSt.cachedKeys
                                   , orderedKeys
                                   , interfaces: finalSt.loadedIfaces
+                                  , warnings: finishBuf finalSt.warnings
                                   }
                                 )
 
@@ -463,7 +477,7 @@ runLevels
   -> Array (Array String)
   -> Int
   -> IncState
-  -> Effect (Either String IncState)
+  -> Effect (Either (Array Diagnostic) IncState)
 runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
   case Array.index levels idx of
     Nothing -> pure (Right st)
@@ -505,6 +519,7 @@ runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
                 , recompiled: s.recompiled
                 , compiledMem: s.compiledMem
                 , cachedKeys: pushBuf s.cachedKeys c.key
+                , warnings: s.warnings
                 , cacheWrites: s.cacheWrites
                 , newManifest: pushBuf s.newManifest c.entry
                 , manifestDirty: s.manifestDirty
@@ -517,7 +532,7 @@ runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
         -- 1. Flush any pending clean modules' .insts into globalEnv in exact topological order
         eGlobal <- flushPendingInsts packPath instsKey (finishBuf st.pendingCleanInsts) st.globalEnv
         case eGlobal of
-          Left err -> pure (Left err)
+          Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
           Right globalEnv1 -> do
             -- 2. Parse any cascading-dirty modules whose source didn't change (dep interface changed)
             let
@@ -533,7 +548,7 @@ runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
               else do
                 rItems <- Host.readTextFilesPar (map (\d -> d.node.path) needParseDirty)
                 case collectReadErrors rItems of
-                  Left err -> pure (Left err)
+                  Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
                   Right contents ->
                     let
                       parsedArr = Host.parMap (\it -> parseOne { path: it.path, source: it.value }) contents
@@ -573,7 +588,7 @@ runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
                       [ "Data.Generic.Rep", "Data.Ordering", "Data.Eq", "Data.Ord", "Data.HeytingAlgebra", "Data.Functor", "Data.Semigroup", "Data.Monoid", "Control.Apply", "Control.Applicative", "Data.Foldable", "Data.Traversable", "Data.Tuple", "Data.Either" ]
                 eIfaces1 <- loadInterfaces packPath ifaceKey st.curHashes st.loadedIfaces st.loadedIfaceKeys (Array.fromFoldable neededIfaceKeys)
                 case eIfaces1 of
-                  Left err -> pure (Left err)
+                  Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
                   Right { ifaces: loadedIfaces1, keys: loadedIfaceKeys1 } -> do
                     -- 4. Build dirty compile jobs and run them in parallel across all cores
                     let
@@ -582,7 +597,7 @@ runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
                           Just p -> Right { node: d.node, parsed: p, localDeps: d.localDeps }
                           Nothing -> case Map.lookup d.key extraParsedMap of
                             Just p -> Right { node: d.node, parsed: p, localDeps: d.localDeps }
-                            Nothing -> Left ("internal error: missing parsed AST for " <> d.key)
+                            Nothing -> Left [ diagnosticFromErrorString (Just d.key) (Just d.node.path) ("internal error: missing parsed AST for " <> d.key) ]
                     case collectEither (map buildJob dirtyArr) of
                       Left err -> pure (Left err)
                       Right jobs -> do
@@ -647,6 +662,7 @@ runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
                                             , ifaceHash: r.ifaceHash
                                             , transInstHash: r.transInstHash
                                             , json: r.json
+                                            , warnings: r.warnings
                                             }
                                           recomp1 = case r.json of
                                             Just j -> pushBuf s.recompiled { modName: r.modKey, json: j }
@@ -656,6 +672,7 @@ runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
                                           memBuf1 =
                                             if opts.emitCoreFnJson then s.compiledMem
                                             else pushBuf s.compiledMem mem
+                                          warns1 = foldl pushBuf s.warnings r.warnings
                                         in
                                           { st:
                                               { curHashes: Map.insert r.modKey { ifaceHash: r.ifaceHash, transInstHash: r.transInstHash } s.curHashes
@@ -666,6 +683,7 @@ runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
                                               , recompiled: recomp1
                                               , compiledMem: memBuf1
                                               , cachedKeys: s.cachedKeys
+                                              , warnings: warns1
                                               , cacheWrites: cw2
                                               , newManifest: pushBuf s.newManifest entry
                                               , manifestDirty: true
@@ -686,6 +704,7 @@ runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
                                                 , recompiled: s.recompiled
                                                 , compiledMem: s.compiledMem
                                                 , cachedKeys: pushBuf s.cachedKeys c.key
+                                                , warnings: s.warnings
                                                 , cacheWrites: s.cacheWrites
                                                 , newManifest: pushBuf s.newManifest c.entry
                                                 , manifestDirty: s.manifestDirty
@@ -776,7 +795,7 @@ loadInterfaces packPath ifaceKey curHashes ifaces0 keys0 keysToLoad =
               else
                 loadInterfaces packPath ifaceKey curHashes st1.ifaces st1.keys (Array.fromFoldable opTargetKeys)
 
-compileOnePure :: Boolean -> Map ModuleName ModuleInterface -> GlobalEnv -> ParsedInput -> Either String LevelCompiled
+compileOnePure :: Boolean -> Map ModuleName ModuleInterface -> GlobalEnv -> ParsedInput -> Either (Array Diagnostic) LevelCompiled
 compileOnePure emitJson ifaces globalEnv p = do
   res <- checkModule ifaces globalEnv p.path p.surf
   let json = if emitJson then Just (moduleToJson res.coreModule) else Nothing
@@ -789,6 +808,7 @@ compileOnePure emitJson ifaces globalEnv p = do
     , interface: res.interface
     , localClasses: res.localClasses
     , localInstances: res.localInstances
+    , warnings: res.warnings
     , ifaceStr: ""
     , ifaceHash: ""
     , hasInsts: false
@@ -803,7 +823,7 @@ compileOneInc
   -> GlobalEnv
   -> Map String ModHashes
   -> { node :: ModuleNode, parsed :: ParsedInput, localDeps :: Array String }
-  -> Either String LevelCompiled
+  -> Either (Array Diagnostic) LevelCompiled
 compileOneInc emitJson ifaces globalEnv curHashes job = do
   res <- checkModule ifaces globalEnv job.node.path job.parsed.surf
   let
@@ -823,6 +843,7 @@ compileOneInc emitJson ifaces globalEnv curHashes job = do
     , interface: res.interface
     , localClasses: res.localClasses
     , localInstances: res.localInstances
+    , warnings: res.warnings
     , ifaceStr
     , ifaceHash
     , hasInsts
@@ -882,8 +903,19 @@ collectReadErrors items =
     Just bad -> Left ("mu: failed to read " <> bad.path <> ": " <> bad.error)
     Nothing -> Right items
 
-parseOne :: SourceInput -> Either String ParsedInput
-parseOne inp = do
+wrapStrErr :: forall a. Either String a -> Either (Array Diagnostic) a
+wrapStrErr = case _ of
+  Left err -> Left [ diagnosticFromErrorString Nothing Nothing err ]
+  Right x -> Right x
+
+parseOne :: SourceInput -> Either (Array Diagnostic) ParsedInput
+parseOne inp =
+  case parseOneRaw inp of
+    Left err -> Left [ diagnosticFromErrorString Nothing (Just inp.path) err ]
+    Right ok -> Right ok
+
+parseOneRaw :: SourceInput -> Either String ParsedInput
+parseOneRaw inp = do
   tokens <- tokenize inp.path inp.source
   surf <- parseModule tokens
   let deps = Set.fromFoldable (map (\imp -> Host.joinStrings "." imp.moduleName) surf.imports)
@@ -972,14 +1004,14 @@ collectEither xs =
     Left err -> Left err
     Right buf -> Right (finishBuf buf)
 
-collectLevelErrors :: forall a. Array (Either String a) -> Either String (Array a)
+collectLevelErrors :: forall a. Array (Either (Array Diagnostic) a) -> Either (Array Diagnostic) (Array a)
 collectLevelErrors xs =
   let
     res =
       foldl
         (\acc item -> case item of
-          Left err ->
-            if Array.length acc.errs < 15 then acc { errs = Array.snoc acc.errs err }
+          Left errs ->
+            if Array.length acc.errs < 15 then acc { errs = acc.errs <> errs }
             else acc
           Right y -> acc { ok = pushBuf acc.ok y }
         )
@@ -987,4 +1019,4 @@ collectLevelErrors xs =
         xs
   in
     if Array.null res.errs then Right (finishBuf res.ok)
-    else Left (Host.joinStrings "\n" res.errs)
+    else Left res.errs

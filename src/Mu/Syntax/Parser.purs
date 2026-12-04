@@ -189,42 +189,42 @@ pParenCommaList itemP st0 = case peekKind st0 of
       _ -> Left (unexpectedErr st1 "`,` or `)`")
 
 -- | Top-level declarations (start at column 1; continuations have minCol = 2).
-pDecls :: ParseState -> Array Decl -> Either String (Tuple (Array Decl) ParseState)
+pDecls :: ParseState -> Array RawDecl -> Either String (Tuple (Array Decl) ParseState)
 pDecls st acc = case peekKind st of
   TokEOF -> Right (Tuple (mergeValueDecls acc) st)
   TokForeign -> do
     Tuple d st1 <- pForeignDecl st
-    pDecls st1 (Array.snoc acc d)
+    pDecls st1 (Array.snoc acc (RawDecl d))
   TokData -> do
     Tuple d st1 <- pDataDecl st
-    pDecls st1 (Array.snoc acc d)
+    pDecls st1 (Array.snoc acc (RawDecl d))
   TokNewtype -> do
     Tuple d st1 <- pNewtypeDecl st
-    pDecls st1 (Array.snoc acc d)
+    pDecls st1 (Array.snoc acc (RawDecl d))
   TokType -> do
     Tuple d st1 <- pTypeSynonym st
-    pDecls st1 (Array.snoc acc d)
+    pDecls st1 (Array.snoc acc (RawDecl d))
   TokClass -> do
     Tuple d st1 <- pClassDecl st
-    pDecls st1 (Array.snoc acc d)
+    pDecls st1 (Array.snoc acc (RawDecl d))
   TokInstance -> do
     Tuple d st1 <- pInstanceDecl false st
-    pDecls st1 (Array.snoc acc d)
+    pDecls st1 (Array.snoc acc (RawDecl d))
   TokElse -> do
     Tuple d st1 <- pInstanceDecl true (advance st)
-    pDecls st1 (Array.snoc acc d)
+    pDecls st1 (Array.snoc acc (RawDecl d))
   TokDerive -> do
     Tuple d st1 <- pDeriveDecl st
-    pDecls st1 (Array.snoc acc d)
+    pDecls st1 (Array.snoc acc (RawDecl d))
   TokInfix -> do
     Tuple d st1 <- pFixityDecl InfixNone st
-    pDecls st1 (Array.snoc acc d)
+    pDecls st1 (Array.snoc acc (RawDecl d))
   TokInfixl -> do
     Tuple d st1 <- pFixityDecl InfixLeft st
-    pDecls st1 (Array.snoc acc d)
+    pDecls st1 (Array.snoc acc (RawDecl d))
   TokInfixr -> do
     Tuple d st1 <- pFixityDecl InfixRight st
-    pDecls st1 (Array.snoc acc d)
+    pDecls st1 (Array.snoc acc (RawDecl d))
   TokLower _ -> do
     Tuple d st1 <- pValueOrSig st
     pDecls st1 (Array.snoc acc d)
@@ -239,7 +239,7 @@ pForeignDecl st0 = do
       Tuple nameTok st3 <- expectUpper (advance st2)
       Tuple _ st4 <- expect TokDoubleColon st3
       Tuple kindTy st5 <- pType 2 st4
-      Right (Tuple (DeclForeignData (mergeSpan (tokenSpan fTok) (typeSpan kindTy)) nameTok.name) st5)
+      Right (Tuple (DeclForeignData (mergeSpan (tokenSpan fTok) (typeSpan kindTy)) nameTok.name kindTy) st5)
     _ -> do
       Tuple nameTok st3 <- expectLower st2
       Tuple _ st4 <- expect TokDoubleColon st3
@@ -485,7 +485,7 @@ pSingleConstraint minCol st0 = do
       Nothing -> q.span
   Right (Tuple { span: mergeSpan q.span endSp, classMod: q.modName, className: q.name, args } st2)
 
-pInstanceMethods :: Int -> ParseState -> Array InstanceMethodDecl -> Either String (Tuple (Array InstanceMethodDecl) ParseState)
+pInstanceMethods :: Int -> ParseState -> Array RawMethod -> Either String (Tuple (Array InstanceMethodDecl) ParseState)
 pInstanceMethods memCol st acc = case peekToken st of
   Nothing -> Right (Tuple (mergeMethodClauses acc) st)
   Just tok ->
@@ -499,13 +499,13 @@ pInstanceMethods memCol st acc = case peekToken st of
           pInstanceMethods memCol st2 acc
         _ -> do
           Tuple params st2 <- pBinderAtoms (memCol + 1) st1 []
-          Tuple body st4 <- pEqualsOrGuardedRhs (memCol + 1) st2
+          Tuple rhs st4 <- pEqualsOrGuardedRhs (memCol + 1) st2
           Tuple whereBinds st5 <- pOptionalWhere (memCol + 1) st4
           let
             endSp = case Array.last whereBinds of
               Just b -> letBindingSpan b
-              Nothing -> exprSpan body
-            m = { span: mergeSpan nameTok.span endSp, name: nameTok.name, params, body, whereBinds }
+              Nothing -> rhsSpan rhs
+            m = { span: mergeSpan nameTok.span endSp, name: nameTok.name, params, rhs, whereBinds }
           pInstanceMethods memCol st5 (Array.snoc acc m)
 
 -- | `infix[l|r] <prec> [type] [Mod.]target as <op>`
@@ -574,26 +574,71 @@ pLowerNames minCol st acc =
   else
     Right (Tuple acc st)
 
-pValueOrSig :: P Decl
+data ParsedRhs
+  = RhsExpr SurfaceExpr
+  | RhsGuards SourceSpan (Array ParsedGuard)
+
+rhsSpan :: ParsedRhs -> SourceSpan
+rhsSpan = case _ of
+  RhsExpr e -> exprSpan e
+  RhsGuards sp _ -> sp
+
+lowerSingleRhs :: ParsedRhs -> SurfaceExpr
+lowerSingleRhs = case _ of
+  RhsExpr e -> e
+  RhsGuards sp gs ->
+    desugarParsedCase sp [ ExprBool sp true ] [ { span: sp, binders: [ PatWildcard sp ], guards: gs, body: Nothing } ]
+
+data RawDecl
+  = RawDecl Decl
+  | RawValClause
+      { span :: SourceSpan
+      , name :: String
+      , params :: Array SurfaceBinder
+      , rhs :: ParsedRhs
+      , whereBinds :: Array LetBinding
+      }
+
+type RawMethod =
+  { span :: SourceSpan
+  , name :: String
+  , params :: Array SurfaceBinder
+  , rhs :: ParsedRhs
+  , whereBinds :: Array LetBinding
+  }
+
+data RawLocalBind
+  = RawLetBind LetBinding
+  | RawLetVal
+      { span :: SourceSpan
+      , name :: String
+      , params :: Array SurfaceBinder
+      , sig :: Maybe TypeExpr
+      , rhs :: ParsedRhs
+      , whereBinds :: Array LetBinding
+      }
+
+pValueOrSig :: P RawDecl
 pValueOrSig st0 = do
   Tuple nameTok st1 <- expectLower st0
   case peekKind st1 of
     TokDoubleColon -> do
       Tuple _ st2 <- expect TokDoubleColon st1
       Tuple ty st3 <- pType 2 st2
-      Right (Tuple (DeclTypeSig (mergeSpan nameTok.span (typeSpan ty)) nameTok.name ty) st3)
+      Right (Tuple (RawDecl (DeclTypeSig (mergeSpan nameTok.span (typeSpan ty)) nameTok.name ty)) st3)
     _ -> do
       Tuple params st2 <- pBinderAtoms 2 st1 []
-      Tuple body st4 <- pEqualsOrGuardedRhs 2 st2
+      Tuple rhs st4 <- pEqualsOrGuardedRhs 2 st2
       Tuple whereBinds st5 <- pOptionalWhere 2 st4
       let
         endSp = case Array.last whereBinds of
           Just b -> letBindingSpan b
-          Nothing -> exprSpan body
-      Right (Tuple (DeclValue (mergeSpan nameTok.span endSp) nameTok.name params body whereBinds) st5)
+          Nothing -> rhsSpan rhs
+      Right (Tuple (RawValClause { span: mergeSpan nameTok.span endSp, name: nameTok.name, params, rhs, whereBinds }) st5)
 
 -- | Parse either `= expr` or `| guard1 = expr1 | guard2 = expr2 ...` (supporting pattern guards).
-pEqualsOrGuardedRhs :: Int -> P SurfaceExpr
+-- | Keeps guards intact as `ParsedRhs` so multi-clause definitions merge before lowering!
+pEqualsOrGuardedRhs :: Int -> P ParsedRhs
 pEqualsOrGuardedRhs minCol st0 = case peekKind st0 of
   TokPipe -> do
     Tuple gs st1 <- pEqGuards minCol st0 []
@@ -607,11 +652,11 @@ pEqualsOrGuardedRhs minCol st0 = case peekKind st0 of
         Just g -> exprSpan g.body
         Nothing -> startSp
       sp = mergeSpan startSp endSp
-      br = { span: sp, binders: [ PatWildcard sp ], guards: gs, body: Nothing }
-    Right (Tuple (desugarParsedCase sp [ ExprBool sp true ] [ br ]) st1)
+    Right (Tuple (RhsGuards sp gs) st1)
   _ -> do
     Tuple _ st1 <- expect TokEquals st0
-    pExpr minCol st1
+    Tuple e st2 <- pExpr minCol st1
+    Right (Tuple (RhsExpr e) st2)
 
 pEqGuards :: Int -> ParseState -> Array ParsedGuard -> Either String (Tuple (Array ParsedGuard) ParseState)
 pEqGuards minCol st acc =
@@ -643,7 +688,7 @@ pLayoutBindings
   :: Int
   -> Boolean
   -> ParseState
-  -> Array LetBinding
+  -> Array RawLocalBind
   -> Either String (Tuple (Array LetBinding) ParseState)
 pLayoutBindings bindCol stopAtIn st acc =
   case peekToken st of
@@ -663,7 +708,7 @@ pSingleLocalBinding
   :: Int
   -> ParseState
   -> Maybe { name :: String, sig :: TypeExpr }
-  -> Either String (Tuple (Maybe LetBinding) ParseState)
+  -> Either String (Tuple (Maybe RawLocalBind) ParseState)
 pSingleLocalBinding bindCol st0 mPendingSig =
   case peekKind st0 of
     TokLower _ | hasPendingSig mPendingSig || isSimpleValBindAhead st0 -> do
@@ -675,21 +720,22 @@ pSingleLocalBinding bindCol st0 mPendingSig =
           pSingleLocalBinding bindCol st3 (Just { name: nameTok.name, sig: ty })
         _ -> do
           Tuple params st2 <- pBinderAtoms (bindCol + 1) st1 []
-          Tuple rawVal st4 <- pEqualsOrGuardedRhs (bindCol + 1) st2
+          Tuple rhs st4 <- pEqualsOrGuardedRhs (bindCol + 1) st2
           Tuple whereBinds st5 <- pOptionalWhere (bindCol + 1) st4
           let
-            val =
-              if Array.null whereBinds then rawVal
-              else ExprLet (mergeSpan nameTok.span (exprSpan rawVal)) whereBinds rawVal
+            endSp = case Array.last whereBinds of
+              Just b -> letBindingSpan b
+              Nothing -> rhsSpan rhs
             sig = case mPendingSig of
               Just ps | ps.name == nameTok.name -> Just ps.sig
               _ -> Nothing
-            binding = LetVal
-              { span: mergeSpan nameTok.span (exprSpan val)
+            binding = RawLetVal
+              { span: mergeSpan nameTok.span endSp
               , name: nameTok.name
               , params
               , sig
-              , value: val
+              , rhs
+              , whereBinds
               }
           Right (Tuple (Just binding) st5)
     _ -> do
@@ -701,12 +747,12 @@ pSingleLocalBinding bindCol st0 mPendingSig =
         val =
           if Array.null whereBinds then rawVal
           else ExprLet (mergeSpan (binderSpan pat) (exprSpan rawVal)) whereBinds rawVal
-      Right (Tuple (Just (LetPat (mergeSpan (binderSpan pat) (exprSpan val)) pat val)) st4)
+      Right (Tuple (Just (RawLetBind (LetPat (mergeSpan (binderSpan pat) (exprSpan val)) pat val))) st4)
 
 type ClauseItem =
   { span :: SourceSpan
   , params :: Array SurfaceBinder
-  , body :: SurfaceExpr
+  , rhs :: ParsedRhs
   , whereBinds :: Array LetBinding
   }
 
@@ -721,68 +767,68 @@ clausesToMergedBody sp clauses =
     branches = map clauseToBranch clauses
   in
     { params: map (PatVar sp) argNames
-    , body: ExprCase sp scrutinees branches
+    , body: desugarParsedCase sp scrutinees branches
     }
   where
   mkClauseArgNames n = go 0 []
     where
     go i acc = if i >= n then acc else go (i + 1) (Array.snoc acc ("$clause" <> show i))
 
-  clauseToBranch c =
-    case c.body of
-      ExprCase _ [ ExprBool _ true ] [ br ] | not (Array.null br.guards) && isNothingMaybe br.body ->
-        let
-          gs =
-            if Array.null c.whereBinds then br.guards
-            else map (\(Tuple g e) -> Tuple (ExprLet c.span c.whereBinds g) (ExprLet c.span c.whereBinds e)) br.guards
-        in
-          { span: c.span, binders: c.params, guards: gs, body: Nothing }
-      _ ->
-        let
-          fullBody =
-            if Array.null c.whereBinds then c.body
-            else ExprLet c.span c.whereBinds c.body
-        in
-          { span: c.span, binders: c.params, guards: [], body: Just fullBody }
+  wrapWhere :: SourceSpan -> Array LetBinding -> SurfaceExpr -> SurfaceExpr
+  wrapWhere csp ws e =
+    if Array.null ws then e
+    else ExprLet csp ws e
 
-  isNothingMaybe :: forall a. Maybe a -> Boolean
-  isNothingMaybe = case _ of
-    Nothing -> true
-    Just _ -> false
+  wrapGuardCond :: SourceSpan -> Array LetBinding -> ParsedGuardCond -> ParsedGuardCond
+  wrapGuardCond csp ws = case _ of
+    PGuardExpr e -> PGuardExpr (wrapWhere csp ws e)
+    PGuardPat p e -> PGuardPat p (wrapWhere csp ws e)
 
-mergeValueDecls :: Array Decl -> Array Decl
+  wrapGuard :: SourceSpan -> Array LetBinding -> ParsedGuard -> ParsedGuard
+  wrapGuard csp ws g =
+    if Array.null ws then g
+    else { conds: map (wrapGuardCond csp ws) g.conds, body: wrapWhere csp ws g.body }
+
+  clauseToBranch :: ClauseItem -> ParsedCaseBranch
+  clauseToBranch c = case c.rhs of
+    RhsExpr e ->
+      { span: c.span, binders: c.params, guards: [], body: Just (wrapWhere c.span c.whereBinds e) }
+    RhsGuards _ gs ->
+      { span: c.span, binders: c.params, guards: map (wrapGuard c.span c.whereBinds) gs, body: Nothing }
+
+mergeValueDecls :: Array RawDecl -> Array Decl
 mergeValueDecls decls = go 0 []
   where
   len = Array.length decls
   go i acc =
     if i >= len then acc
     else case Array.index decls i of
-      Just (DeclValue sp name params body whereBinds) ->
+      Just (RawValClause c) ->
         let
-          Tuple group nextI = collectSame name (i + 1) [ { span: sp, params, body, whereBinds } ]
+          Tuple group nextI = collectSame c.name (i + 1) [ { span: c.span, params: c.params, rhs: c.rhs, whereBinds: c.whereBinds } ]
         in
           if Array.length group == 1 then
-            go nextI (Array.snoc acc (DeclValue sp name params body whereBinds))
+            go nextI (Array.snoc acc (DeclValue c.span c.name c.params (lowerSingleRhs c.rhs) c.whereBinds))
           else
             let
               endSp = case Array.last group of
                 Just lastC -> lastC.span
-                Nothing -> sp
-              mergedSp = mergeSpan sp endSp
+                Nothing -> c.span
+              mergedSp = mergeSpan c.span endSp
               merged = clausesToMergedBody mergedSp group
             in
-              go nextI (Array.snoc acc (DeclValue mergedSp name merged.params merged.body []))
-      Just other -> go (i + 1) (Array.snoc acc other)
+              go nextI (Array.snoc acc (DeclValue mergedSp c.name merged.params merged.body []))
+      Just (RawDecl other) -> go (i + 1) (Array.snoc acc other)
       Nothing -> acc
 
   collectSame name j acc =
     if j >= len then Tuple acc j
     else case Array.index decls j of
-      Just (DeclValue sp n ps b ws) | n == name ->
-        collectSame name (j + 1) (Array.snoc acc { span: sp, params: ps, body: b, whereBinds: ws })
+      Just (RawValClause c) | c.name == name ->
+        collectSame name (j + 1) (Array.snoc acc { span: c.span, params: c.params, rhs: c.rhs, whereBinds: c.whereBinds })
       _ -> Tuple acc j
 
-mergeMethodClauses :: Array InstanceMethodDecl -> Array InstanceMethodDecl
+mergeMethodClauses :: Array RawMethod -> Array InstanceMethodDecl
 mergeMethodClauses methods = go 0 []
   where
   len = Array.length methods
@@ -791,10 +837,10 @@ mergeMethodClauses methods = go 0 []
     else case Array.index methods i of
       Just m ->
         let
-          Tuple group nextI = collectSame m.name (i + 1) [ { span: m.span, params: m.params, body: m.body, whereBinds: m.whereBinds } ]
+          Tuple group nextI = collectSame m.name (i + 1) [ { span: m.span, params: m.params, rhs: m.rhs, whereBinds: m.whereBinds } ]
         in
           if Array.length group == 1 then
-            go nextI (Array.snoc acc m)
+            go nextI (Array.snoc acc { span: m.span, name: m.name, params: m.params, body: lowerSingleRhs m.rhs, whereBinds: m.whereBinds })
           else
             let
               endSp = case Array.last group of
@@ -810,22 +856,28 @@ mergeMethodClauses methods = go 0 []
     if j >= len then Tuple acc j
     else case Array.index methods j of
       Just m | m.name == name ->
-        collectSame name (j + 1) (Array.snoc acc { span: m.span, params: m.params, body: m.body, whereBinds: m.whereBinds })
+        collectSame name (j + 1) (Array.snoc acc { span: m.span, params: m.params, rhs: m.rhs, whereBinds: m.whereBinds })
       _ -> Tuple acc j
 
-mergeLetBindings :: Array LetBinding -> Array LetBinding
+mergeLetBindings :: Array RawLocalBind -> Array LetBinding
 mergeLetBindings binds = go 0 []
   where
   len = Array.length binds
   go i acc =
     if i >= len then acc
     else case Array.index binds i of
-      Just (LetVal lv) ->
+      Just (RawLetVal lv) ->
         let
-          Tuple group nextI = collectSame lv.name (i + 1) [ { span: lv.span, params: lv.params, body: lv.value, whereBinds: [] } ]
+          Tuple group nextI = collectSame lv.name (i + 1) [ { span: lv.span, params: lv.params, rhs: lv.rhs, whereBinds: lv.whereBinds } ]
         in
           if Array.length group == 1 then
-            go nextI (Array.snoc acc (LetVal lv))
+            let
+              rawBody = lowerSingleRhs lv.rhs
+              val =
+                if Array.null lv.whereBinds then rawBody
+                else ExprLet lv.span lv.whereBinds rawBody
+            in
+              go nextI (Array.snoc acc (LetVal { span: lv.span, name: lv.name, params: lv.params, sig: lv.sig, value: val }))
           else
             let
               endSp = case Array.last group of
@@ -835,14 +887,14 @@ mergeLetBindings binds = go 0 []
               merged = clausesToMergedBody mergedSp group
             in
               go nextI (Array.snoc acc (LetVal { span: mergedSp, name: lv.name, params: merged.params, sig: lv.sig, value: merged.body }))
-      Just other -> go (i + 1) (Array.snoc acc other)
+      Just (RawLetBind other) -> go (i + 1) (Array.snoc acc other)
       Nothing -> acc
 
   collectSame name j acc =
     if j >= len then Tuple acc j
     else case Array.index binds j of
-      Just (LetVal lv) | lv.name == name ->
-        collectSame name (j + 1) (Array.snoc acc { span: lv.span, params: lv.params, body: lv.value, whereBinds: [] })
+      Just (RawLetVal lv) | lv.name == name ->
+        collectSame name (j + 1) (Array.snoc acc { span: lv.span, params: lv.params, rhs: lv.rhs, whereBinds: lv.whereBinds })
       _ -> Tuple acc j
 
 hasPendingSig :: forall a. Maybe a -> Boolean
@@ -1595,10 +1647,12 @@ tryGuardPat minCol st0 = do
 
 -- | Lower parsed case branches into `SurfaceExpr`:
 -- | - Simple boolean guards stay as `CaseBranch` (fast path).
--- | - Pattern guards / comma-separated guards desugar into nested `case` with a shared fallback thunk.
+-- | - Pattern guards / comma-separated guards that end with an always-true guard (`otherwise`/`true`)
+-- |   lower in place without introducing a fallback thunk.
+-- | - Fallible pattern guards desugar into nested `case` with a shared fallback thunk into tail branches.
 desugarParsedCase :: SourceSpan -> Array SurfaceExpr -> Array ParsedCaseBranch -> SurfaceExpr
 desugarParsedCase sp scs branches =
-  if not (Array.any branchNeedsDesugar branches) then
+  if not (Array.any branchNeedsSplit branches) then
     ExprCase sp scs (map toSimpleBranch branches)
   else
     let
@@ -1620,24 +1674,50 @@ desugarParsedCase sp scs branches =
       if Array.null bindSc.binds then lowered
       else ExprLet sp bindSc.binds lowered
   where
-  branchNeedsDesugar br =
+  isAlwaysTrueSurfaceExpr :: SurfaceExpr -> Boolean
+  isAlwaysTrueSurfaceExpr = case _ of
+    ExprBool _ true -> true
+    ExprVar _ Nothing "otherwise" -> true
+    ExprVar _ (Just [ "Data", "Boolean" ]) "otherwise" -> true
+    ExprVar _ (Just [ "Prelude" ]) "otherwise" -> true
+    _ -> false
+
+  guardsAlwaysSucceed :: Array ParsedGuard -> Boolean
+  guardsAlwaysSucceed = Array.any (\g -> case g.conds of
+    [ PGuardExpr e ] -> isAlwaysTrueSurfaceExpr e
+    _ -> false
+  )
+
+  branchHasPatternGuard :: ParsedCaseBranch -> Boolean
+  branchHasPatternGuard br =
     Array.any (\g -> case g.conds of
       [ PGuardExpr _ ] -> false
       _ -> true
     ) br.guards
 
+  branchNeedsSplit :: ParsedCaseBranch -> Boolean
+  branchNeedsSplit br =
+    branchHasPatternGuard br && not (guardsAlwaysSucceed br.guards)
+
   toSimpleBranch br =
-    { span: br.span
-    , binders: br.binders
-    , guards:
-        map
-          (\g -> case g.conds of
-            [ PGuardExpr c ] -> Tuple c g.body
-            _ -> Tuple (ExprBool br.span true) g.body
-          )
-          br.guards
-    , body: br.body
-    }
+    if branchHasPatternGuard br then
+      { span: br.span
+      , binders: br.binders
+      , guards: []
+      , body: Just (lowerGuards br.span br.guards Nothing)
+      }
+    else
+      { span: br.span
+      , binders: br.binders
+      , guards:
+          map
+            (\g -> case g.conds of
+              [ PGuardExpr c ] -> Tuple c g.body
+              _ -> Tuple (ExprBool br.span true) g.body
+            )
+            br.guards
+      , body: br.body
+      }
 
   lowerBranches :: Int -> Array SurfaceExpr -> Array ParsedCaseBranch -> SurfaceExpr
   lowerBranches failIdx scVars rem =
@@ -1676,7 +1756,7 @@ desugarParsedCase sp scs branches =
   splitAtComplex xs acc = case Array.uncons xs of
     Nothing -> Tuple acc []
     Just { head: b, tail } ->
-      if branchNeedsDesugar b then Tuple acc xs
+      if branchNeedsSplit b then Tuple acc xs
       else splitAtComplex tail (Array.snoc acc b)
 
   lowerGuards :: SourceSpan -> Array ParsedGuard -> Maybe SurfaceExpr -> SurfaceExpr
@@ -1704,8 +1784,13 @@ desugarParsedCase sp scs branches =
       in
         case c of
           PGuardExpr condE ->
-            ExprCase brSp [ condE ]
-              (Array.cons { span: brSp, binders: [ PatBool brSp true ], guards: [], body: Just inner } failBranches)
+            case mFail of
+              Nothing ->
+                ExprCase brSp [ ExprBool brSp true ]
+                  [ { span: brSp, binders: [ PatWildcard brSp ], guards: [ Tuple condE inner ], body: Nothing } ]
+              Just _ ->
+                ExprCase brSp [ condE ]
+                  (Array.cons { span: brSp, binders: [ PatBool brSp true ], guards: [], body: Just inner } failBranches)
           PGuardPat pat rhs ->
             ExprCase brSp [ rhs ]
               (Array.cons { span: brSp, binders: [ pat ], guards: [], body: Just inner } failBranches)
