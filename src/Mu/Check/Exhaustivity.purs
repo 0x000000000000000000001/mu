@@ -17,7 +17,7 @@ import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ConstructorType(..), CoreFnType(..), DataDecl, Expr(..), Literal(..), ModuleName, Qualified(..), SourceSpan)
 import Mu.Diagnostic (Diagnostic, mkErrorAt, mkWarningAt)
-import Mu.FFI.Host as Host
+import Mu.Pure as Pure
 import Mu.Module.Interface (CtorInfo, ModuleInterface)
 
 type ExhaustivityResult =
@@ -46,18 +46,81 @@ data Pat
 checkModuleExhaustivity
   :: ModuleName
   -> String
+  -> Array ModuleName
   -> Array DataDecl
   -> Map String CtorInfo
   -> Map ModuleName ModuleInterface
   -> Array Bind
   -> ExhaustivityResult
-checkModuleExhaustivity modName filePath localDataDecls localCtors ifaces decls =
+checkModuleExhaustivity modName filePath importedMods localDataDecls localCtors ifaces decls =
   let
-    modKey = Host.joinStrings "." modName
-    ctorEnv = buildCtorEnv modName localDataDecls localCtors ifaces
-    ctx = { modKey, filePath, ctorEnv }
+    scan = scanDeclsForCases decls
   in
-    foldl (checkBind ctx false) { errors: [], warnings: [] } decls
+    if not scan.hasCase then
+      { errors: [], warnings: [] }
+    else
+      let
+        modKey = Pure.joinStrings "." modName
+        neededMods =
+          foldl (\s mn -> Set.insert mn s) scan.ctorMods importedMods
+        relevantIfaces =
+          Array.mapMaybe (\mn -> Map.lookup mn ifaces) (Array.fromFoldable neededMods)
+        ctorEnv = buildCtorEnv modName localDataDecls localCtors relevantIfaces
+        ctx = { modKey, filePath, ctorEnv }
+      in
+        foldl (checkBind ctx false) { errors: [], warnings: [] } decls
+
+scanDeclsForCases :: Array Bind -> { hasCase :: Boolean, ctorMods :: Set.Set ModuleName }
+scanDeclsForCases = foldl scanBind { hasCase: false, ctorMods: Set.empty }
+  where
+  scanBind acc = case _ of
+    NonRec _ _ e -> scanExpr acc e
+    Rec bs -> foldl (\a b -> scanExpr a b.expr) acc bs
+
+  scanExpr acc = case _ of
+    Case _ scs alts ->
+      let
+        acc1 = foldl scanExpr (acc { hasCase = true }) scs
+      in
+        foldl scanAlt acc1 alts
+    Abs _ _ b -> scanExpr acc b
+    App _ f x -> scanExpr (scanExpr acc f) x
+    TypeApp _ e _ -> scanExpr acc e
+    Accessor _ _ e -> scanExpr acc e
+    ObjectUpdate _ e _ upds ->
+      foldl (\a (Tuple _ v) -> scanExpr a v) (scanExpr acc e) upds
+    Let _ bs b -> scanExpr (foldl scanBind acc bs) b
+    Literal _ lit -> case lit of
+      ArrayLiteral xs -> foldl scanExpr acc xs
+      ObjectLiteral kvs -> foldl (\a (Tuple _ v) -> scanExpr a v) acc kvs
+      _ -> acc
+    _ -> acc
+
+  scanAlt acc (CaseAlternative bs res) =
+    let
+      acc1 = foldl scanBinder acc bs
+    in
+      case res of
+        Right e -> scanExpr acc1 e
+        Left gs -> foldl (\a (Tuple g e) -> scanExpr (scanExpr a g) e) acc1 gs
+
+  scanBinder acc = case _ of
+    ConstructorBinder _ (Qualified mTn _) (Qualified mCn _) bs ->
+      let
+        s1 = case mTn of
+          Just mn -> Set.insert mn acc.ctorMods
+          Nothing -> acc.ctorMods
+        s2 = case mCn of
+          Just mn -> Set.insert mn s1
+          Nothing -> s1
+      in
+        foldl scanBinder (acc { ctorMods = s2 }) bs
+    NamedBinder _ _ b -> scanBinder acc b
+    LiteralBinder _ lit -> case lit of
+      ArrayLiteral xs -> foldl scanBinder acc xs
+      ObjectLiteral kvs -> foldl (\a (Tuple _ v) -> scanBinder a v) acc kvs
+      _ -> acc
+    _ -> acc
 
 type CheckCtx =
   { modKey :: String
@@ -65,15 +128,15 @@ type CheckCtx =
   , ctorEnv :: CtorEnv
   }
 
-buildCtorEnv :: ModuleName -> Array DataDecl -> Map String CtorInfo -> Map ModuleName ModuleInterface -> CtorEnv
-buildCtorEnv modName localDataDecls localCtors ifaces =
+buildCtorEnv :: ModuleName -> Array DataDecl -> Map String CtorInfo -> Array ModuleInterface -> CtorEnv
+buildCtorEnv modName localDataDecls localCtors relevantIfaces =
   let
-    modKey = Host.joinStrings "." modName
+    modKey = Pure.joinStrings "." modName
     -- 1. Imported module interfaces (authoritative `typeCtors` + `ctors`, plus single-ctor ProductType/newtypes)
     env0 =
       foldl
         (\acc iface ->
-          let imKey = Host.joinStrings "." iface.moduleName
+          let imKey = Pure.joinStrings "." iface.moduleName
           in
             foldl
               (\a ci ->
@@ -91,13 +154,13 @@ buildCtorEnv modName localDataDecls localCtors ifaces =
               (Array.fromFoldable (Map.values iface.ctors))
         )
         Map.empty
-        (Array.fromFoldable (Map.values ifaces))
+        relevantIfaces
 
     env1 =
       foldl
         (\acc iface ->
           let
-            imKey = Host.joinStrings "." iface.moduleName
+            imKey = Pure.joinStrings "." iface.moduleName
             -- Group ctors by their defining type key
             byType =
               foldl
@@ -123,9 +186,9 @@ buildCtorEnv modName localDataDecls localCtors ifaces =
                   Nothing -> a
                   Just fqn ->
                     let
-                      tk = Host.joinStrings "." fqn
+                      tk = Pure.joinStrings "." fqn
                       ownerMod = Array.slice 0 (Array.length fqn - 1) fqn
-                      ownerKey = Host.joinStrings "." ownerMod
+                      ownerKey = Pure.joinStrings "." ownerMod
                     in
                       -- Only insert full signature when all listed constructors are known (or 0-ctor Void)
                       if Array.null ctorNames then
@@ -158,7 +221,7 @@ buildCtorEnv modName localDataDecls localCtors ifaces =
               (Map.toUnfoldable iface.typeCtors :: Array (Tuple String (Array String)))
         )
         env0
-        (Array.fromFoldable (Map.values ifaces))
+        relevantIfaces
 
     -- 2. Local newtypes / ProductType ctors (newtypes are omitted from coreDataDecls)
     env2 =
@@ -203,7 +266,7 @@ buildCtorEnv modName localDataDecls localCtors ifaces =
 qualKey :: String -> Qualified String -> String
 qualKey fallbackMod (Qualified mMod ident) = case mMod of
   Nothing -> if fallbackMod == "" then ident else fallbackMod <> "." <> ident
-  Just mn -> Host.joinStrings "." mn <> "." <> ident
+  Just mn -> Pure.joinStrings "." mn <> "." <> ident
 
 qualIdent :: Qualified String -> String
 qualIdent (Qualified _ ident) = ident
@@ -507,7 +570,7 @@ checkCaseRows ctx hasPartial caseAnn scrs rows acc0 =
         Nothing -> acc1
         Just witness ->
           let
-            patStr = Host.joinStrings " " (map formatPat witness)
+            patStr = Pure.joinStrings " " (map formatPat witness)
             msg =
               "A case expression could not be determined to cover all inputs.\n"
                 <> "The following additional cases are required to cover all inputs:\n\n  "
@@ -529,7 +592,7 @@ simplifyBinder modKey = case _ of
     IntLiteral n -> PLit ("int:" <> show n) (show n)
     NumberLiteral x -> PLit ("num:" <> show x) (show x)
     CharLiteral c -> PLit ("char:" <> show (Char.toCharCode c)) ("'" <> show (Char.toCharCode c) <> "'")
-    StringLiteral s -> PLit ("str:" <> s) ("\"" <> Host.escapeJsonString s <> "\"")
+    StringLiteral s -> PLit ("str:" <> s) ("\"" <> Pure.escapeJsonString s <> "\"")
     ArrayLiteral bs -> PArr (map (simplifyBinder modKey) bs)
     ObjectLiteral fs -> PRec (map (\(Tuple k b) -> Tuple k (simplifyBinder modKey b)) fs)
 
@@ -576,7 +639,7 @@ classifyCol ctorEnv matrix mScrTy =
         case mScrTy of
           Just CFBoolean -> CKBool
           Just (CFAdt fqn _) ->
-            let tk = Host.joinStrings "." fqn
+            let tk = Pure.joinStrings "." fqn
             in case Map.lookup tk ctorEnv of
               Just sigs -> CKCtor tk sigs
               Nothing -> CKOpen
@@ -743,7 +806,7 @@ anyUninhabited ctorEnv =
   Array.any
     (\mTy -> case mTy of
       Just (CFAdt fqn _) ->
-        case Map.lookup (Host.joinStrings "." fqn) ctorEnv of
+        case Map.lookup (Pure.joinStrings "." fqn) ctorEnv of
           Just sigs -> Array.null sigs
           Nothing -> false
       _ -> false
@@ -865,8 +928,8 @@ formatPat = case _ of
   PLit _ disp -> disp
   PCtor _ _ disp args ->
     if Array.null args then disp
-    else "(" <> disp <> " " <> Host.joinStrings " " (map formatPat args) <> ")"
+    else "(" <> disp <> " " <> Pure.joinStrings " " (map formatPat args) <> ")"
   PArr elems ->
-    "[" <> Host.joinStrings ", " (map formatPat elems) <> "]"
+    "[" <> Pure.joinStrings ", " (map formatPat elems) <> "]"
   PRec fs ->
-    "{ " <> Host.joinStrings ", " (map (\(Tuple k p) -> k <> ": " <> formatPat p) fs) <> " }"
+    "{ " <> Pure.joinStrings ", " (map (\(Tuple k p) -> k <> ": " <> formatPat p) fs) <> " }"

@@ -18,3 +18,7 @@ func FromStringImpl(s string) ParseIntResult {
 	}
 	return ParseIntResult{Ok: true, Value: v}
 }
+
+func ToNumber(n int64) float64 {
+	return float64(n)
+}

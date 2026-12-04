@@ -3,6 +3,7 @@ module Data.Int
   , hexadecimal
   , toStringAs
   , fromString
+  , toNumber
   ) where
 
 import Data.Maybe (Maybe(..))
@@ -14,6 +15,7 @@ hexadecimal = Radix 16
 
 foreign import toStringAsImpl :: Int -> Int -> String
 foreign import fromStringImpl :: String -> { ok :: Boolean, value :: Int }
+foreign import toNumber :: Int -> Number
 
 toStringAs :: Radix -> Int -> String
 toStringAs (Radix r) n = toStringAsImpl r n

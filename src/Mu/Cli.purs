@@ -11,8 +11,9 @@ import Data.Set (Set)
 import Data.Set as Set
 import Data.String.CodeUnits as SCU
 import Effect (Effect)
-import Mu.Api (Diagnostic, compileFiles, defaultCompileOptions, diagnosticsToPursJson, formatDiagnosticText, version)
+import Mu.Api (Diagnostic, defaultCompileOptions, diagnosticsToPursJson, formatDiagnosticText, version)
 import Mu.FFI.Host as Host
+import Mu.Host.Default (compileFiles)
 
 type CompileCfg =
   { files :: Array String

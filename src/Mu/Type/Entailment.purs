@@ -5,6 +5,7 @@ module Mu.Type.Entailment
   , BindChunks
   , DictCache
   , emptyDictCache
+  , emptyDictCacheWith
   , finishDictCache
   , indexInstances
   , prependInstances
@@ -26,10 +27,11 @@ import Data.Set (Set)
 import Data.Set as Set
 import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
-import Mu.CoreFn.Types (Bind(..), Binder(..), CaseAlternative(..), ConstructorType(..), CoreFnType(..), Expr(..), Literal(..), Meta(..), ModuleName, Qualified(..), SourceSpan, emptyAnn, typedAnn)
-import Mu.FFI.Host as Host
+import Mu.CoreFn.Types (Bind(..), Binder(..), CaseAlternative(..), ConstructorType(..), CoreFnType(..), Expr(..), Literal(..), Meta(..), ModuleName, NewtypeCFInfo, Qualified(..), SourceSpan, emptyAnn, typedAnn)
+import Mu.Pure (MuPerfOps, PtrMemo, emptyBuf, finishBuf, ptrMemoApply, purePerfOps, pushBuf)
+import Mu.Pure as Pure
 import Mu.Module.Interface (ClassInfo, InstanceInfo)
-import Mu.Type.Types (TyConstraint, Subst, Ty(..), applySubst, emptySubst, freeMetas, mkAdtApp, showConstraint, substRigid, substRigidConstraint, tyToCoreFn)
+import Mu.Type.Types (TyConstraint, Subst, Ty(..), applySubst, emptySubst, hasFreeMeta, hasOuterFreeMeta, mkAdtApp, showConstraint, substRigid, substRigidConstraint, tyToCoreFnMemo, tyToCoreFnWith)
 import Mu.Type.Unify (UnifyState, emptyUnifyState, freshMeta, unify)
 
 type GivenDict =
@@ -43,15 +45,26 @@ data BindChunks
 
 type DictCache =
   { modName :: ModuleName
+  , newtypes :: Map String (Array NewtypeCFInfo)
+  , perf :: MuPerfOps
+  , tyMemo :: PtrMemo
+  , keyMemo :: PtrMemo
   , byKey :: Map String { ident :: String, cfTy :: CoreFnType }
   , chunks :: BindChunks
   , cur :: Array Bind
   , nextId :: Int
   }
 
-emptyDictCache :: ModuleName -> DictCache
-emptyDictCache modName =
+emptyDictCache :: ModuleName -> Map String (Array NewtypeCFInfo) -> DictCache
+emptyDictCache = emptyDictCacheWith purePerfOps
+
+emptyDictCacheWith :: MuPerfOps -> ModuleName -> Map String (Array NewtypeCFInfo) -> DictCache
+emptyDictCacheWith perf modName newtypes =
   { modName
+  , newtypes
+  , perf
+  , tyMemo: perf.newPtrMemo 256
+  , keyMemo: perf.newPtrMemo 256
   , byKey: Map.empty
   , chunks: BCNil
   , cur: []
@@ -95,8 +108,8 @@ tyHeadKey = case _ of
   TFunc _ _ -> Just "Prim.Function"
   TRecord _ -> Just "Prim.Record"
   TRow _ _ -> Just "Prim.Row"
-  TAdt fqn _ -> Just (Host.joinStrings "." fqn)
-  TApp (TAdt fqn _) _ -> Just (Host.joinStrings "." fqn)
+  TAdt fqn _ -> Just (Pure.joinStrings "." fqn)
+  TApp (TAdt fqn _) _ -> Just (Pure.joinStrings "." fqn)
   _ -> Nothing
 
 instArgHeadKey :: Int -> InstanceInfo -> Maybe String
@@ -183,18 +196,51 @@ lookupMatchingInstances fqn args idx = case Map.lookup fqn idx of
   Just b ->
     let
       fromArg0 = case Array.index args 0 of
+        Just TAny -> Nothing
         Just a0 -> case tyHeadKey a0 of
           Just hk -> Just (lookupInMap hk b.byHead b.wildcard)
-          Nothing -> Nothing
+          Nothing -> Just b.wildcard
         Nothing -> Nothing
     in
       case fromArg0 of
         Just res -> res
         Nothing -> case Array.index args 1 of
+          Just TAny -> allBucketInsts b
           Just a1 -> case tyHeadKey a1 of
             Just hk1 -> lookupInMap hk1 b.byHead1 b.wildcard1
-            Nothing -> allBucketInsts b
+            Nothing -> b.wildcard1
           Nothing -> allBucketInsts b
+  where
+  lookupInMap hk m wild = case Map.lookup hk m of
+    Nothing -> wild
+    Just hs -> if Array.null wild then hs else hs <> wild
+
+lookupMatchingForFd :: Array String -> Array Ty -> Array Int -> InstanceIndex -> Array InstanceInfo
+lookupMatchingForFd fqn args lhsIdxs idx = case Map.lookup fqn idx of
+  Nothing -> []
+  Just b ->
+    let
+      try0 =
+        if Array.elem 0 lhsIdxs then
+          case Array.index args 0 of
+            Just TAny -> Nothing
+            Just a0 -> case tyHeadKey a0 of
+              Just hk -> Just (lookupInMap hk b.byHead b.wildcard)
+              Nothing -> Just b.wildcard
+            Nothing -> Nothing
+        else Nothing
+    in
+      case try0 of
+        Just res -> res
+        Nothing ->
+          if Array.elem 1 lhsIdxs then
+            case Array.index args 1 of
+              Just TAny -> allBucketInsts b
+              Just a1 -> case tyHeadKey a1 of
+                Just hk1 -> lookupInMap hk1 b.byHead1 b.wildcard1
+                Nothing -> b.wildcard1
+              Nothing -> allBucketInsts b
+          else allBucketInsts b
   where
   lookupInMap hk m wild = case Map.lookup hk m of
     Nothing -> wild
@@ -265,11 +311,12 @@ normalizeConstraint subst metaNames c =
 -- | Expand a list of given dictionaries by transitively projecting all superclasses:
 -- | `App (Accessor "<SuperName><idx>" dictExpr) (Var Prim.undefined)`.
 expandGivens
-  :: SourceSpan
+  :: Map String (Array NewtypeCFInfo)
+  -> SourceSpan
   -> Map (Array String) ClassInfo
   -> Array GivenDict
   -> Array GivenDict
-expandGivens span classMap initial =
+expandGivens ntByLast span classMap initial =
   go 8 initial initial
   where
   go depth frontier acc =
@@ -295,7 +342,7 @@ expandGivens span classMap initial =
                 Just n -> n
                 Nothing -> "Super"
               fieldName = superShort <> show idx
-              superCfTy = CFAdt instSuper.classFqn (map (tyToCoreFn emptySubst Map.empty) instSuper.args)
+              superCfTy = CFAdt instSuper.classFqn (map (tyToCoreFnWith ntByLast emptySubst Map.empty) instSuper.args)
               projExpr =
                 App
                   (typedAnn span superCfTy (Just IsSyntheticApp))
@@ -305,6 +352,15 @@ expandGivens span classMap initial =
               { constraint: instSuper, expr: projExpr }
           )
           cls.superclasses
+
+data SolveErr
+  = SolveDepthExceeded TyConstraint
+  | SolveNoInstance TyConstraint
+
+formatSolveErr :: SourceSpan -> SolveErr -> String
+formatSolveErr span = case _ of
+  SolveDepthExceeded c -> spanPrefix span <> "instance resolution depth exceeded for " <> showConstraint emptySubst c
+  SolveNoInstance c -> spanPrefix span <> "no type class instance found for " <> showConstraint emptySubst c
 
 -- | Resolve a wanted type-class constraint into a CoreFn dictionary expression,
 -- | hoisting and memoizing reusable ground dictionaries into `DictCache`.
@@ -322,9 +378,13 @@ solveConstraintCached
 solveConstraintCached span subst metaNames classMap givens instances forbidNames wantedRaw cache0 =
   let
     wanted = normalizeConstraint subst metaNames wantedRaw
-    expandedGivens = expandGivens span classMap (map (\g -> g { constraint = normalizeConstraint subst metaNames g.constraint }) givens)
+    expandedGivens =
+      if Array.null givens then []
+      else expandGivens cache0.newtypes span classMap (map (\g -> g { constraint = normalizeConstraint subst metaNames g.constraint }) givens)
   in
-    solveRec 2048 span classMap expandedGivens instances forbidNames wanted cache0
+    case solveRec 2048 span classMap expandedGivens instances forbidNames wanted cache0 of
+      Left err -> Left (formatSolveErr span err)
+      Right ok -> Right ok
 
 isGroundTy :: Ty -> Boolean
 isGroundTy = case _ of
@@ -345,43 +405,55 @@ isGroundTy = case _ of
   TConstrained _ _ -> false
   _ -> true
 
-tyCacheKey :: Ty -> String
-tyCacheKey = case _ of
-  TInt -> "I"
-  TNumber -> "N"
-  TString -> "S"
-  TBoolean -> "B"
-  TChar -> "C"
-  TUnit -> "U"
-  TAny -> "?"
-  TMeta n -> "m" <> show n
-  TRigid v -> "r" <> Host.escapeJsonString v
-  TArray e -> "A(" <> tyCacheKey e <> ")"
-  TAdt [ "Prim", "Symbol", s ] [] -> "\"" <> Host.escapeJsonString s <> "\""
-  TAdt fqn args ->
-    let base = Host.joinStrings "." fqn
-    in
-      if Array.null args then "D" <> base
-      else "D" <> base <> "(" <> Host.joinStrings "," (map tyCacheKey args) <> ")"
-  TApp c args ->
-    "P(" <> tyCacheKey c <> ";" <> Host.joinStrings "," (map tyCacheKey args) <> ")"
-  TFunc a b -> "F(" <> tyCacheKey a <> "," <> tyCacheKey b <> ")"
-  TRecord r -> "R{" <> tyCacheKey r <> "}"
-  TRow fs mTl ->
-    let
-      fsStr = Host.joinStrings "," (map (\(Tuple k v) -> Host.escapeJsonString k <> ":" <> tyCacheKey v) fs)
-      tlStr = case mTl of
-        Nothing -> ""
-        Just tl -> "|" <> tyCacheKey tl
-    in
-      "W(" <> fsStr <> tlStr <> ")"
-  TForall vs b -> "Q(" <> Host.joinStrings "," vs <> ";" <> tyCacheKey b <> ")"
-  TConstrained cs b ->
-    "K(" <> Host.joinStrings "," (map constraintCacheKey cs) <> ";" <> tyCacheKey b <> ")"
+tyCacheKey :: MuPerfOps -> PtrMemo -> Ty -> String
+tyCacheKey perf memo = go
+  where
+  go t = case t of
+    TInt -> "I"
+    TNumber -> "N"
+    TString -> "S"
+    TBoolean -> "B"
+    TChar -> "C"
+    TUnit -> "U"
+    TAny -> "?"
+    TMeta n -> "m" <> show n
+    TRigid v -> "r" <> perf.escapeJsonString v
+    _ -> ptrMemoApply memo goCompound t
 
-constraintCacheKey :: TyConstraint -> String
-constraintCacheKey c =
-  Host.joinStrings "." c.classFqn <> "[" <> Host.joinStrings "," (map tyCacheKey c.args) <> "]"
+  goCompound :: Ty -> String
+  goCompound = case _ of
+    TArray e ->
+      "A(" <> go e <> ")"
+    TAdt [ "Prim", "Symbol", s ] [] ->
+      "\"" <> perf.escapeJsonString s <> "\""
+    TAdt fqn args ->
+      let headStr = "D" <> perf.joinStrings "." fqn
+      in
+        if Array.null args then headStr
+        else headStr <> "(" <> perf.joinStrings "," (map go args) <> ")"
+    TApp c args ->
+      "P(" <> go c <> ";" <> perf.joinStrings "," (map go args) <> ")"
+    TFunc a b ->
+      "F(" <> go a <> "," <> go b <> ")"
+    TRecord r ->
+      "R{" <> go r <> "}"
+    TRow fs mTl ->
+      let
+        fsStr = perf.joinStrings "," (map (\(Tuple k v) -> "\"" <> perf.escapeJsonString k <> "\":" <> go v) fs)
+        tlStr = case mTl of
+          Nothing -> ""
+          Just tl -> "|" <> go tl
+      in
+        "W(" <> fsStr <> tlStr <> ")"
+    TForall vs b ->
+      "Q(" <> perf.joinStrings "," vs <> ";" <> go b <> ")"
+    TConstrained cs b ->
+      "K(" <> perf.joinStrings "," (map (constraintCacheKey perf memo) cs) <> ";" <> go b <> ")"
+    other -> go other
+
+constraintCacheKey :: MuPerfOps -> PtrMemo -> TyConstraint -> String
+constraintCacheKey perf memo c =
+  perf.joinStrings "." c.classFqn <> "[" <> perf.joinStrings "," (map (tyCacheKey perf memo) c.args) <> "]"
 
 exprHasForbidRef :: ModuleName -> Set String -> Expr -> Boolean
 exprHasForbidRef modName forbid =
@@ -419,7 +491,7 @@ hoistGroundDict span forbidNames key wanted expr cache = case expr of
     else
       let
         ident = "$dict_" <> show cache.nextId
-        cfTy = CFAdt wanted.classFqn (map (tyToCoreFn emptySubst Map.empty) wanted.args)
+        cfTy = CFAdt wanted.classFqn (map (tyToCoreFnMemo (Just cache.tyMemo) cache.newtypes emptySubst Map.empty) wanted.args)
         bind = NonRec (typedAnn span cfTy Nothing) ident expr
         byKey' = Map.insert key { ident, cfTy } cache.byKey
         cache' =
@@ -440,31 +512,34 @@ solveRec
   -> Set String
   -> TyConstraint
   -> DictCache
-  -> Either String (Tuple Expr DictCache)
+  -> Either SolveErr (Tuple Expr DictCache)
 solveRec depth span classMap givens instances forbidNames wanted cache0 =
   if depth <= 0 then
-    Left (spanPrefix span <> "instance resolution depth exceeded for " <> showConstraint emptySubst wanted)
+    Left (SolveDepthExceeded wanted)
   else
     -- 1. Check given dictionaries (including transitive superclasses)
-    case Array.find (\g -> constraintEqRow g.constraint wanted) givens of
+    case (if Array.null givens then Nothing else Array.find (\g -> constraintEqRow g.constraint wanted) givens) of
       Just g -> Right (Tuple g.expr cache0)
       Nothing ->
-        let
-          canCache = not (isPrimMagicConstraint wanted.classFqn) && Array.all isGroundTy wanted.args
-        in
-          if canCache then
-            let key = constraintCacheKey wanted
-            in
-              case Map.lookup key cache0.byKey of
-                Just hit ->
-                  Right (Tuple (Var (typedAnn span hit.cfTy Nothing) (Qualified (Just cache0.modName) hit.ident)) cache0)
-                Nothing ->
-                  case tryInstances (lookupMatchingInstances wanted.classFqn wanted.args instances) of
-                    Left err -> Left err
-                    Right (Tuple expr cache1) ->
-                      Right (hoistGroundDict span forbidNames key wanted expr cache1)
-          else
-            tryInstances (lookupMatchingInstances wanted.classFqn wanted.args instances)
+        if isPrimMagicConstraint wanted.classFqn then
+          Right (Tuple (Var (typedAnn span CFUnit Nothing) (Qualified (Just [ "Prim" ]) "undefined")) cache0)
+        else
+          let
+            canCache = Array.all isGroundTy wanted.args
+          in
+            if canCache then
+              let key = constraintCacheKey cache0.perf cache0.keyMemo wanted
+              in
+                case Map.lookup key cache0.byKey of
+                  Just hit ->
+                    Right (Tuple (Var (typedAnn span hit.cfTy Nothing) (Qualified (Just cache0.modName) hit.ident)) cache0)
+                  Nothing ->
+                    case tryInstances (lookupMatchingInstances wanted.classFqn wanted.args instances) of
+                      Left err -> Left err
+                      Right (Tuple expr cache1) ->
+                        Right (hoistGroundDict span forbidNames key wanted expr cache1)
+            else
+              tryInstances (lookupMatchingInstances wanted.classFqn wanted.args instances)
   where
   tryInstances insts = goIdx 0
     where
@@ -488,7 +563,7 @@ solveRec depth span classMap givens instances forbidNames wanted cache0 =
                       case traverseStateEither (solveRec (depth - 1) span classMap givens instances forbidNames) subConstraints cache0 of
                         Left _ -> goIdx (idx + 1)
                         Right (Tuple subDictExprs cache1) ->
-                          Right (Tuple (buildInstanceExpr span inst varMap0 subDictExprs) cache1)
+                          Right (Tuple (buildInstanceExpr cache1.tyMemo cache1.newtypes span inst varMap0 subDictExprs) cache1)
                   else
                     let
                       Tuple varMapMeta localSt0 =
@@ -502,7 +577,7 @@ solveRec depth span classMap givens instances forbidNames wanted cache0 =
                           inst.typeVars
                       rawSubCs = map (substRigidConstraint varMapMeta) inst.constraints
                     in
-                      case improveConstraints span classMap givens instances rawSubCs localSt0 of
+                      case improveConstraintsDepth 128 span classMap givens instances rawSubCs localSt0 of
                         Left _ -> goIdx (idx + 1)
                         Right localSt1 ->
                           let
@@ -519,7 +594,7 @@ solveRec depth span classMap givens instances forbidNames wanted cache0 =
                             case traverseStateEither (solveRec (depth - 1) span classMap givens instances forbidNames) subConstraints cache0 of
                               Left _ -> goIdx (idx + 1)
                               Right (Tuple subDictExprs cache1) ->
-                                Right (Tuple (buildInstanceExpr span inst varMap subDictExprs) cache1)
+                                Right (Tuple (buildInstanceExpr cache1.tyMemo cache1.newtypes span inst varMap subDictExprs) cache1)
           else
             goIdx (idx + 1)
 
@@ -536,11 +611,11 @@ solveRec depth span classMap givens instances forbidNames wanted cache0 =
         | wanted.classFqn == [ "Data", "Eq", "Eq" ] ->
             case Array.find (\g -> g.constraint == { classFqn: [ "Data", "Eq", "Eq1" ], args: [ fCon ] }) givens of
               Just gEq1 -> synthesizeEqFromEq1 (depth - 1) span classMap givens instances forbidNames appTy fCon argTy gEq1.expr cache0
-              Nothing -> Left (spanPrefix span <> "no type class instance found for " <> showConstraint emptySubst wanted)
+              Nothing -> Left (SolveNoInstance wanted)
         | wanted.classFqn == [ "Data", "Ord", "Ord" ] ->
             case Array.find (\g -> g.constraint == { classFqn: [ "Data", "Ord", "Ord1" ], args: [ fCon ] }) givens of
               Just gOrd1 -> synthesizeOrdFromOrd1 (depth - 1) span classMap givens instances forbidNames appTy fCon argTy gOrd1.expr cache0
-              Nothing -> Left (spanPrefix span <> "no type class instance found for " <> showConstraint emptySubst wanted)
+              Nothing -> Left (SolveNoInstance wanted)
       [ TAdt [ "Prim", "Symbol", sym ] [] ]
         | wanted.classFqn == [ "Data", "Symbol", "IsSymbol" ] ->
             Right (Tuple (synthesizeIsSymbol span sym) cache0)
@@ -548,7 +623,7 @@ solveRec depth span classMap givens instances forbidNames wanted cache0 =
         | wanted.classFqn == [ "Data", "Reflectable", "Reflectable" ] ->
             Right (Tuple (synthesizeReflectableString span sym) cache0)
       _ ->
-        Left (spanPrefix span <> "no type class instance found for " <> showConstraint emptySubst wanted)
+        Left (SolveNoInstance wanted)
 
 isPrimMagicConstraint :: Array String -> Boolean
 isPrimMagicConstraint = case _ of
@@ -630,13 +705,14 @@ synthesizeEqFromEq1
   -> Ty
   -> Expr
   -> DictCache
-  -> Either String (Tuple Expr DictCache)
+  -> Either SolveErr (Tuple Expr DictCache)
 synthesizeEqFromEq1 depth span classMap givens instances forbidNames appTy fCon argTy eq1Dict cache0 = do
   Tuple argEqDict cache1 <- solveRec depth span classMap givens instances forbidNames { classFqn: [ "Data", "Eq", "Eq" ], args: [ argTy ] } cache0
   let
-    appCfTy = tyToCoreFn emptySubst Map.empty appTy
-    fCfTy = tyToCoreFn emptySubst Map.empty fCon
-    argCfTy = tyToCoreFn emptySubst Map.empty argTy
+    appCfTy = tyToCoreFnWith cache1.newtypes emptySubst Map.empty appTy
+    fCfTy = tyToCoreFnWith cache1.newtypes emptySubst Map.empty fCon
+    argCfTy = tyToCoreFnWith cache1.newtypes emptySubst Map.empty argTy
+    fAppACfTy = tyToCoreFnWith cache1.newtypes emptySubst Map.empty (TApp fCon [ TRigid "a" ])
     eqFnTy = CFFunc [ appCfTy, appCfTy ] CFBoolean
     eqDictRecTy = CFRecord (CFRow [ Tuple "eq" eqFnTy ] Nothing)
     eqHeadCfTy = CFAdt [ "Data", "Eq", "Eq" ] [ appCfTy ]
@@ -653,7 +729,7 @@ synthesizeEqFromEq1 depth span classMap givens instances forbidNames appTy fCon 
           (CFFunc [ CFTypeApp (CFTypeVar "f") [ CFTypeVar "a" ], CFTypeApp (CFTypeVar "f") [ CFTypeVar "a" ] ] CFBoolean)
         )
     eq1Ref = Var (typedAnn span eq1BaseTy Nothing) (Qualified (Just [ "Data", "Eq" ]) "eq1")
-    eq1AppF = TypeApp (typedAnn span (CFForAll [ "a" ] (CFConstrainedType [ Tuple [ "Data", "Eq", "Eq1" ] [ fCfTy ], Tuple [ "Data", "Eq", "Eq" ] [ CFTypeVar "a" ] ] (CFFunc [ CFTypeApp fCfTy [ CFTypeVar "a" ], CFTypeApp fCfTy [ CFTypeVar "a" ] ] CFBoolean))) Nothing) eq1Ref fCfTy
+    eq1AppF = TypeApp (typedAnn span (CFForAll [ "a" ] (CFConstrainedType [ Tuple [ "Data", "Eq", "Eq1" ] [ fCfTy ], Tuple [ "Data", "Eq", "Eq" ] [ CFTypeVar "a" ] ] (CFFunc [ fAppACfTy, fAppACfTy ] CFBoolean))) Nothing) eq1Ref fCfTy
     eq1AppA = TypeApp (typedAnn span (CFConstrainedType [ Tuple [ "Data", "Eq", "Eq1" ] [ fCfTy ], Tuple [ "Data", "Eq", "Eq" ] [ argCfTy ] ] eqFnTy) Nothing) eq1AppF argCfTy
     eq1WithD1 = App (typedAnn span (CFConstrainedType [ Tuple [ "Data", "Eq", "Eq" ] [ argCfTy ] ] eqFnTy) (Just IsSyntheticApp)) eq1AppA eq1Dict
     eqFn = App (typedAnn span eqFnTy (Just IsSyntheticApp)) eq1WithD1 argEqDict
@@ -676,14 +752,15 @@ synthesizeOrdFromOrd1
   -> Ty
   -> Expr
   -> DictCache
-  -> Either String (Tuple Expr DictCache)
+  -> Either SolveErr (Tuple Expr DictCache)
 synthesizeOrdFromOrd1 depth span classMap givens instances forbidNames appTy fCon argTy ord1Dict cache0 = do
   Tuple argOrdDict cache1 <- solveRec depth span classMap givens instances forbidNames { classFqn: [ "Data", "Ord", "Ord" ], args: [ argTy ] } cache0
   Tuple appEqDict cache2 <- solveRec depth span classMap givens instances forbidNames { classFqn: [ "Data", "Eq", "Eq" ], args: [ appTy ] } cache1
   let
-    appCfTy = tyToCoreFn emptySubst Map.empty appTy
-    fCfTy = tyToCoreFn emptySubst Map.empty fCon
-    argCfTy = tyToCoreFn emptySubst Map.empty argTy
+    appCfTy = tyToCoreFnWith cache2.newtypes emptySubst Map.empty appTy
+    fCfTy = tyToCoreFnWith cache2.newtypes emptySubst Map.empty fCon
+    argCfTy = tyToCoreFnWith cache2.newtypes emptySubst Map.empty argTy
+    fAppACfTy = tyToCoreFnWith cache2.newtypes emptySubst Map.empty (TApp fCon [ TRigid "a" ])
     orderingCfTy = CFAdt [ "Data", "Ordering", "Ordering" ] []
     cmpFnTy = CFFunc [ appCfTy, appCfTy ] orderingCfTy
     eqThunkTy = CFFunc [ CFUnit ] (CFAdt [ "Data", "Eq", "Eq" ] [ appCfTy ])
@@ -702,7 +779,7 @@ synthesizeOrdFromOrd1 depth span classMap givens instances forbidNames appTy fCo
           (CFFunc [ CFTypeApp (CFTypeVar "f") [ CFTypeVar "a" ], CFTypeApp (CFTypeVar "f") [ CFTypeVar "a" ] ] orderingCfTy)
         )
     cmp1Ref = Var (typedAnn span cmp1BaseTy Nothing) (Qualified (Just [ "Data", "Ord" ]) "compare1")
-    cmp1AppF = TypeApp (typedAnn span (CFForAll [ "a" ] (CFConstrainedType [ Tuple [ "Data", "Ord", "Ord1" ] [ fCfTy ], Tuple [ "Data", "Ord", "Ord" ] [ CFTypeVar "a" ] ] (CFFunc [ CFTypeApp fCfTy [ CFTypeVar "a" ], CFTypeApp fCfTy [ CFTypeVar "a" ] ] orderingCfTy))) Nothing) cmp1Ref fCfTy
+    cmp1AppF = TypeApp (typedAnn span (CFForAll [ "a" ] (CFConstrainedType [ Tuple [ "Data", "Ord", "Ord1" ] [ fCfTy ], Tuple [ "Data", "Ord", "Ord" ] [ CFTypeVar "a" ] ] (CFFunc [ fAppACfTy, fAppACfTy ] orderingCfTy))) Nothing) cmp1Ref fCfTy
     cmp1AppA = TypeApp (typedAnn span (CFConstrainedType [ Tuple [ "Data", "Ord", "Ord1" ] [ fCfTy ], Tuple [ "Data", "Ord", "Ord" ] [ argCfTy ] ] cmpFnTy) Nothing) cmp1AppF argCfTy
     cmp1WithD1 = App (typedAnn span (CFConstrainedType [ Tuple [ "Data", "Ord", "Ord" ] [ argCfTy ] ] cmpFnTy) (Just IsSyntheticApp)) cmp1AppA ord1Dict
     cmpFn = App (typedAnn span cmpFnTy (Just IsSyntheticApp)) cmp1WithD1 argOrdDict
@@ -724,7 +801,7 @@ synthesizeRecordEq
   -> Ty
   -> Array (Tuple String Ty)
   -> DictCache
-  -> Either String (Tuple Expr DictCache)
+  -> Either SolveErr (Tuple Expr DictCache)
 synthesizeRecordEq depth span classMap givens instances forbidNames recTy fields cache0 = do
   Tuple fieldDicts cache1 <- traverseStateEither
     (\(Tuple fname fty) c -> do
@@ -734,7 +811,7 @@ synthesizeRecordEq depth span classMap givens instances forbidNames recTy fields
     fields
     cache0
   let
-    recCfTy = tyToCoreFn emptySubst Map.empty recTy
+    recCfTy = tyToCoreFnWith cache1.newtypes emptySubst Map.empty recTy
     eqFnTy = CFFunc [ recCfTy, recCfTy ] CFBoolean
     eqDictRecTy = CFRecord (CFRow [ Tuple "eq" eqFnTy ] Nothing)
     eqHeadCfTy = CFAdt [ "Data", "Eq", "Eq" ] [ recCfTy ]
@@ -754,7 +831,7 @@ synthesizeRecordEq depth span classMap givens instances forbidNames recTy fields
     bVar = Var (typedAnn span recCfTy Nothing) (Qualified Nothing "$eqB")
     mkFieldEq f =
       let
-        fCfTy = tyToCoreFn emptySubst Map.empty f.fty
+        fCfTy = tyToCoreFnWith cache1.newtypes emptySubst Map.empty f.fty
         eqInst =
           TypeApp
             (typedAnn span (CFConstrainedType [ Tuple [ "Data", "Eq", "Eq" ] [ fCfTy ] ] (CFFunc [ fCfTy, fCfTy ] CFBoolean)) Nothing)
@@ -799,7 +876,7 @@ synthesizeRecordOrd
   -> Ty
   -> Array (Tuple String Ty)
   -> DictCache
-  -> Either String (Tuple Expr DictCache)
+  -> Either SolveErr (Tuple Expr DictCache)
 synthesizeRecordOrd depth span classMap givens instances forbidNames recTy fields cache0 = do
   Tuple eqDict cache1 <- solveRec depth span classMap givens instances forbidNames { classFqn: [ "Data", "Eq", "Eq" ], args: [ recTy ] } cache0
   Tuple fieldDicts cache2 <- traverseStateEither
@@ -810,7 +887,7 @@ synthesizeRecordOrd depth span classMap givens instances forbidNames recTy field
     fields
     cache1
   let
-    recCfTy = tyToCoreFn emptySubst Map.empty recTy
+    recCfTy = tyToCoreFnWith cache2.newtypes emptySubst Map.empty recTy
     ordCfTy = CFAdt [ "Data", "Ordering", "Ordering" ] []
     cmpFnTy = CFFunc [ recCfTy, recCfTy ] ordCfTy
     eqHeadCfTy = CFAdt [ "Data", "Eq", "Eq" ] [ recCfTy ]
@@ -844,7 +921,7 @@ synthesizeRecordOrd depth span classMap givens instances forbidNames recTy field
         (Qualified (Just [ "Data", "Ordering" ]) "EQ")
     mkFieldCmp f =
       let
-        fCfTy = tyToCoreFn emptySubst Map.empty f.fty
+        fCfTy = tyToCoreFnWith cache2.newtypes emptySubst Map.empty f.fty
         cmpInst =
           TypeApp
             (typedAnn span (CFConstrainedType [ Tuple [ "Data", "Ord", "Ord" ] [ fCfTy ] ] (CFFunc [ fCfTy, fCfTy ] ordCfTy)) Nothing)
@@ -891,12 +968,12 @@ synthesizeRecordOrd depth span classMap givens instances forbidNames recTy field
 
 -- | Build `App (... (Var instName) subDict0 ...) subDictK`, matching `purs` tcorefn
 -- | (no intermediate `TypeApp` wrappers on dictionary applications; final `App` carries the concrete dict type).
-buildInstanceExpr :: SourceSpan -> InstanceInfo -> Map String Ty -> Array Expr -> Expr
-buildInstanceExpr span inst varMap subDictExprs =
+buildInstanceExpr :: PtrMemo -> Map String (Array NewtypeCFInfo) -> SourceSpan -> InstanceInfo -> Map String Ty -> Array Expr -> Expr
+buildInstanceExpr memo ntByLast span inst varMap subDictExprs =
   let
     instHeadTy = TAdt inst.classFqn inst.args
     instantiatedHeadCfTy =
-      tyToCoreFn emptySubst Map.empty (substRigid varMap instHeadTy)
+      tyToCoreFnMemo (Just memo) ntByLast emptySubst Map.empty (substRigid varMap instHeadTy)
     totalSub = Array.length subDictExprs
   in
     if totalSub == 0 then
@@ -1118,7 +1195,7 @@ improveConstraints span classMap givens instances wanteds st0 =
   if Array.null wanteds then Right st0
   else
     let
-      expandedGivens = expandGivens span classMap givens
+      expandedGivens = expandGivens Map.empty span classMap givens
     in
       improveConstraintsDepth 128 span classMap expandedGivens instances wanteds st0
 
@@ -1133,113 +1210,131 @@ improveConstraintsDepth
   -> Either String UnifyState
 improveConstraintsDepth depth span classMap expGivens instances wanteds st0 =
   if depth <= 0 || Array.null wanteds then Right st0
-  else loop 32 (map (\c -> { c, ranFast: false, lastFastArgs: [], ranInst: false, lastInstArgs: [] }) wanteds) st0
+  else loop 32 (map (\c -> { c, done: false, ranFast: false, lastFastArgs: [], ranInst: false, lastInstArgs: [] }) wanteds) st0
   where
   loop
     :: Int
-    -> Array { c :: TyConstraint, ranFast :: Boolean, lastFastArgs :: Array Ty, ranInst :: Boolean, lastInstArgs :: Array Ty }
+    -> Array { c :: TyConstraint, done :: Boolean, ranFast :: Boolean, lastFastArgs :: Array Ty, ranInst :: Boolean, lastInstArgs :: Array Ty }
     -> UnifyState
     -> Either String UnifyState
   loop fuel items st =
     if fuel <= 0 then Right st
     else
-      case foldl improveFastOne (Right { changed: false, st, out: [] }) items of
+      case foldl improveFastOne (Right { changed: false, anyOpen: false, st, out: emptyBuf }) items of
         Left err -> Left err
         Right fastRes ->
-          if fastRes.changed then
-            loop (fuel - 1) fastRes.out fastRes.st
+          if not fastRes.anyOpen then Right fastRes.st
           else
-            case foldl improveInstOne (Right { changed: false, st: fastRes.st, out: [] }) fastRes.out of
-              Left err -> Left err
-              Right instRes ->
-                if instRes.changed then loop (fuel - 1) instRes.out instRes.st
-                else Right instRes.st
+            let fastItems = finishBuf fastRes.out
+            in
+              if fastRes.changed then
+                loop (fuel - 1) fastItems fastRes.st
+              else
+                case foldl improveInstOne (Right { changed: false, anyOpen: false, st: fastRes.st, out: emptyBuf }) fastItems of
+                  Left err -> Left err
+                  Right instRes ->
+                    if instRes.changed && instRes.anyOpen then
+                      loop (fuel - 1) (finishBuf instRes.out) instRes.st
+                    else
+                      Right instRes.st
 
   hasAnyMeta :: Subst -> Array Ty -> Boolean
-  hasAnyMeta subst = Array.any (\a -> not (Array.null (freeMetas subst a)))
+  hasAnyMeta subst = Array.any (hasFreeMeta subst)
 
   improveFastOne acc item = case acc of
     Left err -> Left err
-    Right { changed: ch0, st, out } ->
-      let
-        rawW = item.c
-      in
-        if not (hasAnyMeta st.subst rawW.args) then
-          Right { changed: ch0, st, out: Array.snoc out (item { ranFast = true, ranInst = true }) }
-        else
-          let
-            curArgs = map (applySubst st.subst) rawW.args
-          in
-            if item.ranFast && curArgs == item.lastFastArgs then
-              Right { changed: ch0, st, out: Array.snoc out item }
-            else
-              let
-                w = rawW { args = curArgs }
-                finish chF stF =
-                  let afterArgs = map (applySubst stF.subst) rawW.args
-                  in
-                    Right
-                      { changed: ch0 || chF
-                      , st: stF
-                      , out: Array.snoc out (item { ranFast = true, lastFastArgs = afterArgs })
-                      }
-              in
-                -- 1. Built-in Prim.RowList.RowToList / Prim.Row.* / Prim.Symbol.* improvement
-                case improvePrimConstraint span w st of
-                  Left err -> Left err
-                  Right (Tuple ch1 st1) ->
-                    if not (hasAnyMeta st1.subst w.args) then
-                      finish ch1 st1
-                    else
-                      -- 2. Class functional dependency improvement against givens (always before global instances)
-                      case Map.lookup w.classFqn classMap of
-                        Nothing -> finish ch1 st1
-                        Just cls ->
-                          if Array.null cls.fundeps then
-                            finish ch1 st1
-                          else
-                            let w1 = w { args = map (applySubst st1.subst) w.args }
-                            in case improveFromGivens span cls expGivens w1 st1 of
-                              Left err -> Left err
-                              Right (Tuple ch2 st2) ->
-                                finish (ch1 || ch2) st2
+    Right { changed: ch0, anyOpen, st, out } ->
+      if item.done then
+        Right { changed: ch0, anyOpen, st, out: pushBuf out item }
+      else
+        let
+          rawW = item.c
+        in
+          if not (hasAnyMeta st.subst rawW.args) then
+            Right { changed: ch0, anyOpen, st, out: pushBuf out (item { done = true, ranFast = true, ranInst = true }) }
+          else
+            let
+              curArgs = map (applySubst st.subst) rawW.args
+            in
+              if item.ranFast && curArgs == item.lastFastArgs then
+                Right { changed: ch0, anyOpen: true, st, out: pushBuf out item }
+              else
+                let
+                  w = rawW { args = curArgs }
+                  finish chF stF =
+                    let
+                      afterArgs = if chF then map (applySubst stF.subst) rawW.args else curArgs
+                      isDone = chF && not (hasAnyMeta stF.subst afterArgs)
+                    in
+                      Right
+                        { changed: ch0 || chF
+                        , anyOpen: anyOpen || not isDone
+                        , st: stF
+                        , out: pushBuf out (item { done = isDone, ranFast = true, lastFastArgs = afterArgs })
+                        }
+                in
+                  -- 1. Built-in Prim.RowList.RowToList / Prim.Row.* / Prim.Symbol.* improvement
+                  case improvePrimConstraint span w st of
+                    Left err -> Left err
+                    Right (Tuple ch1 st1) ->
+                      if ch1 && not (hasAnyMeta st1.subst w.args) then
+                        finish ch1 st1
+                      else
+                        -- 2. Class functional dependency improvement against givens (always before global instances)
+                        case Map.lookup w.classFqn classMap of
+                          Nothing -> finish ch1 st1
+                          Just cls ->
+                            if Array.null cls.fundeps || Array.null expGivens then
+                              finish ch1 st1
+                            else
+                              let w1 = if ch1 then w { args = map (applySubst st1.subst) w.args } else w
+                              in case improveFromGivens span cls expGivens w1 st1 of
+                                Left err -> Left err
+                                Right (Tuple ch2 st2) ->
+                                  finish (ch1 || ch2) st2
 
   improveInstOne acc item = case acc of
     Left err -> Left err
-    Right { changed: ch0, st, out } ->
-      let
-        rawW = item.c
-      in
-        if not (hasAnyMeta st.subst rawW.args) then
-          Right { changed: ch0, st, out: Array.snoc out (item { ranInst = true }) }
-        else
-          let
-            curArgs = map (applySubst st.subst) rawW.args
-          in
-            if item.ranInst && curArgs == item.lastInstArgs then
-              Right { changed: ch0, st, out: Array.snoc out item }
-            else
-              let
-                w = rawW { args = curArgs }
-                finish chF stF =
-                  let afterArgs = map (applySubst stF.subst) rawW.args
-                  in
-                    Right
-                      { changed: ch0 || chF
-                      , st: stF
-                      , out: Array.snoc out (item { ranInst = true, lastInstArgs = afterArgs })
-                      }
-              in
-                case Map.lookup w.classFqn classMap of
-                  Nothing -> finish false st
-                  Just cls ->
-                    if Array.null cls.fundeps then
-                      finish false st
-                    else
-                      case improveFromInstances depth span classMap expGivens cls instances w st of
-                        Left err -> Left err
-                        Right (Tuple ch3 st3) ->
-                          finish ch3 st3
+    Right { changed: ch0, anyOpen, st, out } ->
+      if item.done then
+        Right { changed: ch0, anyOpen, st, out: pushBuf out item }
+      else
+        let
+          rawW = item.c
+        in
+          if not (hasAnyMeta st.subst rawW.args) then
+            Right { changed: ch0, anyOpen, st, out: pushBuf out (item { done = true, ranInst = true }) }
+          else
+            let
+              curArgs = map (applySubst st.subst) rawW.args
+            in
+              if item.ranInst && curArgs == item.lastInstArgs then
+                Right { changed: ch0, anyOpen: true, st, out: pushBuf out item }
+              else
+                let
+                  w = rawW { args = curArgs }
+                  finish chF stF =
+                    let
+                      afterArgs = if chF then map (applySubst stF.subst) rawW.args else curArgs
+                      isDone = chF && not (hasAnyMeta stF.subst afterArgs)
+                    in
+                      Right
+                        { changed: ch0 || chF
+                        , anyOpen: anyOpen || not isDone
+                        , st: stF
+                        , out: pushBuf out (item { done = isDone, ranInst = true, lastInstArgs = afterArgs })
+                        }
+                in
+                  case Map.lookup w.classFqn classMap of
+                    Nothing -> finish false st
+                    Just cls ->
+                      if Array.null cls.fundeps then
+                        finish false st
+                      else
+                        case improveFromInstances depth span classMap expGivens cls instances w st of
+                          Left err -> Left err
+                          Right (Tuple ch3 st3) ->
+                            finish ch3 st3
 
 improvePrimConstraint :: SourceSpan -> TyConstraint -> UnifyState -> Either String (Tuple Boolean UnifyState)
 improvePrimConstraint span w st = case w.classFqn of
@@ -1534,7 +1629,7 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
                       Tuple (Just (TRigid v)) (Just wa)
                         | Set.member v instVars && not (Map.member v m) ->
                             let waZ = applySubst st.subst wa
-                            in if Array.null (freeMetas st.subst waZ) then Map.insert v waZ m else m
+                            in if not (hasFreeMeta st.subst waZ) then Map.insert v waZ m else m
                       _ -> m
                     )
                     varMap
@@ -1554,30 +1649,63 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
                     )
                     (Tuple { fullMap: varMapSeeded, freshIds: Set.empty } st)
                     inst.typeVars
-                -- Verify that all non-RHS arguments of the instance can unify with the wanted constraint
+                -- Verify that any non-LHS, non-RHS arguments of the instance can unify with the wanted constraint
+                -- (LHS indices already matched via matchConstraintArgs; RHS indices are unified by applyCandidate).
                 nonRhsCompat =
-                  case foldl
-                    (\acc (Tuple idx wa) -> case acc of
-                      Left e -> Left e
-                      Right sCheck ->
-                        if Set.member idx rhsSet then Right sCheck
-                        else case Array.index inst.args idx of
-                          Just ia ->
-                            unify span (applySubst sCheck.subst wa) (substRigid fullMap ia) sCheck
-                          Nothing -> Right sCheck
-                    )
-                    (Right stWithFresh)
-                    (Array.mapWithIndex Tuple w.args) of
-                    Right _ -> true
-                    Left _ -> false
+                  if Array.length fd.lhs + Array.length fd.rhs >= wArgLen then true
+                  else
+                    case foldl
+                      (\acc (Tuple idx wa) -> case acc of
+                        Left e -> Left e
+                        Right sCheck ->
+                          if Set.member idx rhsSet || Array.elem idx fd.lhs then Right sCheck
+                          else case Array.index inst.args idx of
+                            Just ia ->
+                              unify span (applySubst sCheck.subst wa) (substRigid fullMap ia) sCheck
+                            Nothing -> Right sCheck
+                      )
+                      (Right stWithFresh)
+                      (Array.mapWithIndex Tuple w.args) of
+                      Right _ -> true
+                      Left _ -> false
               in
                 if not nonRhsCompat then Nothing
                 else Just { inst, fullMap, freshIds, stWithFresh }
 
-  evalCand fd m =
+  tyMentionsFresh :: Set Int -> Map String Ty -> Ty -> Boolean
+  tyMentionsFresh freshIds fullMap = go
+    where
+    go = case _ of
+      TRigid v -> case Map.lookup v fullMap of
+        Just (TMeta n) -> Set.member n freshIds
+        _ -> false
+      TArray e -> go e
+      TAdt _ args -> Array.any go args
+      TApp c args -> go c || Array.any go args
+      TFunc a b -> go a || go b
+      TRecord r -> go r
+      TRow fs mTl ->
+        Array.any (\(Tuple _ t) -> go t) fs
+          || case mTl of
+            Nothing -> false
+            Just tl -> go tl
+      TForall _ b -> go b
+      TConstrained cs b ->
+        go b || Array.any (\c -> Array.any go c.args) cs
+      _ -> false
+
+  evalCand lhsHasMetas fd m =
     let
+      rhsUsesFresh =
+        not (Set.isEmpty m.freshIds)
+          && Array.any
+            (\j -> case Array.index m.inst.args j of
+              Just ia -> tyMentionsFresh m.freshIds m.fullMap ia
+              Nothing -> false
+            )
+            fd.rhs
       stAfterSub =
-        if depth > 1 && not (Set.isEmpty m.freshIds) && not (Array.null m.inst.constraints) then
+        if depth > 1 && not (Set.isEmpty m.freshIds) && not (Array.null m.inst.constraints) && (lhsHasMetas || rhsUsesFresh) then
           let subWanteds = map (substRigidConstraint m.fullMap) m.inst.constraints
           in case improveConstraintsDepth (depth - 1) span classMap expGivens instances subWanteds m.stWithFresh of
             Right sSub -> sSub
@@ -1640,8 +1768,8 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
                     TMeta n -> Set.member n cand.freshIds && not isLoneFresh
                     _ -> false
                   hasOuterMeta =
-                    not (Array.null (freeMetas s.subst waZ))
-                      || Array.any (\m -> not (Set.member m cand.freshIds)) (freeMetas s.subst target)
+                    hasFreeMeta s.subst waZ
+                      || hasOuterFreeMeta s.subst cand.freshIds target
                 in
                   if isLoneFresh || waZ == target then
                     Right s
@@ -1730,60 +1858,105 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
           _ -> go (i + 1)
         _ -> false
 
+  headsSubsumable patsA patsB = go 0
+    where
+    len = Array.length patsA
+    go i =
+      if i >= len then true
+      else case Tuple (Array.index patsA i) (Array.index patsB i) of
+        Tuple (Just pa) (Just pb) -> case Tuple (tyHeadKey pa) (tyHeadKey pb) of
+          Tuple (Just ha) (Just hb) -> if ha == hb then go (i + 1) else false
+          Tuple (Just _) Nothing -> false
+          _ -> go (i + 1)
+        _ -> false
+
   stepFd acc fd = case acc of
     Left err -> Left err
     Right (Tuple ch st) ->
       let
-        rhsSet = Set.fromFoldable fd.rhs
         curArgs = map (applySubst st.subst) w.args
         lhsActuals = Array.mapMaybe (\i -> Array.index curArgs i) fd.lhs
-        candInsts = lookupInstancesForFd w.classFqn curArgs fd.lhs instances
-        matched0 =
-          if Array.length lhsActuals /= Array.length fd.lhs then []
-          else
-            foldl
-              (\cs inst -> case matchInstForFd st fd rhsSet lhsActuals inst of
-                Nothing -> cs
-                Just c -> Array.snoc cs c
-              )
-              []
-              candInsts
+        rhsHasMetas =
+          Array.any
+            (\j -> case Array.index curArgs j of
+              Just a -> hasFreeMeta st.subst a
+              Nothing -> false
+            )
+            fd.rhs
+        lhsHasMetas = Array.any (hasFreeMeta st.subst) lhsActuals
       in
-        if Array.null matched0 then Right (Tuple ch st)
+        if not rhsHasMetas && not lhsHasMetas then Right (Tuple ch st)
         else
           let
-            -- Keep only the most specific matching candidates (handles `else instance` chains cleanly)
-            matched =
-              Array.filter
-                (\c -> not (Array.any (\other -> lhsSubsumes fd c.inst other.inst && not (lhsSubsumes fd other.inst c.inst)) matched0))
-                matched0
-            lhsHasMetas =
-              Array.any (\a -> not (Array.null (freeMetas st.subst a))) lhsActuals
-            -- Block a catch-all candidate BEFORE recursing into its sub-constraints if a more specific viable instance waits on a meta!
-            unblockedMatched =
-              if not lhsHasMetas then matched
+            rhsSet = Set.fromFoldable fd.rhs
+            matchCands = lookupMatchingForFd w.classFqn curArgs fd.lhs instances
+            matched0 =
+              if Array.length lhsActuals /= Array.length fd.lhs || Array.null matchCands then []
               else
-                Array.filter
-                  (\c ->
-                    not
-                      (Array.any
-                        (\u -> lhsSubsumes fd c.inst u && not (lhsSubsumes fd u c.inst) && isViableUnmatched st fd rhsSet curArgs lhsActuals u)
-                        candInsts
-                      )
+                foldl
+                  (\cs inst -> case matchInstForFd st fd rhsSet lhsActuals inst of
+                    Nothing -> cs
+                    Just c -> Array.snoc cs c
                   )
-                  matched
+                  []
+                  matchCands
           in
-            if Array.null unblockedMatched then Right (Tuple ch st)
+            if Array.null matched0 then Right (Tuple ch st)
             else
-              let unblocked = map (evalCand fd) unblockedMatched
+              let
+                -- Keep only the most specific matching candidates (handles `else instance` chains cleanly)
+                matched =
+                  if Array.length matched0 <= 1 then matched0
+                  else
+                    Array.filter
+                      (\c -> not (Array.any (\other -> lhsSubsumes fd c.inst other.inst && not (lhsSubsumes fd other.inst c.inst)) matched0))
+                      matched0
+                -- Block a catch-all candidate BEFORE recursing into its sub-constraints if a more specific viable instance waits on a meta!
+                unblockedMatched =
+                  if not lhsHasMetas then matched
+                  else
+                    let
+                      allCands = lookupInstancesForFd w.classFqn curArgs fd.lhs instances
+                    in
+                      Array.filter
+                        (\c ->
+                          let
+                            cVars = Set.fromFoldable c.inst.typeVars
+                            cLhsPats = Array.mapMaybe (\i -> Array.index c.inst.args i) fd.lhs
+                            cLhsOk = Array.length cLhsPats == Array.length fd.lhs
+                          in
+                            not
+                              (cLhsOk
+                                && Array.any
+                                  (\u ->
+                                    if u.name == c.inst.name && u.modName == c.inst.modName then false
+                                    else
+                                      let uLhsPats = Array.mapMaybe (\i -> Array.index u.args i) fd.lhs
+                                      in
+                                        Array.length uLhsPats == Array.length fd.lhs
+                                          && headsSubsumable cLhsPats uLhsPats
+                                          && case matchConstraintArgs cVars cLhsPats uLhsPats of
+                                            Nothing -> false
+                                            Just _ ->
+                                              not (lhsSubsumes fd u c.inst)
+                                                && isViableUnmatched st fd rhsSet curArgs lhsActuals u
+                                  )
+                                  allCands
+                              )
+                        )
+                        matched
               in
-                case Array.uncons unblocked of
-                  Nothing -> Right (Tuple ch st)
-                  Just { head: first, tail: rest } ->
-                    if Array.null rest || Array.all (\c -> c.rhsTargets == first.rhsTargets) rest then
-                      applyCandidate ch st fd first
-                    else
-                      Right (Tuple ch st)
+                if Array.null unblockedMatched then Right (Tuple ch st)
+                else
+                  let unblocked = map (evalCand lhsHasMetas fd) unblockedMatched
+                  in
+                    case Array.uncons unblocked of
+                      Nothing -> Right (Tuple ch st)
+                      Just { head: first, tail: rest } ->
+                        if Array.null rest || Array.all (\c -> c.rhsTargets == first.rhsTargets) rest then
+                          applyCandidate ch st fd first
+                        else
+                          Right (Tuple ch st)
 
 spanPrefix :: SourceSpan -> String
 spanPrefix sp =

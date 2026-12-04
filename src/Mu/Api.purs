@@ -3,9 +3,14 @@ module Mu.Api
   , defaultCompileOptions
   , CompileResult
   , mkErrorDiagnostic
-  , compileFiles
-  , compileFilesStreaming
+  , compileFilesWithHost
+  , compileFilesStreamingWithHost
+  , openCacheSessionWithHost
+  , materializeFromSessionWithHost
+  , compileModulesFromCacheWithHost
+  , compileSourceFromCacheWithHost
   , compileSourcesInMemory
+  , compileSourcesInMemoryWith
   , version
   , module ReExport
   ) where
@@ -16,13 +21,15 @@ import Data.Either (Either(..))
 import Data.Map (Map)
 import Data.Maybe (Maybe(..))
 import Effect (Effect)
-import Mu.CoreFn.ToJson (moduleToJson) as ReExport
+import Mu.CoreFn.ToJson (moduleToJson, moduleToJsonWith) as ReExport
 import Mu.CoreFn.Types (ModuleName)
 import Mu.Diagnostic (Diagnostic, DiagnosticSeverity(..), diagnosticsToPursJson, formatDiagnosticText, mkError) as ReExport
 import Mu.Diagnostic (Diagnostic, mkError)
-import Mu.Driver (CompiledModuleMem, ModuleManifestEntry, SourceInput) as ReExport
-import Mu.Driver (CompiledModuleMem, ModuleManifestEntry, SourceInput, compileIncrementalWith, compileModulesMem)
-import Mu.FFI.Host as Host
+import Mu.Driver (CacheSession, CompiledModuleMem, ModuleManifestEntry, PruneFilter, SourceInput) as ReExport
+import Mu.Driver (CacheSession, CompiledModuleMem, ModuleManifestEntry, PruneFilter, SourceInput, compileIncrementalWith, compileModulesMem, compileModulesMemWith)
+import Mu.Driver as Driver
+import Mu.Host (CodePointSource, DagPlan, MuHost, MuMinimalHost, MuPerfOps, PtrMemo(..), ReadFileItem, ReadResult, StatItem, WriteFileItem, WriteOutputItem, WriteResult, mkMuHost, ptrMemoApply, purePerfOps, purePtrMemo, runDagPure) as ReExport
+import Mu.Host (MuHost, MuPerfOps)
 import Mu.Module.Interface (ModuleInterface)
 
 version :: String
@@ -38,6 +45,7 @@ type CompileOptions =
   , quiet :: Boolean
   , expandGlobs :: Boolean
   , forceAll :: Boolean
+  , pruneFilter :: Maybe PruneFilter
   }
 
 defaultCompileOptions :: String -> CompileOptions
@@ -48,6 +56,7 @@ defaultCompileOptions outputDir =
   , quiet: true
   , expandGlobs: false
   , forceAll: false
+  , pruneFilter: Nothing
   }
 
 type CompileResult =
@@ -59,23 +68,25 @@ type CompileResult =
   , warnings :: Array Diagnostic
   }
 
--- | Incremental + DAG-parallel compilation from file paths (or globs when `expandGlobs` is true).
+-- | Incremental + DAG-parallel compilation from file paths (or globs when `expandGlobs` is true)
+-- | using an injected `MuHost` capability record (zero FFI required inside `mu`).
 -- | When `emitCoreFnJson` is `false`, skips `corefn.json` serialization and disk I/O completely,
 -- | delivering full TAST `CoreFn.Module` values directly in memory.
-compileFiles :: CompileOptions -> Array String -> Effect (Either (Array Diagnostic) CompileResult)
-compileFiles opts inputs =
-  compileFilesStreaming opts inputs (\_ -> pure unit)
+compileFilesWithHost :: MuHost -> CompileOptions -> Array String -> Effect (Either (Array Diagnostic) CompileResult)
+compileFilesWithHost host opts inputs =
+  compileFilesStreamingWithHost host opts inputs (\_ -> pure unit)
 
--- | Same as `compileFiles`, invoking `onLevel` as soon as each independent DAG level finishes
--- | typechecking (enables direct `mu -> pbo -> gopurs` pipelining).
-compileFilesStreaming
-  :: CompileOptions
+-- | Same as `compileFilesWithHost`, invoking `onLevel` as soon as each independent DAG level finishes
+-- | typechecking (enables direct `mu -> pbo -> <backend>` pipelining).
+compileFilesStreamingWithHost
+  :: MuHost
+  -> CompileOptions
   -> Array String
   -> (Array CompiledModuleMem -> Effect Unit)
   -> Effect (Either (Array Diagnostic) CompileResult)
-compileFilesStreaming opts inputs onLevel = do
+compileFilesStreamingWithHost host opts inputs onLevel = do
   paths <-
-    if opts.expandGlobs then Host.expandGlobs inputs
+    if opts.expandGlobs then host.expandGlobs inputs
     else pure inputs
   let
     cacheDir = case opts.cacheDir of
@@ -87,8 +98,9 @@ compileFilesStreaming opts inputs onLevel = do
       , emitCoreFnJson: opts.emitCoreFnJson
       , quiet: opts.quiet
       , forceAll: opts.forceAll
+      , pruneFilter: opts.pruneFilter
       }
-  res <- compileIncrementalWith incOpts onLevel paths
+  res <- compileIncrementalWith host incOpts onLevel paths
   pure case res of
     Left diags -> Left diags
     Right r ->
@@ -101,7 +113,52 @@ compileFilesStreaming opts inputs onLevel = do
         , warnings: r.warnings
         }
 
--- | Pure in-memory multi-module compilation from `(path, source)` pairs (zero disk I/O, zero JSON).
+-- | 100% pure PureScript in-memory multi-module compilation from `(path, source)` pairs
+-- | (zero disk I/O, zero JSON, zero `mu`-owned FFI).
 compileSourcesInMemory :: Array SourceInput -> Either (Array Diagnostic) (Array CompiledModuleMem)
 compileSourcesInMemory inputs =
   compileModulesMem false inputs
+
+-- | In-memory multi-module compilation with custom `MuPerfOps` overrides (e.g. native `PtrMemo`).
+compileSourcesInMemoryWith :: MuPerfOps -> Array SourceInput -> Either (Array Diagnostic) (Array CompiledModuleMem)
+compileSourcesInMemoryWith perf inputs =
+  compileModulesMemWith perf false inputs
+
+-- | Open a reusable cache session for repeated on-demand materialization within one build.
+openCacheSessionWithHost :: MuHost -> CompileOptions -> Effect (Either String CacheSession)
+openCacheSessionWithHost host opts =
+  let
+    cacheDir = case opts.cacheDir of
+      Just d -> d
+      Nothing -> opts.outputDir <> "/.mu-cache"
+  in
+    Driver.openCacheSession host cacheDir
+
+-- | Materialize a subset of modules using an open cache session (with optional source overrides).
+materializeFromSessionWithHost
+  :: MuHost
+  -> CacheSession
+  -> Array String
+  -> Map String String
+  -> Effect (Either (Array Diagnostic) { session :: CacheSession, modules :: Array CompiledModuleMem })
+materializeFromSessionWithHost = Driver.materializeFromSession
+
+-- | Lazily re-materialize a subset of clean cached modules directly from `.purs` + `externs.pack`.
+compileModulesFromCacheWithHost :: MuHost -> CompileOptions -> Array String -> Effect (Either (Array Diagnostic) (Array CompiledModuleMem))
+compileModulesFromCacheWithHost host opts targetKeys =
+  let
+    cacheDir = case opts.cacheDir of
+      Just d -> d
+      Nothing -> opts.outputDir <> "/.mu-cache"
+  in
+    Driver.compileModulesFromCache host cacheDir targetKeys
+
+-- | Re-materialize a single module from an alternate source text against cached deps in `externs.pack`.
+compileSourceFromCacheWithHost :: MuHost -> CompileOptions -> String -> String -> Effect (Either (Array Diagnostic) CompiledModuleMem)
+compileSourceFromCacheWithHost host opts modKey sourceText =
+  let
+    cacheDir = case opts.cacheDir of
+      Just d -> d
+      Nothing -> opts.outputDir <> "/.mu-cache"
+  in
+    Driver.compileSourceFromCache host cacheDir modKey sourceText

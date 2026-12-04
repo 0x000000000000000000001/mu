@@ -398,7 +398,46 @@ else
   ko "tcorefn JSON early cutoff failed ($user_mtime_before vs $user_mtime_after)"
 fi
 
-echo "=== 5. M7.2 Mu.Api in-memory library consumer (zero corefn.json I/O + streaming levels) ==="
+echo "=== 5. M7.2 / M11 Mu.Api zero-FFI isolation, pure compileSourcesInMemory & custom MuHost ==="
+if python3 - "$ROOT/src" <<'PY'
+import re, sys
+from pathlib import Path
+
+src_root = Path(sys.argv[1])
+mod_files = {}
+for p in src_root.rglob("*.purs"):
+    rel = p.relative_to(src_root).with_suffix("")
+    mod_name = ".".join(rel.parts)
+    mod_files[mod_name] = p
+
+visited = set()
+stack = ["Mu.Api"]
+forbidden = []
+while stack:
+    m = stack.pop()
+    if m in visited or m not in mod_files:
+        continue
+    visited.add(m)
+    text = mod_files[m].read_text()
+    for line in text.splitlines():
+        match = re.match(r"^\s*import\s+([A-Z][A-Za-z0-9_.]*)", line)
+        if not match:
+            continue
+        dep = match.group(1)
+        if dep == "Mu.FFI.Host" or dep == "Mu.Host.Default" or dep.startswith("Mu.Host.Default."):
+            forbidden.append((m, dep))
+        if dep in mod_files and dep not in visited:
+            stack.append(dep)
+
+assert "Mu.Driver" in visited and "Mu.Check" in visited and "Mu.CoreFn.ToJson" in visited, f"incomplete graph: {visited}"
+assert not forbidden, f"Mu.Api transitively imports forbidden host FFI modules: {forbidden}"
+PY
+then
+  ok "M11 Mu.Api transitive import graph has 0 imports of Mu.FFI.Host / Mu.Host.Default"
+else
+  ko "M11 Mu.Api transitive FFI isolation check failed"
+fi
+
 mkdir -p "$TMP/api-consumer/src" "$TMP/api-consumer/proj"
 ln -s "$ROOT/src" "$TMP/api-consumer/mu-src"
 ln -s "$ROOT/bootstrap" "$TMP/api-consumer/bootstrap"
@@ -424,16 +463,18 @@ module Main where
 import Prelude
 import Data.Array as Array
 import Data.Either (Either(..))
+import Data.Maybe (Maybe(..))
 import Effect (Effect)
-import Mu.Api (compileFilesStreaming, compileSourcesInMemory, defaultCompileOptions)
+import Mu.Api (compileFilesStreamingWithHost, compileSourcesInMemory, defaultCompileOptions, mkMuHost, moduleToJson)
 import Mu.FFI.Host as Host
+import Mu.Host.Default.ToJson as FastToJson
 
 main :: Effect Unit
 main = do
   let
     memRes = compileSourcesInMemory
-      [ { path: "B.purs", source: "module B where\nimport A (x)\ny = x\n" }
-      , { path: "A.purs", source: "module A where\nx = 1\n" }
+      [ { path: "B.purs", source: "module B where\nimport A (Box(..), x, f, h, msg)\ny = case Box x of\n  Box n -> n\n" }
+      , { path: "A.purs", source: "module A where\ndata Box = Box Int\nx = 1\nf = 3.25e1\nh = 0x2a\nmsg = \"hi\\nμ→ok\"\n" }
       ]
   case memRes of
     Left errs -> do
@@ -441,14 +482,32 @@ main = do
       Host.exitCode 1
     Right memMods -> do
       let
+        jsonParity =
+          Array.all (\m -> moduleToJson m.coreModule == FastToJson.moduleToJson m.coreModule) memMods
+        -- Build a minimal custom MuHost using mkMuHost (pure sequential parMap/runDag/purePerfOps/dir-pack)
+        customHost = mkMuHost
+          { expandGlobs: Host.expandGlobs
+          , readTextFile: Host.readTextFile
+          , writeTextFile: Host.writeTextFile
+          , statFile: \p -> do
+              xs <- Host.statFilesPar [ p ]
+              pure case Array.head xs of
+                Just st -> st
+                Nothing -> { path: p, exists: false, mtimeNs: "", size: 0 }
+          , mkdirAll: Host.mkdirAll
+          , fileExists: Host.fileExists
+          , sha256Hex: Host.sha256Hex
+          , printLine: Host.printLine
+          , printErrLine: Host.printErrLine
+          }
         opts = (defaultCompileOptions "api-out") { emitCoreFnJson = false, quiet = true }
-      res1 <- compileFilesStreaming opts [ "proj/B.purs", "proj/A.purs" ] (\lvl -> Host.printLine ("level:" <> Host.joinStrings "," (map (\m -> m.modKey) lvl)))
+      res1 <- compileFilesStreamingWithHost customHost opts [ "proj/B.purs", "proj/A.purs" ] (\lvl -> Host.printLine ("level:" <> Host.joinStrings "," (map (\m -> m.modKey) lvl)))
       case res1 of
         Left errs -> do
           Host.printErrLine ("stream1 err: " <> Host.joinStrings "; " (map (\e -> e.message) errs))
           Host.exitCode 1
         Right r1 -> do
-          res2 <- compileFilesStreaming opts [ "proj/B.purs", "proj/A.purs" ] (\lvl -> Host.printLine ("level2:" <> Host.joinStrings "," (map (\m -> m.modKey) lvl)))
+          res2 <- compileFilesStreamingWithHost customHost opts [ "proj/B.purs", "proj/A.purs" ] (\lvl -> Host.printLine ("level2:" <> Host.joinStrings "," (map (\m -> m.modKey) lvl)))
           case res2 of
             Left errs -> do
               Host.printErrLine ("stream2 err: " <> Host.joinStrings "; " (map (\e -> e.message) errs))
@@ -456,6 +515,7 @@ main = do
             Right r2 ->
               Host.printLine
                 ( "mem=" <> show (Array.length memMods)
+                  <> "|parity=" <> show jsonParity
                   <> "|c1=" <> show (Array.length r1.compiled)
                   <> "|k1=" <> show (Array.length r1.cachedKeys)
                   <> "|c2=" <> show (Array.length r2.compiled)
@@ -472,9 +532,9 @@ API_SRCS+=("src/Main.purs")
 (cd "$TMP/api-consumer/output" && GOWORK=off GOPROXY=off GOTOOLCHAIN=local go build -o "$TMP/api-consumer/app" ./main)
 api_out="$(cd "$TMP/api-consumer" && "$TMP/api-consumer/app")"
 json_count="$(find "$TMP/api-consumer/api-out" -name 'corefn.json' 2>/dev/null | wc -l | tr -d ' ')"
-expected_api=$'level:A\nlevel:B\nmem=2|c1=2|k1=0|c2=0|k2=2'
+expected_api=$'level:A\nlevel:B\nmem=2|parity=true|c1=2|k1=0|c2=0|k2=2'
 if [[ "$api_out" == "$expected_api" && "$json_count" == "0" ]]; then
-  ok "Mu.Api in-memory + streaming levels + zero corefn.json on disk + warm cache reuse"
+  ok "Mu.Api pure in-memory + pure/fast ToJson bit-for-bit parity + custom mkMuHost streaming + zero corefn.json + warm cache"
 else
   ko "Mu.Api consumer failed: out='$api_out' json_count=$json_count"
 fi
@@ -555,7 +615,7 @@ G_SRCS=()
 while IFS= read -r f; do
   G_SRCS+=("$f")
 done < <(find "$ROOT/bootstrap/lib" -name '*.purs' | sort)
-G_SRCS+=("$ROOT/src/Mu/FFI/Host.purs" "$TMP/exhaustivity/src/GuardsMain.purs")
+G_SRCS+=("$ROOT/src/Mu/Pure.purs" "$ROOT/src/Mu/CoreFn/Types.purs" "$ROOT/src/Mu/Host.purs" "$ROOT/src/Mu/FFI/Host.purs" "$TMP/exhaustivity/src/GuardsMain.purs")
 (cd "$TMP/exhaustivity" && "$MU_BIN" compile "${G_SRCS[@]}" -o output >/dev/null 2>&1)
 (cd "$TMP/exhaustivity" && "$GOPURS_BIN" --dev --main Main >/dev/null 2>&1)
 (cd "$TMP/exhaustivity/output" && GOWORK=off GOPROXY=off GOTOOLCHAIN=local go build -o "$TMP/exhaustivity/app" ./main)

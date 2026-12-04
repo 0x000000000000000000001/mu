@@ -2,11 +2,19 @@ module Mu.Module.Externs
   ( CachedInsts
   , ManifestEntry
   , encodeInterface
+  , encodeInterfaceWith
   , decodeInterface
+  , decodeInterfaceWith
   , encodeLocalInsts
+  , encodeLocalInstsWith
   , decodeLocalInsts
+  , decodeLocalInstsWith
   , encodeManifest
+  , encodeManifestWith
+  , encodeManifestEntry
+  , encodeManifestEntryWith
   , decodeManifest
+  , decodeManifestWith
   , formatVersion
   ) where
 
@@ -14,14 +22,13 @@ import Prelude
 
 import Data.Array as Array
 import Data.Either (Either(..))
-import Data.Foldable (foldl)
 import Data.Int as Int
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (ConstructorType(..), Meta(..), ModuleName, Qualified(..))
-import Mu.FFI.Host as Host
+import Mu.Pure (MuPerfOps, purePerfOps)
 import Mu.Module.Interface (ClassFunDep, ClassInfo, CtorInfo, InstanceInfo, ModuleInterface, NewtypeInfo, OpInfo, TypeSynInfo, VarBinding)
 import Mu.Syntax.Ast (Associativity(..))
 import Mu.Type.Types (Scheme, Ty(..), TyConstraint)
@@ -48,204 +55,348 @@ type ManifestEntry =
   , depHashes :: Array (Tuple String String)
   }
 
--- | O(N) chunked token builder to avoid O(N^2) snoc during serialization.
-data TokChunks
-  = TCNil
-  | TCCons (Array String) TokChunks
+-- | Monomorphic reverse linked list of lines: single pointer, zero `BoxRec`, zero `Array.snoc`.
+data StrList
+  = SLNil
+  | SLCons String StrList
 
-type Enc =
-  { chunks :: TokChunks
-  , cur :: Array String
-  }
+data ArrList
+  = ALNil
+  | ALCons (Array String) ArrList
 
-emptyEnc :: Enc
-emptyEnc = { chunks: TCNil, cur: [] }
+type Enc = StrList
+
+revStrList :: StrList -> StrList -> StrList
+revStrList xs acc = case xs of
+  SLNil -> acc
+  SLCons x rest -> revStrList rest (SLCons x acc)
+
+revArrList :: ArrList -> ArrList -> ArrList
+revArrList xs acc = case xs of
+  ALNil -> acc
+  ALCons x rest -> revArrList rest (ALCons x acc)
+
+pack8 :: StrList -> ArrList -> ArrList
+pack8 xs acc = case xs of
+  SLCons a (SLCons b (SLCons c (SLCons d (SLCons e (SLCons f (SLCons g (SLCons h rest))))))) ->
+    pack8 rest (ALCons [ a, b, c, d, e, f, g, h ] acc)
+  SLCons a (SLCons b (SLCons c (SLCons d (SLCons e (SLCons f (SLCons g SLNil)))))) ->
+    ALCons [ a, b, c, d, e, f, g ] acc
+  SLCons a (SLCons b (SLCons c (SLCons d (SLCons e (SLCons f SLNil))))) ->
+    ALCons [ a, b, c, d, e, f ] acc
+  SLCons a (SLCons b (SLCons c (SLCons d (SLCons e SLNil)))) ->
+    ALCons [ a, b, c, d, e ] acc
+  SLCons a (SLCons b (SLCons c (SLCons d SLNil))) ->
+    ALCons [ a, b, c, d ] acc
+  SLCons a (SLCons b (SLCons c SLNil)) ->
+    ALCons [ a, b, c ] acc
+  SLCons a (SLCons b SLNil) ->
+    ALCons [ a, b ] acc
+  SLCons a SLNil ->
+    ALCons [ a ] acc
+  SLNil -> acc
+
+packArr8 :: ArrList -> ArrList -> ArrList
+packArr8 xs acc = case xs of
+  ALCons a (ALCons b (ALCons c (ALCons d (ALCons e (ALCons f (ALCons g (ALCons h rest))))))) ->
+    packArr8 rest (ALCons (Array.concat [ a, b, c, d, e, f, g, h ]) acc)
+  ALCons a (ALCons b (ALCons c (ALCons d (ALCons e (ALCons f (ALCons g ALNil)))))) ->
+    ALCons (Array.concat [ a, b, c, d, e, f, g ]) acc
+  ALCons a (ALCons b (ALCons c (ALCons d (ALCons e (ALCons f ALNil))))) ->
+    ALCons (Array.concat [ a, b, c, d, e, f ]) acc
+  ALCons a (ALCons b (ALCons c (ALCons d (ALCons e ALNil)))) ->
+    ALCons (Array.concat [ a, b, c, d, e ]) acc
+  ALCons a (ALCons b (ALCons c (ALCons d ALNil))) ->
+    ALCons (Array.concat [ a, b, c, d ]) acc
+  ALCons a (ALCons b (ALCons c ALNil)) ->
+    ALCons (Array.concat [ a, b, c ]) acc
+  ALCons a (ALCons b ALNil) ->
+    ALCons (Array.concat [ a, b ]) acc
+  ALCons a ALNil ->
+    ALCons a acc
+  ALNil -> acc
+
+arrListToArray :: ArrList -> Array (Array String)
+arrListToArray xs = go xs []
+  where
+  go c acc = case c of
+    ALNil -> acc
+    ALCons x rest -> go rest (Array.snoc acc x)
+
+strListToArray :: StrList -> Array String
+strListToArray revSl =
+  let
+    fwd = revStrList revSl SLNil
+    chunks8Rev = pack8 fwd ALNil
+    chunks8Fwd = revArrList chunks8Rev ALNil
+    chunks64Rev = packArr8 chunks8Fwd ALNil
+    chunks64Fwd = revArrList chunks64Rev ALNil
+  in
+    Array.concat (arrListToArray chunks64Fwd)
 
 emit :: String -> Enc -> Enc
-emit s e =
-  if Array.length e.cur >= 128 then
-    { chunks: TCCons e.cur e.chunks, cur: [ s ] }
-  else
-    { chunks: e.chunks, cur: Array.snoc e.cur s }
+emit = SLCons
 
-emitStr :: String -> Enc -> Enc
-emitStr s e = emit (Host.escapeLine s) e
+emitStr :: (String -> String) -> String -> Enc -> Enc
+emitStr esc s e = SLCons (esc s) e
 
 emitInt :: Int -> Enc -> Enc
-emitInt n e = emit (show n) e
+emitInt n e = SLCons (show n) e
 
 emitBool :: Boolean -> Enc -> Enc
-emitBool b e = emit (if b then "1" else "0") e
+emitBool b e = SLCons (if b then "1" else "0") e
 
 emitArray :: forall a. (a -> Enc -> Enc) -> Array a -> Enc -> Enc
 emitArray f xs e0 =
-  foldl (\e x -> f x e) (emitInt (Array.length xs) e0) xs
+  let
+    n = Array.length xs
+    go i e =
+      if i >= n then e
+      else case Array.index xs i of
+        Just x -> go (i + 1) (f x e)
+        Nothing -> e
+  in
+    go 0 (emitInt n e0)
+
+emitStrArray :: (String -> String) -> Array String -> Enc -> Enc
+emitStrArray esc xs e0 =
+  let
+    n = Array.length xs
+    go i e =
+      if i >= n then e
+      else case Array.index xs i of
+        Just s -> go (i + 1) (SLCons (esc s) e)
+        Nothing -> e
+  in
+    go 0 (emitInt n e0)
+
+emitIntArray :: Array Int -> Enc -> Enc
+emitIntArray xs e0 =
+  let
+    n = Array.length xs
+    go i e =
+      if i >= n then e
+      else case Array.index xs i of
+        Just k -> go (i + 1) (SLCons (show k) e)
+        Nothing -> e
+  in
+    go 0 (emitInt n e0)
 
 emitMaybe :: forall a. (a -> Enc -> Enc) -> Maybe a -> Enc -> Enc
 emitMaybe f m e = case m of
-  Nothing -> emit "0" e
-  Just x -> f x (emit "1" e)
+  Nothing -> SLCons "0" e
+  Just x -> f x (SLCons "1" e)
 
-emitStrMap :: forall a. (a -> Enc -> Enc) -> Map String a -> Enc -> Enc
-emitStrMap f m e0 =
+emitStrMap :: forall a. (String -> String) -> (a -> Enc -> Enc) -> Map String a -> Enc -> Enc
+emitStrMap esc f m e0 =
   let pairs = Map.toUnfoldable m :: Array (Tuple String a)
-  in emitArray (\(Tuple k v) e -> f v (emitStr k e)) pairs e0
+  in emitArray (\(Tuple k v) e -> f v (SLCons (esc k) e)) pairs e0
 
-finishEnc :: Enc -> String
-finishEnc e =
-  let
-    rev cs out = case cs of
-      TCNil -> out
-      TCCons c rest -> rev rest (Array.cons c out)
-    allChunks = rev (TCCons e.cur e.chunks) []
-  in
-    Host.joinStrings "\n" (Array.concat allChunks)
+finishEnc :: MuPerfOps -> Enc -> String
+finishEnc perf e = perf.joinStrings "\n" (strListToArray e)
 
--- | Cursor-based flat token decoder backed by opaque O(1) LineBuf pointer (zero slice copies).
-type Dec =
-  { buf :: Host.LineBuf
-  , len :: Int
-  , idx :: Int
-  }
+-- | Immutable monomorphic decoder environment (single pointer in AOT backends; never copied or reboxed).
+data DecEnv = DecEnv (String -> String) (Array String) Int
 
-type DecRes a = Either String (Tuple a Dec)
+type DecRes a = Either String (Tuple a Int)
 
-mkDec :: String -> Dec
-mkDec s =
-  let buf = Host.mkLineBuf s
-  in { buf, len: Host.lineBufLen buf, idx: 0 }
+mkDecEnv :: MuPerfOps -> String -> DecEnv
+mkDecEnv perf s = mkDecEnvFromLines perf.unescapeLine (perf.splitLines s)
 
-nextRaw :: Dec -> DecRes String
-nextRaw d =
-  if d.idx >= d.len then Left "unexpected EOF in externs"
-  else Right (Tuple (Host.lineBufAt d.idx d.buf) (d { idx = d.idx + 1 }))
+mkDecEnvFromLines :: (String -> String) -> Array String -> DecEnv
+mkDecEnvFromLines unesc lines = DecEnv unesc lines (Array.length lines)
 
-decStr :: Dec -> DecRes String
-decStr d = case nextRaw d of
+nextRaw :: DecEnv -> Int -> DecRes String
+nextRaw (DecEnv _ lines len) idx =
+  if idx >= len then Left "unexpected EOF in externs"
+  else
+    let
+      line = case Array.index lines idx of
+        Just s -> s
+        Nothing -> ""
+    in
+      Right (Tuple line (idx + 1))
+
+decStr :: DecEnv -> Int -> DecRes String
+decStr (DecEnv unesc lines len) idx =
+  if idx >= len then Left "unexpected EOF in externs"
+  else
+    let
+      line = case Array.index lines idx of
+        Just s -> s
+        Nothing -> ""
+    in
+      Right (Tuple (unesc line) (idx + 1))
+
+decInt :: DecEnv -> Int -> DecRes Int
+decInt env idx = case nextRaw env idx of
   Left err -> Left err
-  Right (Tuple s d1) -> Right (Tuple (Host.unescapeLine s) d1)
-
-decInt :: Dec -> DecRes Int
-decInt d = case nextRaw d of
-  Left err -> Left err
-  Right (Tuple s d1) -> case Int.fromString s of
+  Right (Tuple s i1) -> case Int.fromString s of
     Nothing -> Left ("invalid int in externs: " <> s)
-    Just n -> Right (Tuple n d1)
+    Just n -> Right (Tuple n i1)
 
-decBool :: Dec -> DecRes Boolean
-decBool d = case nextRaw d of
+decBool :: DecEnv -> Int -> DecRes Boolean
+decBool env idx = case nextRaw env idx of
   Left err -> Left err
-  Right (Tuple s d1) ->
-    if s == "1" then Right (Tuple true d1)
-    else if s == "0" then Right (Tuple false d1)
+  Right (Tuple s i1) ->
+    if s == "1" then Right (Tuple true i1)
+    else if s == "0" then Right (Tuple false i1)
     else Left ("invalid bool in externs: " <> s)
 
 data ArrChunks a
   = ACNil
   | ACCons (Array a) (ArrChunks a)
 
-decArray :: forall a. (Dec -> DecRes a) -> Dec -> DecRes (Array a)
-decArray f d0 = case decInt d0 of
+decArray :: forall a. (DecEnv -> Int -> DecRes a) -> DecEnv -> Int -> DecRes (Array a)
+decArray f env i0 = case decInt env i0 of
   Left err -> Left err
-  Right (Tuple n d1) ->
-    if n <= 64 then goSmall n d1 []
-    else goChunked n d1 ACNil []
+  Right (Tuple n i1) ->
+    if n <= 64 then goSmall n i1 []
+    else goChunked n i1 ACNil []
   where
-  goSmall rem d acc =
-    if rem <= 0 then Right (Tuple acc d)
-    else case f d of
+  goSmall rem idx acc =
+    if rem <= 0 then Right (Tuple acc idx)
+    else case f env idx of
       Left err -> Left err
-      Right (Tuple x d') -> goSmall (rem - 1) d' (Array.snoc acc x)
+      Right (Tuple x i') -> goSmall (rem - 1) i' (Array.snoc acc x)
 
-  goChunked rem d chunks cur =
+  goChunked rem idx chunks cur =
     if rem <= 0 then
-      Right (Tuple (Array.concat (revChunks (ACCons cur chunks) [])) d)
-    else case f d of
+      Right (Tuple (Array.concat (revChunks (ACCons cur chunks) [])) idx)
+    else case f env idx of
       Left err -> Left err
-      Right (Tuple x d') ->
+      Right (Tuple x i') ->
         if Array.length cur >= 64 then
-          goChunked (rem - 1) d' (ACCons cur chunks) [ x ]
+          goChunked (rem - 1) i' (ACCons cur chunks) [ x ]
         else
-          goChunked (rem - 1) d' chunks (Array.snoc cur x)
+          goChunked (rem - 1) i' chunks (Array.snoc cur x)
 
   revChunks cs out = case cs of
     ACNil -> out
     ACCons c rest -> revChunks rest (Array.cons c out)
 
-decMaybe :: forall a. (Dec -> DecRes a) -> Dec -> DecRes (Maybe a)
-decMaybe f d0 = case nextRaw d0 of
+decStrArray :: DecEnv -> Int -> DecRes (Array String)
+decStrArray env@(DecEnv unesc lines len) i0 = case decInt env i0 of
   Left err -> Left err
-  Right (Tuple tag d1) ->
-    if tag == "0" then Right (Tuple Nothing d1)
-    else if tag == "1" then case f d1 of
+  Right (Tuple n i1) ->
+    if i1 + n > len then Left "unexpected EOF in externs"
+    else Right (Tuple (go n i1 SLNil) (i1 + n))
+  where
+  go rem idx acc =
+    if rem <= 0 then strListToArray acc
+    else
+      let
+        s = case Array.index lines idx of
+          Just raw -> unesc raw
+          Nothing -> ""
+      in
+        go (rem - 1) (idx + 1) (SLCons s acc)
+
+decIntArray :: DecEnv -> Int -> DecRes (Array Int)
+decIntArray env i0 = case decInt env i0 of
+  Left err -> Left err
+  Right (Tuple n i1) -> go n i1 []
+  where
+  go rem idx acc =
+    if rem <= 0 then Right (Tuple acc idx)
+    else case decInt env idx of
       Left err -> Left err
-      Right (Tuple x d2) -> Right (Tuple (Just x) d2)
+      Right (Tuple k i') -> go (rem - 1) i' (Array.snoc acc k)
+
+decStrPairArray :: DecEnv -> Int -> DecRes (Array (Tuple String String))
+decStrPairArray env@(DecEnv unesc lines len) i0 = case decInt env i0 of
+  Left err -> Left err
+  Right (Tuple n i1) ->
+    if i1 + n * 2 > len then Left "unexpected EOF in externs"
+    else go n i1 []
+  where
+  go rem idx acc =
+    if rem <= 0 then Right (Tuple acc idx)
+    else
+      let
+        k = case Array.index lines idx of
+          Just raw -> unesc raw
+          Nothing -> ""
+        v = case Array.index lines (idx + 1) of
+          Just raw -> unesc raw
+          Nothing -> ""
+      in
+        go (rem - 1) (idx + 2) (Array.snoc acc (Tuple k v))
+
+decMaybe :: forall a. (DecEnv -> Int -> DecRes a) -> DecEnv -> Int -> DecRes (Maybe a)
+decMaybe f env i0 = case nextRaw env i0 of
+  Left err -> Left err
+  Right (Tuple tag i1) ->
+    if tag == "0" then Right (Tuple Nothing i1)
+    else if tag == "1" then case f env i1 of
+      Left err -> Left err
+      Right (Tuple x i2) -> Right (Tuple (Just x) i2)
     else Left ("invalid maybe tag in externs: " <> tag)
 
-decStrMap :: forall a. (Dec -> DecRes a) -> Dec -> DecRes (Map String a)
-decStrMap f d0 = case decInt d0 of
+decStrMap :: forall a. (DecEnv -> Int -> DecRes a) -> DecEnv -> Int -> DecRes (Map String a)
+decStrMap f env i0 = case decInt env i0 of
   Left err -> Left err
-  Right (Tuple n d1) -> go n d1 Map.empty
+  Right (Tuple n i1) -> go n i1 Map.empty
   where
-  go rem d acc =
-    if rem <= 0 then Right (Tuple acc d)
-    else case decStr d of
+  go rem idx acc =
+    if rem <= 0 then Right (Tuple acc idx)
+    else case decStr env idx of
       Left err -> Left err
-      Right (Tuple k d1) -> case f d1 of
+      Right (Tuple k i1) -> case f env i1 of
         Left err -> Left err
-        Right (Tuple v d2) -> go (rem - 1) d2 (Map.insert k v acc)
+        Right (Tuple v i2) -> go (rem - 1) i2 (Map.insert k v acc)
 
 -- | Core type codecs
 
-encModName :: ModuleName -> Enc -> Enc
-encModName = emitArray emitStr
+encModName :: (String -> String) -> ModuleName -> Enc -> Enc
+encModName esc = emitStrArray esc
 
-decModName :: Dec -> DecRes ModuleName
-decModName = decArray decStr
+decModName :: DecEnv -> Int -> DecRes ModuleName
+decModName = decStrArray
 
-encQualified :: Qualified String -> Enc -> Enc
-encQualified (Qualified mm s) e = emitStr s (emitMaybe encModName mm e)
+encQualified :: (String -> String) -> Qualified String -> Enc -> Enc
+encQualified esc (Qualified mm s) e = emitStr esc s (emitMaybe (encModName esc) mm e)
 
-decQualified :: Dec -> DecRes (Qualified String)
-decQualified d0 = do
-  Tuple mm d1 <- decMaybe decModName d0
-  Tuple s d2 <- decStr d1
-  Right (Tuple (Qualified mm s) d2)
+decQualified :: DecEnv -> Int -> DecRes (Qualified String)
+decQualified env i0 = do
+  Tuple mm i1 <- decMaybe decModName env i0
+  Tuple s i2 <- decStr env i1
+  Right (Tuple (Qualified mm s) i2)
 
 encCtorType :: ConstructorType -> Enc -> Enc
 encCtorType ct e = case ct of
   ProductType -> emit "P" e
   SumType -> emit "S" e
 
-decCtorType :: Dec -> DecRes ConstructorType
-decCtorType d0 = do
-  Tuple tag d1 <- nextRaw d0
-  if tag == "P" then Right (Tuple ProductType d1)
-  else if tag == "S" then Right (Tuple SumType d1)
+decCtorType :: DecEnv -> Int -> DecRes ConstructorType
+decCtorType env i0 = do
+  Tuple tag i1 <- nextRaw env i0
+  if tag == "P" then Right (Tuple ProductType i1)
+  else if tag == "S" then Right (Tuple SumType i1)
   else Left ("invalid ConstructorType: " <> tag)
 
-encMeta :: Meta -> Enc -> Enc
-encMeta m e = case m of
-  IsConstructor ct fs -> emitArray emitStr fs (encCtorType ct (emit "C" e))
+encMeta :: (String -> String) -> Meta -> Enc -> Enc
+encMeta esc m e = case m of
+  IsConstructor ct fs -> emitStrArray esc fs (encCtorType ct (emit "C" e))
   IsNewtype -> emit "N" e
   IsTypeClassConstructor -> emit "T" e
   IsForeign -> emit "F" e
   IsWhere -> emit "W" e
   IsSyntheticApp -> emit "A" e
 
-decMeta :: Dec -> DecRes Meta
-decMeta d0 = do
-  Tuple tag d1 <- nextRaw d0
+decMeta :: DecEnv -> Int -> DecRes Meta
+decMeta env i0 = do
+  Tuple tag i1 <- nextRaw env i0
   case tag of
     "C" -> do
-      Tuple ct d2 <- decCtorType d1
-      Tuple fs d3 <- decArray decStr d2
-      Right (Tuple (IsConstructor ct fs) d3)
-    "N" -> Right (Tuple IsNewtype d1)
-    "T" -> Right (Tuple IsTypeClassConstructor d1)
-    "F" -> Right (Tuple IsForeign d1)
-    "W" -> Right (Tuple IsWhere d1)
-    "A" -> Right (Tuple IsSyntheticApp d1)
+      Tuple ct i2 <- decCtorType env i1
+      Tuple fs i3 <- decStrArray env i2
+      Right (Tuple (IsConstructor ct fs) i3)
+    "N" -> Right (Tuple IsNewtype i1)
+    "T" -> Right (Tuple IsTypeClassConstructor i1)
+    "F" -> Right (Tuple IsForeign i1)
+    "W" -> Right (Tuple IsWhere i1)
+    "A" -> Right (Tuple IsSyntheticApp i1)
     _ -> Left ("invalid Meta tag: " <> tag)
 
 encAssoc :: Associativity -> Enc -> Enc
@@ -254,19 +405,19 @@ encAssoc a e = case a of
   InfixLeft -> emit "L" e
   InfixRight -> emit "R" e
 
-decAssoc :: Dec -> DecRes Associativity
-decAssoc d0 = do
-  Tuple tag d1 <- nextRaw d0
+decAssoc :: DecEnv -> Int -> DecRes Associativity
+decAssoc env i0 = do
+  Tuple tag i1 <- nextRaw env i0
   case tag of
-    "N" -> Right (Tuple InfixNone d1)
-    "L" -> Right (Tuple InfixLeft d1)
-    "R" -> Right (Tuple InfixRight d1)
+    "N" -> Right (Tuple InfixNone i1)
+    "L" -> Right (Tuple InfixLeft i1)
+    "R" -> Right (Tuple InfixRight i1)
     _ -> Left ("invalid Associativity: " <> tag)
 
-encTy :: Ty -> Enc -> Enc
-encTy ty e = case ty of
+encTy :: (String -> String) -> Ty -> Enc -> Enc
+encTy esc ty e = case ty of
   TMeta n -> emitInt n (emit "M" e)
-  TRigid s -> emitStr s (emit "R" e)
+  TRigid s -> emitStr esc s (emit "R" e)
   TInt -> emit "I" e
   TNumber -> emit "D" e
   TString -> emit "S" e
@@ -274,317 +425,376 @@ encTy ty e = case ty of
   TChar -> emit "C" e
   TUnit -> emit "U" e
   TAny -> emit "Y" e
-  TArray t -> encTy t (emit "A" e)
-  TAdt fqn args -> emitArray encTy args (emitArray emitStr fqn (emit "T" e))
-  TApp h args -> emitArray encTy args (encTy h (emit "P" e))
-  TFunc a b -> encTy b (encTy a (emit "F" e))
-  TRecord r -> encTy r (emit "O" e)
-  TRow fs tail -> emitMaybe encTy tail (emitArray (\(Tuple k v) e' -> encTy v (emitStr k e')) fs (emit "W" e))
-  TForall vs body -> encTy body (emitArray emitStr vs (emit "Q" e))
-  TConstrained cs body -> encTy body (emitArray encConstraint cs (emit "K" e))
+  TArray t -> encTy esc t (emit "A" e)
+  TAdt fqn args -> encTyArray esc args (emitStrArray esc fqn (emit "T" e))
+  TApp h args -> encTyArray esc args (encTy esc h (emit "P" e))
+  TFunc a b -> encTy esc b (encTy esc a (emit "F" e))
+  TRecord r -> encTy esc r (emit "O" e)
+  TRow fs tail -> emitMaybe (encTy esc) tail (encRowFields esc fs (emit "W" e))
+  TForall vs body -> encTy esc body (emitStrArray esc vs (emit "Q" e))
+  TConstrained cs body -> encTy esc body (encConstraintArray esc cs (emit "K" e))
 
-decTy :: Dec -> DecRes Ty
-decTy d0 = do
-  Tuple tag d1 <- nextRaw d0
+encTyArray :: (String -> String) -> Array Ty -> Enc -> Enc
+encTyArray esc xs e0 =
+  let
+    n = Array.length xs
+    go i e =
+      if i >= n then e
+      else case Array.index xs i of
+        Just t -> go (i + 1) (encTy esc t e)
+        Nothing -> e
+  in
+    go 0 (emitInt n e0)
+
+encRowFields :: (String -> String) -> Array (Tuple String Ty) -> Enc -> Enc
+encRowFields esc fs e0 =
+  let
+    n = Array.length fs
+    go i e =
+      if i >= n then e
+      else case Array.index fs i of
+        Just (Tuple k v) -> go (i + 1) (encTy esc v (SLCons (esc k) e))
+        Nothing -> e
+  in
+    go 0 (emitInt n e0)
+
+encConstraintArray :: (String -> String) -> Array TyConstraint -> Enc -> Enc
+encConstraintArray esc cs e0 =
+  let
+    n = Array.length cs
+    go i e =
+      if i >= n then e
+      else case Array.index cs i of
+        Just c -> go (i + 1) (encConstraint esc c e)
+        Nothing -> e
+  in
+    go 0 (emitInt n e0)
+
+decTy :: DecEnv -> Int -> DecRes Ty
+decTy env i0 = do
+  Tuple tag i1 <- nextRaw env i0
   case tag of
     "M" -> do
-      Tuple n d2 <- decInt d1
-      Right (Tuple (TMeta n) d2)
+      Tuple n i2 <- decInt env i1
+      Right (Tuple (TMeta n) i2)
     "R" -> do
-      Tuple s d2 <- decStr d1
-      Right (Tuple (TRigid s) d2)
-    "I" -> Right (Tuple TInt d1)
-    "D" -> Right (Tuple TNumber d1)
-    "S" -> Right (Tuple TString d1)
-    "B" -> Right (Tuple TBoolean d1)
-    "C" -> Right (Tuple TChar d1)
-    "U" -> Right (Tuple TUnit d1)
-    "Y" -> Right (Tuple TAny d1)
+      Tuple s i2 <- decStr env i1
+      Right (Tuple (TRigid s) i2)
+    "I" -> Right (Tuple TInt i1)
+    "D" -> Right (Tuple TNumber i1)
+    "S" -> Right (Tuple TString i1)
+    "B" -> Right (Tuple TBoolean i1)
+    "C" -> Right (Tuple TChar i1)
+    "U" -> Right (Tuple TUnit i1)
+    "Y" -> Right (Tuple TAny i1)
     "A" -> do
-      Tuple t d2 <- decTy d1
-      Right (Tuple (TArray t) d2)
+      Tuple t i2 <- decTy env i1
+      Right (Tuple (TArray t) i2)
     "T" -> do
-      Tuple fqn d2 <- decArray decStr d1
-      Tuple args d3 <- decArray decTy d2
-      Right (Tuple (TAdt fqn args) d3)
+      Tuple fqn i2 <- decStrArray env i1
+      Tuple args i3 <- decArray decTy env i2
+      Right (Tuple (TAdt fqn args) i3)
     "P" -> do
-      Tuple h d2 <- decTy d1
-      Tuple args d3 <- decArray decTy d2
-      Right (Tuple (TApp h args) d3)
+      Tuple h i2 <- decTy env i1
+      Tuple args i3 <- decArray decTy env i2
+      Right (Tuple (TApp h args) i3)
     "F" -> do
-      Tuple a d2 <- decTy d1
-      Tuple b d3 <- decTy d2
-      Right (Tuple (TFunc a b) d3)
+      Tuple a i2 <- decTy env i1
+      Tuple b i3 <- decTy env i2
+      Right (Tuple (TFunc a b) i3)
     "O" -> do
-      Tuple r d2 <- decTy d1
-      Right (Tuple (TRecord r) d2)
+      Tuple r i2 <- decTy env i1
+      Right (Tuple (TRecord r) i2)
     "W" -> do
-      Tuple fs d2 <- decArray decRowField d1
-      Tuple tail d3 <- decMaybe decTy d2
-      Right (Tuple (TRow fs tail) d3)
+      Tuple fs i2 <- decArray decRowField env i1
+      Tuple tail i3 <- decMaybe decTy env i2
+      Right (Tuple (TRow fs tail) i3)
     "Q" -> do
-      Tuple vs d2 <- decArray decStr d1
-      Tuple body d3 <- decTy d2
-      Right (Tuple (TForall vs body) d3)
+      Tuple vs i2 <- decStrArray env i1
+      Tuple body i3 <- decTy env i2
+      Right (Tuple (TForall vs body) i3)
     "K" -> do
-      Tuple cs d2 <- decArray decConstraint d1
-      Tuple body d3 <- decTy d2
-      Right (Tuple (TConstrained cs body) d3)
+      Tuple cs i2 <- decArray decConstraint env i1
+      Tuple body i3 <- decTy env i2
+      Right (Tuple (TConstrained cs body) i3)
     _ -> Left ("invalid Ty tag: " <> tag)
   where
-  decRowField d = do
-    Tuple k d1 <- decStr d
-    Tuple v d2 <- decTy d1
-    Right (Tuple (Tuple k v) d2)
+  decRowField e i = do
+    Tuple k i1 <- decStr e i
+    Tuple v i2 <- decTy e i1
+    Right (Tuple (Tuple k v) i2)
 
-encConstraint :: TyConstraint -> Enc -> Enc
-encConstraint c e = emitArray encTy c.args (emitArray emitStr c.classFqn e)
+encConstraint :: (String -> String) -> TyConstraint -> Enc -> Enc
+encConstraint esc c e = encTyArray esc c.args (emitStrArray esc c.classFqn e)
 
-decConstraint :: Dec -> DecRes TyConstraint
-decConstraint d0 = do
-  Tuple classFqn d1 <- decArray decStr d0
-  Tuple args d2 <- decArray decTy d1
-  Right (Tuple { classFqn, args } d2)
+decConstraint :: DecEnv -> Int -> DecRes TyConstraint
+decConstraint env i0 = do
+  Tuple classFqn i1 <- decStrArray env i0
+  Tuple args i2 <- decArray decTy env i1
+  Right (Tuple { classFqn, args } i2)
 
-encScheme :: Scheme -> Enc -> Enc
-encScheme sc e =
-  encTy sc.ty (emitArray encConstraint sc.constraints (emitArray emitStr sc.vars e))
+encScheme :: (String -> String) -> Scheme -> Enc -> Enc
+encScheme esc sc e =
+  encTy esc sc.ty (encConstraintArray esc sc.constraints (emitStrArray esc sc.vars e))
 
-decScheme :: Dec -> DecRes Scheme
-decScheme d0 = do
-  Tuple vars d1 <- decArray decStr d0
-  Tuple constraints d2 <- decArray decConstraint d1
-  Tuple ty d3 <- decTy d2
-  Right (Tuple { vars, constraints, ty } d3)
+decScheme :: DecEnv -> Int -> DecRes Scheme
+decScheme env i0 = do
+  Tuple vars i1 <- decStrArray env i0
+  Tuple constraints i2 <- decArray decConstraint env i1
+  Tuple ty i3 <- decTy env i2
+  Right (Tuple { vars, constraints, ty } i3)
 
-encTypeSynInfo :: TypeSynInfo -> Enc -> Enc
-encTypeSynInfo s e = encTy s.bodyTy (emitArray emitStr s.vars e)
+encTypeSynInfo :: (String -> String) -> TypeSynInfo -> Enc -> Enc
+encTypeSynInfo esc s e = encTy esc s.bodyTy (emitStrArray esc s.vars e)
 
-decTypeSynInfo :: Dec -> DecRes TypeSynInfo
-decTypeSynInfo d0 = do
-  Tuple vars d1 <- decArray decStr d0
-  Tuple bodyTy d2 <- decTy d1
-  Right (Tuple { vars, bodyTy } d2)
+decTypeSynInfo :: DecEnv -> Int -> DecRes TypeSynInfo
+decTypeSynInfo env i0 = do
+  Tuple vars i1 <- decStrArray env i0
+  Tuple bodyTy i2 <- decTy env i1
+  Right (Tuple { vars, bodyTy } i2)
 
-encCtorInfo :: CtorInfo -> Enc -> Enc
-encCtorInfo ci e =
-  encScheme ci.scheme
-    (encTy ci.resultType
-      (emitArray encTy ci.fieldTypes
-        (emitArray emitStr ci.typeVars
-          (emitArray emitStr ci.fieldNames
+encCtorInfo :: (String -> String) -> CtorInfo -> Enc -> Enc
+encCtorInfo esc ci e =
+  encScheme esc ci.scheme
+    (encTy esc ci.resultType
+      (encTyArray esc ci.fieldTypes
+        (emitStrArray esc ci.typeVars
+          (emitStrArray esc ci.fieldNames
             (emitBool ci.isNewtype
               (encCtorType ci.ctorType
-                (encQualified ci.ctorName
-                  (encQualified ci.typeName e))))))))
+                (encQualified esc ci.ctorName
+                  (encQualified esc ci.typeName e))))))))
 
-decCtorInfo :: Dec -> DecRes CtorInfo
-decCtorInfo d0 = do
-  Tuple typeName d1 <- decQualified d0
-  Tuple ctorName d2 <- decQualified d1
-  Tuple ctorType d3 <- decCtorType d2
-  Tuple isNewtype d4 <- decBool d3
-  Tuple fieldNames d5 <- decArray decStr d4
-  Tuple typeVars d6 <- decArray decStr d5
-  Tuple fieldTypes d7 <- decArray decTy d6
-  Tuple resultType d8 <- decTy d7
-  Tuple scheme d9 <- decScheme d8
-  Right (Tuple { typeName, ctorName, ctorType, isNewtype, fieldNames, typeVars, fieldTypes, resultType, scheme } d9)
+decCtorInfo :: DecEnv -> Int -> DecRes CtorInfo
+decCtorInfo env i0 = do
+  Tuple typeName i1 <- decQualified env i0
+  Tuple ctorName i2 <- decQualified env i1
+  Tuple ctorType i3 <- decCtorType env i2
+  Tuple isNewtype i4 <- decBool env i3
+  Tuple fieldNames i5 <- decStrArray env i4
+  Tuple typeVars i6 <- decStrArray env i5
+  Tuple fieldTypes i7 <- decArray decTy env i6
+  Tuple resultType i8 <- decTy env i7
+  Tuple scheme i9 <- decScheme env i8
+  Right (Tuple { typeName, ctorName, ctorType, isNewtype, fieldNames, typeVars, fieldTypes, resultType, scheme } i9)
 
-encVarBinding :: VarBinding -> Enc -> Enc
-encVarBinding vb e =
-  emitMaybe encMeta vb.meta (encQualified vb.qualified (encScheme vb.scheme e))
+encVarBinding :: (String -> String) -> VarBinding -> Enc -> Enc
+encVarBinding esc vb e =
+  emitMaybe (encMeta esc) vb.meta (encQualified esc vb.qualified (encScheme esc vb.scheme e))
 
-decVarBinding :: Dec -> DecRes VarBinding
-decVarBinding d0 = do
-  Tuple scheme d1 <- decScheme d0
-  Tuple qualified d2 <- decQualified d1
-  Tuple meta d3 <- decMaybe decMeta d2
-  Right (Tuple { scheme, qualified, meta } d3)
+decVarBinding :: DecEnv -> Int -> DecRes VarBinding
+decVarBinding env i0 = do
+  Tuple scheme i1 <- decScheme env i0
+  Tuple qualified i2 <- decQualified env i1
+  Tuple meta i3 <- decMaybe decMeta env i2
+  Right (Tuple { scheme, qualified, meta } i3)
 
 encFunDep :: ClassFunDep -> Enc -> Enc
-encFunDep fd e = emitArray emitInt fd.rhs (emitArray emitInt fd.lhs e)
+encFunDep fd e = emitIntArray fd.rhs (emitIntArray fd.lhs e)
 
-decFunDep :: Dec -> DecRes ClassFunDep
-decFunDep d0 = do
-  Tuple lhs d1 <- decArray decInt d0
-  Tuple rhs d2 <- decArray decInt d1
-  Right (Tuple { lhs, rhs } d2)
+decFunDep :: DecEnv -> Int -> DecRes ClassFunDep
+decFunDep env i0 = do
+  Tuple lhs i1 <- decIntArray env i0
+  Tuple rhs i2 <- decIntArray env i1
+  Right (Tuple { lhs, rhs } i2)
 
-encClassInfo :: ClassInfo -> Enc -> Enc
-encClassInfo ci e =
-  emitArray (\(Tuple k v) e' -> encTy v (emitStr k e')) ci.methods
-    (emitArray encConstraint ci.superclasses
+encClassInfo :: (String -> String) -> ClassInfo -> Enc -> Enc
+encClassInfo esc ci e =
+  encRowFields esc ci.methods
+    (encConstraintArray esc ci.superclasses
       (emitArray encFunDep ci.fundeps
-        (emitArray emitStr ci.typeVars
-          (emitStr ci.dictCtorName
-            (emitStr ci.name
-              (encModName ci.modName
-                (emitArray emitStr ci.fqn e)))))))
+        (emitStrArray esc ci.typeVars
+          (emitStr esc ci.dictCtorName
+            (emitStr esc ci.name
+              (encModName esc ci.modName
+                (emitStrArray esc ci.fqn e)))))))
 
-decClassInfo :: Dec -> DecRes ClassInfo
-decClassInfo d0 = do
-  Tuple fqn d1 <- decArray decStr d0
-  Tuple modName d2 <- decModName d1
-  Tuple name d3 <- decStr d2
-  Tuple dictCtorName d4 <- decStr d3
-  Tuple typeVars d5 <- decArray decStr d4
-  Tuple fundeps d6 <- decArray decFunDep d5
-  Tuple superclasses d7 <- decArray decConstraint d6
-  Tuple methods d8 <- decArray decMethod d7
-  Right (Tuple { fqn, modName, name, dictCtorName, typeVars, fundeps, superclasses, methods } d8)
+decClassInfo :: DecEnv -> Int -> DecRes ClassInfo
+decClassInfo env i0 = do
+  Tuple fqn i1 <- decStrArray env i0
+  Tuple modName i2 <- decModName env i1
+  Tuple name i3 <- decStr env i2
+  Tuple dictCtorName i4 <- decStr env i3
+  Tuple typeVars i5 <- decStrArray env i4
+  Tuple fundeps i6 <- decArray decFunDep env i5
+  Tuple superclasses i7 <- decArray decConstraint env i6
+  Tuple methods i8 <- decArray decMethod env i7
+  Right (Tuple { fqn, modName, name, dictCtorName, typeVars, fundeps, superclasses, methods } i8)
   where
-  decMethod d = do
-    Tuple k d1 <- decStr d
-    Tuple v d2 <- decTy d1
-    Right (Tuple (Tuple k v) d2)
+  decMethod e i = do
+    Tuple k i1 <- decStr e i
+    Tuple v i2 <- decTy e i1
+    Right (Tuple (Tuple k v) i2)
 
-encInstanceInfo :: InstanceInfo -> Enc -> Enc
-encInstanceInfo ii e =
-  emitArray encTy ii.args
-    (emitArray encConstraint ii.constraints
-      (emitArray emitStr ii.typeVars
-        (emitArray emitStr ii.classFqn
-          (emitStr ii.name
-            (encModName ii.modName e)))))
+encInstanceInfo :: (String -> String) -> InstanceInfo -> Enc -> Enc
+encInstanceInfo esc ii e =
+  encTyArray esc ii.args
+    (encConstraintArray esc ii.constraints
+      (emitStrArray esc ii.typeVars
+        (emitStrArray esc ii.classFqn
+          (emitStr esc ii.name
+            (encModName esc ii.modName e)))))
 
-decInstanceInfo :: Dec -> DecRes InstanceInfo
-decInstanceInfo d0 = do
-  Tuple modName d1 <- decModName d0
-  Tuple name d2 <- decStr d1
-  Tuple classFqn d3 <- decArray decStr d2
-  Tuple typeVars d4 <- decArray decStr d3
-  Tuple constraints d5 <- decArray decConstraint d4
-  Tuple args d6 <- decArray decTy d5
-  Right (Tuple { modName, name, classFqn, typeVars, constraints, args } d6)
+decInstanceInfo :: DecEnv -> Int -> DecRes InstanceInfo
+decInstanceInfo env i0 = do
+  Tuple modName i1 <- decModName env i0
+  Tuple name i2 <- decStr env i1
+  Tuple classFqn i3 <- decStrArray env i2
+  Tuple typeVars i4 <- decStrArray env i3
+  Tuple constraints i5 <- decArray decConstraint env i4
+  Tuple args i6 <- decArray decTy env i5
+  Right (Tuple { modName, name, classFqn, typeVars, constraints, args } i6)
 
-encOpInfo :: OpInfo -> Enc -> Enc
-encOpInfo oi e =
-  encVarBinding oi.targetBinding
-    (emitStr oi.targetName
-      (encModName oi.targetMod
+encOpInfo :: (String -> String) -> OpInfo -> Enc -> Enc
+encOpInfo esc oi e =
+  encVarBinding esc oi.targetBinding
+    (emitStr esc oi.targetName
+      (encModName esc oi.targetMod
         (emitInt oi.prec
           (encAssoc oi.assoc e))))
 
-decOpInfo :: Dec -> DecRes OpInfo
-decOpInfo d0 = do
-  Tuple assoc d1 <- decAssoc d0
-  Tuple prec d2 <- decInt d1
-  Tuple targetMod d3 <- decModName d2
-  Tuple targetName d4 <- decStr d3
-  Tuple targetBinding d5 <- decVarBinding d4
-  Right (Tuple { assoc, prec, targetMod, targetName, targetBinding } d5)
+decOpInfo :: DecEnv -> Int -> DecRes OpInfo
+decOpInfo env i0 = do
+  Tuple assoc i1 <- decAssoc env i0
+  Tuple prec i2 <- decInt env i1
+  Tuple targetMod i3 <- decModName env i2
+  Tuple targetName i4 <- decStr env i3
+  Tuple targetBinding i5 <- decVarBinding env i4
+  Right (Tuple { assoc, prec, targetMod, targetName, targetBinding } i5)
 
 -- | Public ModuleInterface codec
 
 encodeInterface :: ModuleInterface -> String
-encodeInterface iface =
-  finishEnc
-    (emitStrMap encOpInfo iface.operators
-      (emitArray encInstanceInfo iface.instances
-        (emitStrMap encClassInfo iface.classes
-          (emitStrMap encTypeSynInfo iface.syns
-            (emitStrMap (emitArray emitStr) iface.typeCtors
-              (emitStrMap (emitArray emitStr) iface.types
-                (emitStrMap encCtorInfo iface.ctors
-                  (emitStrMap encVarBinding iface.values
-                    (encModName iface.moduleName
-                      (emit formatVersion emptyEnc))))))))))
+encodeInterface = encodeInterfaceWith purePerfOps
+
+encodeInterfaceWith :: MuPerfOps -> ModuleInterface -> String
+encodeInterfaceWith perf iface =
+  let esc = perf.escapeLine
+  in
+    finishEnc perf
+      (emitStrMap esc (encOpInfo esc) iface.operators
+        (emitArray (encInstanceInfo esc) iface.instances
+          (emitStrMap esc (encClassInfo esc) iface.classes
+            (emitStrMap esc (encTypeSynInfo esc) iface.syns
+              (emitStrMap esc (emitStrArray esc) iface.typeCtors
+                (emitStrMap esc (emitStrArray esc) iface.types
+                  (emitStrMap esc (encCtorInfo esc) iface.ctors
+                    (emitStrMap esc (encVarBinding esc) iface.values
+                      (encModName esc iface.moduleName
+                        (emit formatVersion SLNil))))))))))
 
 decodeInterface :: String -> Either String ModuleInterface
-decodeInterface raw = do
-  let d0 = mkDec raw
-  Tuple ver d1 <- nextRaw d0
+decodeInterface = decodeInterfaceWith purePerfOps
+
+decodeInterfaceWith :: MuPerfOps -> String -> Either String ModuleInterface
+decodeInterfaceWith perf raw = do
+  let env = mkDecEnv perf raw
+  Tuple ver i1 <- nextRaw env 0
   if ver /= formatVersion then Left ("externs version mismatch: " <> ver)
   else do
-    Tuple moduleName d2 <- decModName d1
-    Tuple values d3 <- decStrMap decVarBinding d2
-    Tuple ctors d4 <- decStrMap decCtorInfo d3
-    Tuple types d5 <- decStrMap (decArray decStr) d4
-    Tuple typeCtors d6 <- decStrMap (decArray decStr) d5
-    Tuple syns d7 <- decStrMap decTypeSynInfo d6
-    Tuple classes d8 <- decStrMap decClassInfo d7
-    Tuple instances d9 <- decArray decInstanceInfo d8
-    Tuple operators _ <- decStrMap decOpInfo d9
+    Tuple moduleName i2 <- decModName env i1
+    Tuple values i3 <- decStrMap decVarBinding env i2
+    Tuple ctors i4 <- decStrMap decCtorInfo env i3
+    Tuple types i5 <- decStrMap decStrArray env i4
+    Tuple typeCtors i6 <- decStrMap decStrArray env i5
+    Tuple syns i7 <- decStrMap decTypeSynInfo env i6
+    Tuple classes i8 <- decStrMap decClassInfo env i7
+    Tuple instances i9 <- decArray decInstanceInfo env i8
+    Tuple operators _ <- decStrMap decOpInfo env i9
     Right { moduleName, values, ctors, types, typeCtors, syns, classes, instances, operators }
 
 -- | Public LocalClasses + LocalInstances codec (tiny file loaded for transitive global env)
 
-encNewtypeInfo :: NewtypeInfo -> Enc -> Enc
-encNewtypeInfo nt e =
-  encTy nt.fieldType
-    (emitArray emitStr nt.typeVars
-      (emitArray emitStr nt.fqn e))
+encNewtypeInfo :: (String -> String) -> NewtypeInfo -> Enc -> Enc
+encNewtypeInfo esc nt e =
+  encTy esc nt.fieldType
+    (emitStrArray esc nt.typeVars
+      (emitStrArray esc nt.fqn e))
 
-decNewtypeInfo :: Dec -> DecRes NewtypeInfo
-decNewtypeInfo d0 = do
-  Tuple fqn d1 <- decArray decStr d0
-  Tuple typeVars d2 <- decArray decStr d1
-  Tuple fieldType d3 <- decTy d2
-  Right (Tuple { fqn, typeVars, fieldType } d3)
+decNewtypeInfo :: DecEnv -> Int -> DecRes NewtypeInfo
+decNewtypeInfo env i0 = do
+  Tuple fqn i1 <- decStrArray env i0
+  Tuple typeVars i2 <- decStrArray env i1
+  Tuple fieldType i3 <- decTy env i2
+  Right (Tuple { fqn, typeVars, fieldType } i3)
 
 encodeLocalInsts :: Array ClassInfo -> Array InstanceInfo -> Array NewtypeInfo -> String
-encodeLocalInsts cs is nts =
-  finishEnc
-    (emitArray encNewtypeInfo nts
-      (emitArray encInstanceInfo is
-        (emitArray encClassInfo cs
-          (emit formatVersion emptyEnc))))
+encodeLocalInsts = encodeLocalInstsWith purePerfOps
+
+encodeLocalInstsWith :: MuPerfOps -> Array ClassInfo -> Array InstanceInfo -> Array NewtypeInfo -> String
+encodeLocalInstsWith perf cs is nts =
+  let esc = perf.escapeLine
+  in
+    finishEnc perf
+      (emitArray (encNewtypeInfo esc) nts
+        (emitArray (encInstanceInfo esc) is
+          (emitArray (encClassInfo esc) cs
+            (emit formatVersion SLNil))))
 
 decodeLocalInsts :: String -> Either String CachedInsts
-decodeLocalInsts raw = do
-  let d0 = mkDec raw
-  Tuple ver d1 <- nextRaw d0
+decodeLocalInsts = decodeLocalInstsWith purePerfOps
+
+decodeLocalInstsWith :: MuPerfOps -> String -> Either String CachedInsts
+decodeLocalInstsWith perf raw = do
+  let env = mkDecEnv perf raw
+  Tuple ver i1 <- nextRaw env 0
   if ver /= formatVersion then Left ("insts version mismatch: " <> ver)
   else do
-    Tuple localClasses d2 <- decArray decClassInfo d1
-    Tuple localInstances d3 <- decArray decInstanceInfo d2
-    Tuple localNewtypes _ <- decArray decNewtypeInfo d3
+    Tuple localClasses i2 <- decArray decClassInfo env i1
+    Tuple localInstances i3 <- decArray decInstanceInfo env i2
+    Tuple localNewtypes _ <- decArray decNewtypeInfo env i3
     Right { localClasses, localInstances, localNewtypes }
 
 -- | Public Manifest codec
 
-encManifestEntry :: ManifestEntry -> Enc -> Enc
-encManifestEntry m e =
-  emitArray (\(Tuple k v) e' -> emitStr v (emitStr k e')) m.depHashes
-    (emitArray emitStr m.deps
+encManifestEntry :: (String -> String) -> ManifestEntry -> Enc -> Enc
+encManifestEntry esc m e =
+  emitArray (\(Tuple k v) e' -> emitStr esc v (emitStr esc k e')) m.depHashes
+    (emitStrArray esc m.deps
       (emitBool m.hasInsts
-        (emitStr m.transInstHash
-          (emitStr m.ifaceHash
-            (emitStr m.sourceHash
+        (emitStr esc m.transInstHash
+          (emitStr esc m.ifaceHash
+            (emitStr esc m.sourceHash
               (emitInt m.size
-                (emitStr m.mtimeNs
-                  (emitStr m.sourcePath
-                    (emitStr m.modKey e)))))))))
+                (emitStr esc m.mtimeNs
+                  (emitStr esc m.sourcePath
+                    (emitStr esc m.modKey e)))))))))
 
-decManifestEntry :: Dec -> DecRes ManifestEntry
-decManifestEntry d0 = do
-  Tuple modKey d1 <- decStr d0
-  Tuple sourcePath d2 <- decStr d1
-  Tuple mtimeNs d3 <- decStr d2
-  Tuple size d4 <- decInt d3
-  Tuple sourceHash d5 <- decStr d4
-  Tuple ifaceHash d6 <- decStr d5
-  Tuple transInstHash d7 <- decStr d6
-  Tuple hasInsts d8 <- decBool d7
-  Tuple deps d9 <- decArray decStr d8
-  Tuple depHashes d10 <- decArray decPair d9
-  Right (Tuple { modKey, sourcePath, mtimeNs, size, sourceHash, ifaceHash, transInstHash, hasInsts, deps, depHashes } d10)
-  where
-  decPair d = do
-    Tuple k d1 <- decStr d
-    Tuple v d2 <- decStr d1
-    Right (Tuple (Tuple k v) d2)
+decManifestEntry :: DecEnv -> Int -> DecRes ManifestEntry
+decManifestEntry env i0 = do
+  Tuple modKey i1 <- decStr env i0
+  Tuple sourcePath i2 <- decStr env i1
+  Tuple mtimeNs i3 <- decStr env i2
+  Tuple size i4 <- decInt env i3
+  Tuple sourceHash i5 <- decStr env i4
+  Tuple ifaceHash i6 <- decStr env i5
+  Tuple transInstHash i7 <- decStr env i6
+  Tuple hasInsts i8 <- decBool env i7
+  Tuple deps i9 <- decStrArray env i8
+  Tuple depHashes i10 <- decStrPairArray env i9
+  Right (Tuple { modKey, sourcePath, mtimeNs, size, sourceHash, ifaceHash, transInstHash, hasInsts, deps, depHashes } i10)
+
+encodeManifestEntry :: ManifestEntry -> String
+encodeManifestEntry = encodeManifestEntryWith purePerfOps
+
+encodeManifestEntryWith :: MuPerfOps -> ManifestEntry -> String
+encodeManifestEntryWith perf m = finishEnc perf (encManifestEntry perf.escapeLine m SLNil)
 
 encodeManifest :: Array ManifestEntry -> String
-encodeManifest entries =
-  finishEnc (emitArray encManifestEntry entries (emit formatVersion emptyEnc))
+encodeManifest = encodeManifestWith purePerfOps
+
+encodeManifestWith :: MuPerfOps -> Array ManifestEntry -> String
+encodeManifestWith perf entries =
+  finishEnc perf (emitArray (encManifestEntry perf.escapeLine) entries (emit formatVersion SLNil))
 
 decodeManifest :: String -> Either String (Array ManifestEntry)
-decodeManifest raw = do
-  let d0 = mkDec raw
-  Tuple ver d1 <- nextRaw d0
+decodeManifest = decodeManifestWith purePerfOps
+
+decodeManifestWith :: MuPerfOps -> String -> Either String (Array ManifestEntry)
+decodeManifestWith perf raw = do
+  let env = mkDecEnv perf raw
+  Tuple ver i1 <- nextRaw env 0
   if ver /= formatVersion then Left ("manifest version mismatch: " <> ver)
   else do
-    Tuple entries _ <- decArray decManifestEntry d1
+    Tuple entries _ <- decArray decManifestEntry env i1
     Right entries

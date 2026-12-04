@@ -3,12 +3,19 @@ module Mu.Driver
   , CompiledModule
   , CompiledModuleMem
   , ModuleManifestEntry
+  , PruneFilter
   , IncrementalOptions
   , IncrementalResult
   , compileModules
   , compileModulesMem
+  , compileModulesMemWith
   , compileIncremental
   , compileIncrementalWith
+  , CacheSession
+  , openCacheSession
+  , materializeFromSession
+  , compileModulesFromCache
+  , compileSourceFromCache
   ) where
 
 import Prelude
@@ -21,19 +28,22 @@ import Data.Map as Map
 import Data.Maybe (Maybe(..))
 import Data.Set (Set)
 import Data.Set as Set
+import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
 import Effect (Effect)
-import Mu.Check (GlobalEnv, checkModule, emptyGlobalEnv, extendGlobalEnv)
+import Mu.Check (GlobalEnv, checkModuleWithPerf, emptyGlobalEnv, extendGlobalEnv)
 import Mu.Check.SCC (SCC(..), computeSCCs)
-import Mu.CoreFn.ToJson (moduleToJson)
+import Mu.CoreFn.ToJson (moduleToJson, moduleToJsonWith)
 import Mu.CoreFn.Types (ModuleName)
 import Mu.CoreFn.Types as CoreFn
 import Mu.Diagnostic (Diagnostic, diagnosticFromErrorString, formatDiagnosticText)
-import Mu.FFI.Host as Host
-import Mu.Module.Externs (ManifestEntry, decodeInterface, decodeLocalInsts, decodeManifest, encodeInterface, encodeLocalInsts, encodeManifest)
+import Mu.Host (MuHost, ReadFileItem, StatItem, WriteFileItem, WriteOutputItem)
+import Mu.Module.Externs (ManifestEntry, decodeInterfaceWith, decodeLocalInstsWith, decodeManifestWith, encodeInterfaceWith, encodeLocalInstsWith, encodeManifestEntryWith, encodeManifestWith)
 import Mu.Module.Interface (ClassInfo, InstanceInfo, ModuleInterface, NewtypeInfo)
+import Mu.Pure (ChunkBuf, MuPerfOps, emptyBuf, finishBuf, purePerfOps, pushBuf)
+import Mu.Pure as Pure
 import Mu.Syntax.Ast (SurfaceModule)
-import Mu.Syntax.Lexer (tokenize)
+import Mu.Syntax.Lexer (tokenizeWith)
 import Mu.Syntax.Parser (parseModule)
 
 type SourceInput =
@@ -62,6 +72,12 @@ type ModuleManifestEntry =
   { name :: String
   , path :: String
   , digest :: String
+  , deps :: Array String
+  }
+
+type PruneFilter =
+  { scopeKey :: String
+  , select :: Array { name :: String, path :: String, depsCsv :: String } -> Effect (Set String)
   }
 
 type IncrementalOptions =
@@ -70,6 +86,7 @@ type IncrementalOptions =
   , emitCoreFnJson :: Boolean
   , quiet :: Boolean
   , forceAll :: Boolean
+  , pruneFilter :: Maybe PruneFilter
   }
 
 type IncrementalResult =
@@ -86,6 +103,8 @@ type ParsedInput =
   , key :: String
   , surf :: SurfaceModule
   , deps :: Set String
+  , depList :: Array String
+  , depsCsv :: String
   }
 
 type LevelCompiled =
@@ -104,6 +123,7 @@ type LevelCompiled =
   , hasInsts :: Boolean
   , instsStr :: String
   , transInstHash :: String
+  , coreDeps :: Array String
   , depHashes :: Array (Tuple String String)
   }
 
@@ -114,6 +134,8 @@ type ModuleNode =
   , size :: Int
   , sourceHash :: String
   , deps :: Set String
+  , depList :: Array String
+  , depsCsv :: String
   , cached :: Maybe ManifestEntry
   , parsed :: Maybe ParsedInput
   }
@@ -123,55 +145,26 @@ type ModHashes =
   , transInstHash :: String
   }
 
-data ChunkList a
-  = CLNil
-  | CLCons (Array a) (ChunkList a)
-
-type ChunkBuf a =
-  { chunks :: ChunkList a
-  , cur :: Array a
-  , len :: Int
-  }
-
-emptyBuf :: forall a. ChunkBuf a
-emptyBuf = { chunks: CLNil, cur: [], len: 0 }
-
-pushBuf :: forall a. ChunkBuf a -> a -> ChunkBuf a
-pushBuf b x =
-  if Array.length b.cur >= 64 then
-    { chunks: CLCons b.cur b.chunks, cur: [ x ], len: b.len + 1 }
-  else
-    { chunks: b.chunks, cur: Array.snoc b.cur x, len: b.len + 1 }
-
-finishBuf :: forall a. ChunkBuf a -> Array a
-finishBuf b =
-  if b.len == 0 then []
-  else Array.concat (revChunks (CLCons b.cur b.chunks) [])
-  where
-  revChunks cs out = case cs of
-    CLNil -> out
-    CLCons c rest -> revChunks rest (Array.cons c out)
-
 type IncState =
   { curHashes :: Map String ModHashes
   , loadedIfaces :: Map ModuleName ModuleInterface
   , loadedIfaceKeys :: Set String
   , pendingCleanInsts :: ChunkBuf String
   , globalEnv :: GlobalEnv
-  , recompiled :: ChunkBuf Host.WriteOutputItem
+  , recompiled :: ChunkBuf WriteOutputItem
   , compiledMem :: ChunkBuf CompiledModuleMem
   , cachedKeys :: ChunkBuf String
   , warnings :: ChunkBuf Diagnostic
-  , cacheWrites :: ChunkBuf Host.WriteFileItem
+  , cacheWrites :: ChunkBuf WriteFileItem
   , newManifest :: ChunkBuf ManifestEntry
   , manifestDirty :: Boolean
   }
 
--- | Pure in-memory multi-module compiler (no disk cache, emits corefn JSON strings).
+-- | Pure in-memory multi-module compiler (no disk cache, zero FFI, emits corefn JSON strings).
 compileModules :: Array SourceInput -> Either String (Array CompiledModule)
 compileModules inputs =
   case compileModulesMem true inputs of
-    Left diags -> Left (Host.joinStrings "\n" (map formatDiagnosticText diags))
+    Left diags -> Left (Pure.joinStrings "\n" (map formatDiagnosticText diags))
     Right mods ->
       Right
         (map
@@ -185,10 +178,14 @@ compileModules inputs =
           mods
         )
 
--- | Pure in-memory multi-module compiler returning full TAST `CoreFn.Module` values.
+-- | 100% pure PureScript in-memory multi-module compiler returning full TAST `CoreFn.Module` values (zero FFI).
 compileModulesMem :: Boolean -> Array SourceInput -> Either (Array Diagnostic) (Array CompiledModuleMem)
-compileModulesMem emitJson inputs = do
-  parsed <- collectEither (Host.parMap parseOne inputs)
+compileModulesMem = compileModulesMemWith purePerfOps
+
+-- | In-memory multi-module compiler parameterized by `MuPerfOps` (zero disk I/O).
+compileModulesMemWith :: MuPerfOps -> Boolean -> Array SourceInput -> Either (Array Diagnostic) (Array CompiledModuleMem)
+compileModulesMemWith perf emitJson inputs = do
+  parsed <- collectEither (map (parseOneWith perf) inputs)
   let
     byKey :: Map String ParsedInput
     byKey = foldl (\m p -> Map.insert p.key p m) Map.empty parsed
@@ -203,7 +200,7 @@ compileModulesMem emitJson inputs = do
       Left err -> Left err
       Right st -> do
         levelInputs <- wrapStrErr (lookupParsedLevel byKey levelKeys)
-        levelRes <- collectLevelErrors (Host.parMap (compileOnePure emitJson st.ifaces st.globalEnv) levelInputs)
+        levelRes <- collectLevelErrors (map (compileOnePureWith perf emitJson st.ifaces st.globalEnv) levelInputs)
         let
           merged =
             foldl
@@ -235,268 +232,697 @@ compileModulesMem emitJson inputs = do
   Right (finishBuf finalSt.out)
 
 -- | Full incremental + DAG-parallel compiler backed by `<outputDir>/.mu-cache/` (writes `corefn.json`).
-compileIncremental :: String -> Boolean -> Array String -> Effect (Either String Unit)
-compileIncremental outputDir quiet paths = do
+compileIncremental :: MuHost -> String -> Boolean -> Array String -> Effect (Either String Unit)
+compileIncremental host outputDir quiet paths = do
   res <-
     compileIncrementalWith
+      host
       { outputDir
       , cacheDir: outputDir <> "/.mu-cache"
       , emitCoreFnJson: true
       , quiet
       , forceAll: false
+      , pruneFilter: Nothing
       }
       (\_ -> pure unit)
       paths
   pure case res of
-    Left diags -> Left (Host.joinStrings "\n" (map formatDiagnosticText diags))
+    Left diags -> Left (host.perf.joinStrings "\n" (map formatDiagnosticText diags))
     Right _ -> Right unit
+
+encodeModuleJsonWith :: MuHost -> CoreFn.Module -> String
+encodeModuleJsonWith host mod = case host.encodeModuleJson of
+  Just f -> f mod
+  Nothing -> moduleToJsonWith host.perf mod
 
 -- | Configurable incremental + DAG-parallel compiler supporting pure in-memory TAST delivery
 -- | (`emitCoreFnJson: false`) and per-level streaming callbacks (`onLevel`).
 compileIncrementalWith
-  :: IncrementalOptions
+  :: MuHost
+  -> IncrementalOptions
   -> (Array CompiledModuleMem -> Effect Unit)
   -> Array String
   -> Effect (Either (Array Diagnostic) IncrementalResult)
-compileIncrementalWith opts onLevel paths = do
+compileIncrementalWith host opts onLevel paths = do
   let
+    perf = host.perf
     outputDir = opts.outputDir
     cacheDir = opts.cacheDir
     manifestPath = cacheDir <> "/manifest.txt"
+    scopePath = cacheDir <> "/prune-scope.txt"
     packPath = cacheDir <> "/externs.pack"
     ifaceKey k = k <> ".iface"
     instsKey k = k <> ".insts"
     corefnPath k = outputDir <> "/" <> k <> "/corefn.json"
+    isPrimMod k = k == "Prim" || (SCU.length k >= 5 && SCU.take 5 k == "Prim.")
 
   -- 1. Load previous manifest + pack index if present (missing/corrupt or forceAll => clean Cold build)
   mRes <-
     if opts.forceAll then pure { ok: false, value: "", error: "" }
-    else Host.readTextFile manifestPath
+    else host.readTextFile manifestPath
   let
+    manifestEntries :: Array ManifestEntry
+    manifestEntries =
+      if not mRes.ok then []
+      else case decodeManifestWith perf mRes.value of
+        Left _ -> []
+        Right entries -> entries
     manifestByPath :: Map String ManifestEntry
     manifestByPath =
-      if not mRes.ok then Map.empty
-      else case decodeManifest mRes.value of
-        Left _ -> Map.empty
-        Right entries -> foldl (\m e -> Map.insert e.sourcePath e m) Map.empty entries
+      foldl (\m e -> Map.insert e.sourcePath e m) Map.empty manifestEntries
     isColdManifest = Map.size manifestByPath == 0
 
   packKeysArr <-
     if isColdManifest then pure []
-    else Host.packExistingKeys packPath
+    else host.packExistingKeys packPath
+  scopeRes <-
+    if isColdManifest then pure { ok: false, value: "", error: "" }
+    else host.readTextFile scopePath
   let
     existingPackKeys :: Set String
     existingPackKeys = Set.fromFoldable packKeysArr
-
-  -- 2. Stat all source files in parallel
-  srcStats <- Host.statFilesPar paths
-  case findMissingStat srcStats of
-    Just missingPath ->
-      pure (Left [ diagnosticFromErrorString Nothing (Just missingPath) ("mu: failed to read " <> missingPath <> ": file not found") ])
-    Nothing -> do
-      -- 3. Verify corefn.json exists only when JSON emission is enabled (pack keys already checked in memory)
+    desiredScopeKey = case opts.pruneFilter of
+      Just pf -> pf.scopeKey
+      Nothing -> ""
+    samePruneScope =
+      case opts.pruneFilter of
+        Just pf -> not isColdManifest && scopeRes.ok && scopeRes.value == pf.scopeKey
+        Nothing -> false
+    writeScopeIfNeeded :: Effect Unit
+    writeScopeIfNeeded =
       let
-        candEntries =
-          Array.mapMaybe (\st -> Map.lookup st.path manifestByPath) srcStats
-        corefnCheckPaths =
-          if opts.emitCoreFnJson then map (\e -> corefnPath e.modKey) candEntries
-          else []
-      corefnStats <-
-        if Array.null corefnCheckPaths then pure []
-        else Host.statFilesPar corefnCheckPaths
-      let
-        existingCorefns :: Set String
-        existingCorefns =
-          foldl (\s st -> if st.exists then Set.insert st.path s else s) Set.empty corefnStats
+        prevScope = if scopeRes.ok then scopeRes.value else ""
+      in
+        if desiredScopeKey /= prevScope then do
+          _ <- host.writeTextFile scopePath desiredScopeKey
+          pure unit
+        else
+          pure unit
 
-        entryFilesOk :: ManifestEntry -> Boolean
-        entryFilesOk e =
-          (not opts.emitCoreFnJson || Set.member (corefnPath e.modKey) existingCorefns)
-            && Set.member (ifaceKey e.modKey) existingPackKeys
-            && (not e.hasInsts || Set.member (instsKey e.modKey) existingPackKeys)
-
-        partitioned =
-          foldl
-            (\acc st ->
-              case Map.lookup st.path manifestByPath of
-                Just e | entryFilesOk e && st.mtimeNs == e.mtimeNs && st.size == e.size ->
-                  let
-                    node =
-                      { modKey: e.modKey
-                      , path: st.path
-                      , mtimeNs: st.mtimeNs
-                      , size: st.size
-                      , sourceHash: e.sourceHash
-                      , deps: Set.fromFoldable e.deps
-                      , cached: Just e
-                      , parsed: Nothing
-                      }
-                  in
-                    acc { cleanNodes = pushBuf acc.cleanNodes node }
-                _ ->
-                  acc { toReadStats = pushBuf acc.toReadStats st }
-            )
-            { cleanNodes: emptyBuf, toReadStats: emptyBuf }
-            srcStats
-        toReadStatsArr = finishBuf partitioned.toReadStats
-
-      -- Fast no-op exit: every source file matches manifest mtime+size, all outputs & cache entries exist, and no files were removed.
-      if Array.null toReadStatsArr && partitioned.cleanNodes.len == Map.size manifestByPath then do
-        let
-          cleanNodes = finishBuf partitioned.cleanNodes
-          cleanKeys = map (\n -> n.modKey) cleanNodes
-          entries = Array.mapMaybe (\n -> map manifestEntryToSummary n.cached) cleanNodes
-        pure
-          (Right
-            { compiled: []
-            , cachedKeys: cleanKeys
-            , orderedKeys: cleanKeys
-            , moduleEntries: entries
-            , interfaces: Map.empty
-            , warnings: []
-            }
-          )
-      else do
-        -- 4. Parallel read + hash + parse only for files that changed or are new
-        readItems <-
-          if Array.null toReadStatsArr then pure []
-          else Host.readTextFilesPar (map (\st -> st.path) toReadStatsArr)
-
-        case collectReadErrors readItems of
-          Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
-          Right readContents -> do
+    runWithNodes :: Boolean -> Array ModuleNode -> Array ModuleNode -> Effect (Either (Array Diagnostic) IncrementalResult)
+    runWithNodes applyPrune cleanNodesArr readNodes = do
+      let allNodes0 = cleanNodesArr <> readNodes
+      allNodes <-
+        if not applyPrune then pure allNodes0
+        else case opts.pruneFilter of
+          Nothing -> pure allNodes0
+          Just pf -> do
+            keepSet <- pf.select (map (\n -> { name: n.modKey, path: n.path, depsCsv: n.depsCsv }) allNodes0)
+            if Set.isEmpty keepSet then pure allNodes0
+            else pure (Array.filter (\n -> Set.member n.modKey keepSet) allNodes0)
+      let dagPlan = perf.buildDagPlan (map (\n -> n.modKey) allNodes) (map (\n -> n.depsCsv) allNodes)
+      case Array.head dagPlan.order of
+        Just (-1) ->
+          case flattenAcyclic (computeSCCs (map (\n -> { name: n.modKey, deps: n.deps }) allNodes)) of
+            Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
+            Right _ -> pure (Left [ diagnosticFromErrorString Nothing Nothing "mu: cyclic module dependency detected" ])
+        _ -> do
+          let orderedNodes = Array.mapMaybe (\i -> Array.index allNodes i) dagPlan.order
+          if isColdManifest && Array.length orderedNodes > 8 then do
+            resCold <- runColdDag host opts onLevel outputDir manifestPath packPath orderedNodes dagPlan.depOffsets dagPlan.depFlat
+            case resCold of
+              Left err -> pure (Left err)
+              Right r -> do
+                writeScopeIfNeeded
+                pure (Right r)
+          else do
             let
-              statByPath =
-                foldl (\m st -> Map.insert st.path st m) Map.empty toReadStatsArr
-
-              hashed =
-                Host.parMap
-                  (\it ->
-                    let
-                      sh = Host.sha256Hex it.value
-                      st = case Map.lookup it.path statByPath of
-                        Just x -> x
-                        Nothing -> { path: it.path, exists: true, mtimeNs: "", size: 0 }
-                    in
-                      case Map.lookup it.path manifestByPath of
-                        Just e | entryFilesOk e && sh == e.sourceHash ->
-                          -- Source bytes unchanged (e.g. file touched): reuse cache, refresh mtime
-                          Right
-                            { modKey: e.modKey
-                            , path: it.path
-                            , mtimeNs: st.mtimeNs
-                            , size: st.size
-                            , sourceHash: sh
-                            , deps: Set.fromFoldable e.deps
-                            , cached: Just (e { mtimeNs = st.mtimeNs, size = st.size })
-                            , parsed: Nothing
+              byKey :: Map String ModuleNode
+              byKey = foldl (\m n -> Map.insert n.modKey n m) Map.empty allNodes
+              orderedKeys = map (\n -> n.modKey) orderedNodes
+              idxByKey :: Map String Int
+              idxByKey =
+                (foldl
+                  (\acc k -> { m: Map.insert k acc.i acc.m, i: acc.i + 1 })
+                  { m: Map.empty, i: 0 }
+                  orderedKeys
+                ).m
+              dagCtx = { depOffsets: dagPlan.depOffsets, depFlat: dagPlan.depFlat, idxByKey }
+              levels = groupIntoLevelsFast orderedKeys dagPlan.depOffsets dagPlan.depFlat
+              initSt :: IncState
+              initSt =
+                { curHashes: Map.empty
+                , loadedIfaces: Map.empty
+                , loadedIfaceKeys: Set.empty
+                , pendingCleanInsts: emptyBuf
+                , globalEnv: emptyGlobalEnv
+                , recompiled: emptyBuf
+                , compiledMem: emptyBuf
+                , cachedKeys: emptyBuf
+                , warnings: emptyBuf
+                , cacheWrites: emptyBuf
+                , newManifest: emptyBuf
+                , manifestDirty: not (Array.null readNodes) || Array.length allNodes /= Map.size manifestByPath
+                }
+            eFinal <- runLevels host opts onLevel packPath ifaceKey instsKey dagCtx byKey levels 0 initSt
+            case eFinal of
+              Left err -> pure (Left err)
+              Right finalSt -> do
+                let
+                  recompiledArr = finishBuf finalSt.recompiled
+                  cacheWritesArr = finishBuf finalSt.cacheWrites
+                  finalManifest = finishBuf finalSt.newManifest
+                wrOut <-
+                  if not opts.emitCoreFnJson || Array.null recompiledArr then pure { ok: true, error: "" }
+                  else host.writeOutputsPar outputDir opts.quiet recompiledArr
+                if not wrOut.ok then
+                  pure (Left [ diagnosticFromErrorString Nothing Nothing wrOut.error ])
+                else do
+                  wrPack <-
+                    if Array.null cacheWritesArr && not isColdManifest then
+                      pure { ok: true, error: "" }
+                    else
+                      host.writePackEntries packPath isColdManifest cacheWritesArr
+                  if not wrPack.ok then
+                    pure (Left [ diagnosticFromErrorString Nothing Nothing wrPack.error ])
+                  else do
+                    wrManifest <-
+                      if finalSt.manifestDirty || not (Array.null cacheWritesArr) then
+                        host.writeFilesPar
+                          [ { path: manifestPath
+                            , content: encodeManifestWith perf finalManifest
                             }
-                        _ ->
-                          case parseOne { path: it.path, source: it.value } of
-                            Left err -> Left err
-                            Right p ->
+                          ]
+                      else
+                        pure { ok: true, error: "" }
+                    if not wrManifest.ok then
+                      pure (Left [ diagnosticFromErrorString Nothing Nothing wrManifest.error ])
+                    else do
+                      writeScopeIfNeeded
+                      pure
+                        (Right
+                          { compiled: finishBuf finalSt.compiledMem
+                          , cachedKeys: finishBuf finalSt.cachedKeys
+                          , orderedKeys
+                          , moduleEntries: map (manifestEntryToSummary host) finalManifest
+                          , interfaces: finalSt.loadedIfaces
+                          , warnings: finishBuf finalSt.warnings
+                          }
+                        )
+
+    runFullScan :: Effect (Either (Array Diagnostic) IncrementalResult)
+    runFullScan = do
+      -- 2. Stat all source files in parallel
+      srcStats <- host.statFilesPar paths
+      case findMissingStat srcStats of
+        Just missingPath ->
+          pure (Left [ diagnosticFromErrorString Nothing (Just missingPath) ("mu: failed to read " <> missingPath <> ": file not found") ])
+        Nothing -> do
+          -- 3. Verify corefn.json exists only when JSON emission is enabled (pack keys already checked in memory)
+          let
+            candEntries =
+              Array.mapMaybe (\st -> Map.lookup st.path manifestByPath) srcStats
+            corefnCheckPaths =
+              if opts.emitCoreFnJson then map (\e -> corefnPath e.modKey) candEntries
+              else []
+          corefnStats <-
+            if Array.null corefnCheckPaths then pure []
+            else host.statFilesPar corefnCheckPaths
+          let
+            existingCorefns :: Set String
+            existingCorefns =
+              foldl (\s st -> if st.exists then Set.insert st.path s else s) Set.empty corefnStats
+
+            entryFilesOk :: ManifestEntry -> Boolean
+            entryFilesOk e =
+              (not opts.emitCoreFnJson || Set.member (corefnPath e.modKey) existingCorefns)
+                && Set.member (ifaceKey e.modKey) existingPackKeys
+                && (not e.hasInsts || Set.member (instsKey e.modKey) existingPackKeys)
+
+            partitioned =
+              foldl
+                (\acc st ->
+                  case Map.lookup st.path manifestByPath of
+                    Just e | entryFilesOk e && st.mtimeNs == e.mtimeNs && st.size == e.size ->
+                      let
+                        node =
+                          { modKey: e.modKey
+                          , path: st.path
+                          , mtimeNs: st.mtimeNs
+                          , size: st.size
+                          , sourceHash: e.sourceHash
+                          , deps: Set.fromFoldable e.deps
+                          , depList: e.deps
+                          , depsCsv: perf.joinStrings "," e.deps
+                          , cached: Just e
+                          , parsed: Nothing
+                          }
+                      in
+                        acc { cleanNodes = pushBuf acc.cleanNodes node }
+                    _ ->
+                      acc { toReadStats = pushBuf acc.toReadStats st }
+                )
+                { cleanNodes: emptyBuf, toReadStats: emptyBuf }
+                srcStats
+            toReadStatsArr = finishBuf partitioned.toReadStats
+
+          -- Fast no-op exit: every source file matches manifest mtime+size, all outputs & cache entries exist, and no files were removed.
+          if Array.null toReadStatsArr && partitioned.cleanNodes.len == Map.size manifestByPath && desiredScopeKey == (if scopeRes.ok then scopeRes.value else "") then do
+            let
+              cleanNodes = finishBuf partitioned.cleanNodes
+              cleanKeys = map (\n -> n.modKey) cleanNodes
+              entries = Array.mapMaybe (\n -> map (manifestEntryToSummary host) n.cached) cleanNodes
+            pure
+              (Right
+                { compiled: []
+                , cachedKeys: cleanKeys
+                , orderedKeys: cleanKeys
+                , moduleEntries: entries
+                , interfaces: Map.empty
+                , warnings: []
+                }
+              )
+          else do
+            -- 4. Parallel read + hash + parse only for files that changed or are new
+            readItems <-
+              if Array.null toReadStatsArr then pure []
+              else host.readTextFilesPar (map (\st -> st.path) toReadStatsArr)
+
+            case collectReadErrors readItems of
+              Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
+              Right readContents -> do
+                let
+                  statByPath =
+                    foldl (\m st -> Map.insert st.path st m) Map.empty toReadStatsArr
+
+                  hashed =
+                    host.parMap
+                      (\it ->
+                        let
+                          sh = host.sha256Hex it.value
+                          st = case Map.lookup it.path statByPath of
+                            Just x -> x
+                            Nothing -> { path: it.path, exists: true, mtimeNs: "", size: 0 }
+                        in
+                          case Map.lookup it.path manifestByPath of
+                            Just e | entryFilesOk e && sh == e.sourceHash ->
                               Right
-                                { modKey: p.key
+                                { modKey: e.modKey
                                 , path: it.path
                                 , mtimeNs: st.mtimeNs
                                 , size: st.size
                                 , sourceHash: sh
-                                , deps: p.deps
-                                , cached: Nothing
-                                , parsed: Just p
+                                , deps: Set.fromFoldable e.deps
+                                , depList: e.deps
+                                , depsCsv: perf.joinStrings "," e.deps
+                                , cached: Just (e { mtimeNs = st.mtimeNs, size = st.size })
+                                , parsed: Nothing
                                 }
-                  )
-                  readContents
-
-            case collectEither hashed of
-              Left err -> pure (Left err)
-              Right readNodes -> do
-                let
-                  cleanNodesArr = finishBuf partitioned.cleanNodes
-                  allNodes = cleanNodesArr <> readNodes
-                  byKey :: Map String ModuleNode
-                  byKey = foldl (\m n -> Map.insert n.modKey n m) Map.empty allNodes
-                  depMap :: Map String (Set String)
-                  depMap = foldl (\m n -> Map.insert n.modKey n.deps m) Map.empty allNodes
-                  depNodes = map (\n -> { name: n.modKey, deps: n.deps }) allNodes
-                  sccs = computeSCCs depNodes
-                case flattenAcyclic sccs of
-                  Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
-                  Right orderedKeys -> do
-                    let
-                      levels = groupIntoLevels orderedKeys depMap
-                      initSt :: IncState
-                      initSt =
-                        { curHashes: Map.empty
-                        , loadedIfaces: Map.empty
-                        , loadedIfaceKeys: Set.empty
-                        , pendingCleanInsts: emptyBuf
-                        , globalEnv: emptyGlobalEnv
-                        , recompiled: emptyBuf
-                        , compiledMem: emptyBuf
-                        , cachedKeys: emptyBuf
-                        , warnings: emptyBuf
-                        , cacheWrites: emptyBuf
-                        , newManifest: emptyBuf
-                        , manifestDirty: not (Array.null readNodes) || Array.length allNodes /= Map.size manifestByPath
-                        }
-                    eFinal <- runLevels opts onLevel packPath ifaceKey instsKey byKey levels 0 initSt
-                    case eFinal of
-                      Left err -> pure (Left err)
-                      Right finalSt -> do
-                        let
-                          recompiledArr = finishBuf finalSt.recompiled
-                          cacheWritesArr = finishBuf finalSt.cacheWrites
-                          finalManifest = finishBuf finalSt.newManifest
-                        wrOut <-
-                          if not opts.emitCoreFnJson || Array.null recompiledArr then pure { ok: true, error: "" }
-                          else Host.writeOutputsPar outputDir opts.quiet recompiledArr
-                        if not wrOut.ok then
-                          pure (Left [ diagnosticFromErrorString Nothing Nothing wrOut.error ])
-                        else do
-                          wrPack <-
-                            if Array.null cacheWritesArr && not isColdManifest then
-                              pure { ok: true, error: "" }
-                            else
-                              Host.writePackEntries packPath isColdManifest cacheWritesArr
-                          if not wrPack.ok then
-                            pure (Left [ diagnosticFromErrorString Nothing Nothing wrPack.error ])
-                          else do
-                            wrManifest <-
-                              if finalSt.manifestDirty || not (Array.null cacheWritesArr) then
-                                Host.writeFilesPar
-                                  [ { path: manifestPath
-                                    , content: encodeManifest finalManifest
+                            _ ->
+                              case parseOneWith perf { path: it.path, source: it.value } of
+                                Left err -> Left err
+                                Right p ->
+                                  Right
+                                    { modKey: p.key
+                                    , path: it.path
+                                    , mtimeNs: st.mtimeNs
+                                    , size: st.size
+                                    , sourceHash: sh
+                                    , deps: p.deps
+                                    , depList: p.depList
+                                    , depsCsv: p.depsCsv
+                                    , cached: Nothing
+                                    , parsed: Just p
                                     }
-                                  ]
-                              else
-                                pure { ok: true, error: "" }
-                            if not wrManifest.ok then
-                              pure (Left [ diagnosticFromErrorString Nothing Nothing wrManifest.error ])
-                            else
-                              pure
-                                (Right
-                                  { compiled: finishBuf finalSt.compiledMem
-                                  , cachedKeys: finishBuf finalSt.cachedKeys
-                                  , orderedKeys
-                                  , moduleEntries: map manifestEntryToSummary finalManifest
-                                  , interfaces: finalSt.loadedIfaces
-                                  , warnings: finishBuf finalSt.warnings
-                                  }
-                                )
+                      )
+                      readContents
+
+                case collectEither hashed of
+                  Left err -> pure (Left err)
+                  Right readNodes ->
+                    runWithNodes true (finishBuf partitioned.cleanNodes) readNodes
+
+  -- Fast scoped path when `--main` prune scope matches the previous manifest:
+  -- only stat the previously reachable modules (~1,292 instead of 2,710). If all
+  -- are clean, return immediately; if any changed without adding imports outside
+  -- the manifest, recompile strictly within the scoped graph.
+  if samePruneScope then do
+    let
+      inputPathSet = Set.fromFoldable paths
+      manifestPaths = map (\e -> e.sourcePath) manifestEntries
+      allPresent = Array.all (\p -> Set.member p inputPathSet) manifestPaths
+    if not allPresent then runFullScan
+    else do
+      scopedStats <- host.statFilesPar manifestPaths
+      case findMissingStat scopedStats of
+        Just _ -> runFullScan
+        Nothing -> do
+          let
+            corefnCheckPaths =
+              if opts.emitCoreFnJson then map (\e -> corefnPath e.modKey) manifestEntries
+              else []
+          corefnStats <-
+            if Array.null corefnCheckPaths then pure []
+            else host.statFilesPar corefnCheckPaths
+          let
+            existingCorefns =
+              foldl (\s st -> if st.exists then Set.insert st.path s else s) Set.empty corefnStats
+            entryFilesOk e =
+              (not opts.emitCoreFnJson || Set.member (corefnPath e.modKey) existingCorefns)
+                && Set.member (ifaceKey e.modKey) existingPackKeys
+                && (not e.hasInsts || Set.member (instsKey e.modKey) existingPackKeys)
+            partitioned =
+              foldl
+                (\acc st ->
+                  case Map.lookup st.path manifestByPath of
+                    Just e | entryFilesOk e && st.mtimeNs == e.mtimeNs && st.size == e.size ->
+                      let
+                        node =
+                          { modKey: e.modKey
+                          , path: st.path
+                          , mtimeNs: st.mtimeNs
+                          , size: st.size
+                          , sourceHash: e.sourceHash
+                          , deps: Set.fromFoldable e.deps
+                          , depList: e.deps
+                          , depsCsv: perf.joinStrings "," e.deps
+                          , cached: Just e
+                          , parsed: Nothing
+                          }
+                      in
+                        acc { cleanNodes = pushBuf acc.cleanNodes node }
+                    _ ->
+                      acc { toReadStats = pushBuf acc.toReadStats st }
+                )
+                { cleanNodes: emptyBuf, toReadStats: emptyBuf }
+                scopedStats
+            toReadStatsArr = finishBuf partitioned.toReadStats
+          if Array.null toReadStatsArr then do
+            let
+              cleanNodes = finishBuf partitioned.cleanNodes
+              cleanKeys = map (\n -> n.modKey) cleanNodes
+              entries = Array.mapMaybe (\n -> map (manifestEntryToSummary host) n.cached) cleanNodes
+            pure
+              (Right
+                { compiled: []
+                , cachedKeys: cleanKeys
+                , orderedKeys: cleanKeys
+                , moduleEntries: entries
+                , interfaces: Map.empty
+                , warnings: []
+                }
+              )
+          else do
+            readItems <- host.readTextFilesPar (map (\st -> st.path) toReadStatsArr)
+            case collectReadErrors readItems of
+              Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
+              Right readContents -> do
+                let
+                  statByPath =
+                    foldl (\m st -> Map.insert st.path st m) Map.empty toReadStatsArr
+                  hashed =
+                    host.parMap
+                      (\it ->
+                        let
+                          sh = host.sha256Hex it.value
+                          st = case Map.lookup it.path statByPath of
+                            Just x -> x
+                            Nothing -> { path: it.path, exists: true, mtimeNs: "", size: 0 }
+                        in
+                          case Map.lookup it.path manifestByPath of
+                            Just e | entryFilesOk e && sh == e.sourceHash ->
+                              Right
+                                { modKey: e.modKey
+                                , path: it.path
+                                , mtimeNs: st.mtimeNs
+                                , size: st.size
+                                , sourceHash: sh
+                                , deps: Set.fromFoldable e.deps
+                                , depList: e.deps
+                                , depsCsv: perf.joinStrings "," e.deps
+                                , cached: Just (e { mtimeNs = st.mtimeNs, size = st.size })
+                                , parsed: Nothing
+                                }
+                            _ ->
+                              case parseOneWith perf { path: it.path, source: it.value } of
+                                Left err -> Left err
+                                Right p ->
+                                  Right
+                                    { modKey: p.key
+                                    , path: it.path
+                                    , mtimeNs: st.mtimeNs
+                                    , size: st.size
+                                    , sourceHash: sh
+                                    , deps: p.deps
+                                    , depList: p.depList
+                                    , depsCsv: p.depsCsv
+                                    , cached: Nothing
+                                    , parsed: Just p
+                                    }
+                      )
+                      readContents
+                case collectEither hashed of
+                  Left err -> pure (Left err)
+                  Right readNodes -> do
+                    let
+                      manifestModSet =
+                        foldl (\s e -> Set.insert e.modKey s) Set.empty manifestEntries
+                      -- Stay in the fast scoped graph only if every changed module kept its
+                      -- name and all of its imports remain within the known scoped modules.
+                      staysInScope =
+                        Array.all
+                          (\n ->
+                            Set.member n.modKey manifestModSet
+                              && Array.all (\d -> isPrimMod d || Set.member d manifestModSet) n.depList
+                          )
+                          readNodes
+                    if staysInScope then
+                      runWithNodes false (finishBuf partitioned.cleanNodes) readNodes
+                    else
+                      runFullScan
+  else
+    runFullScan
+
+type DagEnv =
+  { curHashes :: Map String ModHashes
+  , ifaces :: Map ModuleName ModuleInterface
+  , globalEnv :: GlobalEnv
+  }
+
+type DagCompiled =
+  { modKey :: String
+  , moduleName :: ModuleName
+  , modulePath :: String
+  , mCoreModule :: Maybe CoreFn.Module
+  , mJson :: Maybe String
+  , interface :: ModuleInterface
+  , localClasses :: Array ClassInfo
+  , localInstances :: Array InstanceInfo
+  , localNewtypes :: Array NewtypeInfo
+  , warnings :: Array Diagnostic
+  , ifaceStr :: String
+  , ifaceHash :: String
+  , hasInsts :: Boolean
+  , instsStr :: String
+  , transInstHash :: String
+  , manifestEntryStr :: String
+  , summaryEntry :: ModuleManifestEntry
+  }
+
+runColdDag
+  :: MuHost
+  -> IncrementalOptions
+  -> (Array CompiledModuleMem -> Effect Unit)
+  -> String
+  -> String
+  -> String
+  -> Array ModuleNode
+  -> Array Int
+  -> Array Int
+  -> Effect (Either (Array Diagnostic) IncrementalResult)
+runColdDag host opts onLevel outputDir manifestPath packPath orderedNodes depOffsets depFlat = do
+  outTok <-
+    if opts.emitCoreFnJson then host.startAsyncOutputWriter outputDir
+    else pure 0
+  let
+    perf = host.perf
+    sizes = map (\n -> n.size) orderedNodes
+    initEnv :: DagEnv
+    initEnv = { curHashes: Map.empty, ifaces: Map.empty, globalEnv: emptyGlobalEnv }
+
+    worker :: DagEnv -> Int -> Either (Array Diagnostic) DagCompiled
+    worker snap idx =
+      case Array.index orderedNodes idx of
+        Nothing -> Left [ diagnosticFromErrorString Nothing Nothing "internal error: invalid DAG node index" ]
+        Just node ->
+          case node.parsed of
+            Nothing -> Left [ diagnosticFromErrorString (Just node.modKey) (Just node.path) ("internal error: missing parsed AST for " <> node.modKey) ]
+            Just parsed -> do
+              res <- checkModuleWithPerf perf snap.ifaces snap.globalEnv node.path parsed.surf
+              let
+                Tuple writeErr mDeferredJson =
+                  if opts.emitCoreFnJson then
+                    let j = encodeModuleJsonWith host res.coreModule
+                    in
+                      if outTok > 0 then
+                        Tuple (host.enqueueOutputFile outTok parsed.key j) Nothing
+                      else
+                        Tuple "" (Just j)
+                  else
+                    Tuple "" Nothing
+              if writeErr /= "" then
+                Left [ diagnosticFromErrorString (Just parsed.key) (Just node.path) writeErr ]
+              else
+                let
+                  ifaceStr = encodeInterfaceWith perf res.interface
+                  ifaceHash = host.sha256Hex ifaceStr
+                  hasInsts = not (Array.null res.localClasses) || not (Array.null res.localInstances) || not (Array.null res.localNewtypes)
+                  instsStr = if hasInsts then encodeLocalInstsWith perf res.localClasses res.localInstances res.localNewtypes else ""
+                  cDeps = coreModuleDeps perf node.deps parsed.key res.coreModule
+                  localDeps = Array.filter (\d -> Map.member d snap.curHashes) cDeps
+                  depHashes = computeDepHashes localDeps snap.curHashes
+                  transInstHash = computeTransInstHash host instsStr localDeps snap.curHashes
+                  entry =
+                    { modKey: parsed.key
+                    , sourcePath: node.path
+                    , mtimeNs: node.mtimeNs
+                    , size: node.size
+                    , sourceHash: node.sourceHash
+                    , ifaceHash
+                    , transInstHash
+                    , hasInsts
+                    , deps: cDeps
+                    , depHashes
+                    }
+                  manifestEntryStr = encodeManifestEntryWith perf entry
+                  summaryEntry = manifestEntryToSummary host entry
+                  mCore = if opts.emitCoreFnJson then Nothing else Just res.coreModule
+                in
+                  Right
+                    { modKey: parsed.key
+                    , moduleName: res.coreModule.moduleName
+                    , modulePath: node.path
+                    , mCoreModule: mCore
+                    , mJson: mDeferredJson
+                    , interface: res.interface
+                    , localClasses: res.localClasses
+                    , localInstances: res.localInstances
+                    , localNewtypes: res.localNewtypes
+                    , warnings: res.warnings
+                    , ifaceStr
+                    , ifaceHash
+                    , hasInsts
+                    , instsStr
+                    , transInstHash
+                    , manifestEntryStr
+                    , summaryEntry
+                    }
+
+    commit :: Either (Array Diagnostic) DagCompiled -> DagEnv -> DagEnv
+    commit eRes env = case eRes of
+      Left _ -> env
+      Right r ->
+        { curHashes: Map.insert r.modKey { ifaceHash: r.ifaceHash, transInstHash: r.transInstHash } env.curHashes
+        , ifaces: Map.insert r.moduleName r.interface env.ifaces
+        , globalEnv:
+            if r.hasInsts then extendGlobalEnv r.localClasses r.localInstances r.localNewtypes env.globalEnv
+            else env.globalEnv
+        }
+
+    isErr :: Either (Array Diagnostic) DagCompiled -> Boolean
+    isErr = case _ of
+      Left _ -> true
+      Right _ -> false
+
+    rawResults = host.runDag outTok depOffsets depFlat sizes initEnv worker commit isErr
+
+  flushRes <-
+    if opts.emitCoreFnJson && outTok > 0 then host.flushAsyncOutputWriter rawResults
+    else pure { ok: true, error: "" }
+
+  case collectLevelErrors rawResults of
+    Left err -> pure (Left err)
+    Right compiledArr ->
+      if not flushRes.ok then
+        pure (Left [ diagnosticFromErrorString Nothing Nothing flushRes.error ])
+      else do
+        wrDeferred <-
+          if opts.emitCoreFnJson && outTok == 0 then
+            let
+              deferredItems =
+                Array.mapMaybe
+                  (\r -> map (\j -> { modName: r.modKey, json: j }) r.mJson)
+                  compiledArr
+            in
+              host.writeOutputsPar outputDir opts.quiet deferredItems
+          else
+            pure { ok: true, error: "" }
+        if not wrDeferred.ok then
+          pure (Left [ diagnosticFromErrorString Nothing Nothing wrDeferred.error ])
+        else do
+          let
+            orderedKeys = map (\r -> r.modKey) compiledArr
+            ifaceStrs = map (\r -> r.ifaceStr) compiledArr
+            instsStrs = map (\r -> r.instsStr) compiledArr
+            manifestEntryStrs = map (\r -> r.manifestEntryStr) compiledArr
+          wrCache <- host.writeColdCache packPath manifestPath orderedKeys ifaceStrs instsStrs manifestEntryStrs
+          if not wrCache.ok then
+            pure (Left [ diagnosticFromErrorString Nothing Nothing wrCache.error ])
+          else do
+            if opts.emitCoreFnJson && outTok > 0 then
+              host.printCompiledSummary outputDir opts.quiet orderedKeys
+            else
+              pure unit
+            let
+              compiledMemArr =
+                if opts.emitCoreFnJson then []
+                else
+                  Array.mapMaybe
+                    (\r -> map (\cm ->
+                      { modKey: r.modKey
+                      , moduleName: r.moduleName
+                      , modulePath: r.modulePath
+                      , coreModule: cm
+                      , interface: r.interface
+                      , ifaceHash: r.ifaceHash
+                      , transInstHash: r.transInstHash
+                      , json: Nothing
+                      , warnings: r.warnings
+                      }) r.mCoreModule)
+                    compiledArr
+              ifacesMap =
+                if opts.emitCoreFnJson then Map.empty
+                else foldl (\m r -> Map.insert r.moduleName r.interface m) Map.empty compiledArr
+              allWarnings = Array.concatMap (\r -> r.warnings) compiledArr
+              summaries = map (\r -> r.summaryEntry) compiledArr
+            if not (Array.null compiledMemArr) then onLevel compiledMemArr else pure unit
+            pure
+              (Right
+                { compiled: compiledMemArr
+                , cachedKeys: []
+                , orderedKeys
+                , moduleEntries: summaries
+                , interfaces: ifacesMap
+                , warnings: allWarnings
+                }
+              )
+
+type IncDagCtx =
+  { depOffsets :: Array Int
+  , depFlat :: Array Int
+  , idxByKey :: Map String Int
+  }
+
+stdlibPreSeedKeys :: Array String
+stdlibPreSeedKeys =
+  [ "Data.Generic.Rep", "Data.Ordering", "Data.Eq", "Data.Ord", "Data.HeytingAlgebra", "Data.Functor", "Data.Semigroup", "Data.Monoid", "Control.Apply", "Control.Applicative", "Data.Foldable", "Data.Traversable", "Data.Tuple", "Data.Either" ]
 
 runLevels
-  :: IncrementalOptions
+  :: MuHost
+  -> IncrementalOptions
   -> (Array CompiledModuleMem -> Effect Unit)
   -> String
   -> (String -> String)
   -> (String -> String)
+  -> IncDagCtx
   -> Map String ModuleNode
   -> Array (Array String)
   -> Int
   -> IncState
   -> Effect (Either (Array Diagnostic) IncState)
-runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
+runLevels host opts onLevel packPath ifaceKey instsKey dagCtx byKey levels idx st =
+  let perf = host.perf
+  in
   case Array.index levels idx of
     Nothing -> pure (Right st)
     Just levelKeys -> do
@@ -505,17 +931,15 @@ runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
           case Map.lookup key byKey of
             Nothing -> acc
             Just node ->
-              let localDeps = sortedLocalDeps node.deps byKey
-              in
-                case node.parsed of
-                  Nothing ->
-                    case node.cached of
-                      Just e | depsHashesMatch localDeps e.depHashes st.curHashes ->
-                        acc { clean = pushBuf acc.clean { key, node, entry: e } }
-                      _ ->
-                        acc { dirty = pushBuf acc.dirty { key, node, localDeps } }
-                  Just _ ->
-                    acc { dirty = pushBuf acc.dirty { key, node, localDeps } }
+              case node.parsed of
+                Nothing ->
+                  case node.cached of
+                    Just e | depsHashesMatchFast node.depList byKey e.depHashes st.curHashes ->
+                      acc { clean = pushBuf acc.clean { key, node, entry: e } }
+                    _ ->
+                      acc { dirty = pushBuf acc.dirty { key, node, localDeps: Array.filter (\d -> Map.member d byKey) node.depList } }
+                Just _ ->
+                  acc { dirty = pushBuf acc.dirty { key, node, localDeps: Array.filter (\d -> Map.member d byKey) node.depList } }
 
         part = foldl classify { clean: emptyBuf, dirty: emptyBuf } levelKeys
         cleanArr = finishBuf part.clean
@@ -545,10 +969,35 @@ runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
               )
               st
               cleanArr
-        runLevels opts onLevel packPath ifaceKey instsKey byKey levels (idx + 1) st1
+        runLevels host opts onLevel packPath ifaceKey instsKey dagCtx byKey levels (idx + 1) st1
       else do
-        -- 1. Flush any pending clean modules' .insts into globalEnv in exact topological order
-        eGlobal <- flushPendingInsts packPath instsKey (finishBuf st.pendingCleanInsts) st.globalEnv
+        -- 1. Flush only pending clean .insts that are transitive ancestors of dirty modules (or stdlib pre-seeds)
+        let
+          pendingAll = finishBuf st.pendingCleanInsts
+          partitionedPending =
+            if Array.null pendingAll then { toFlush: [], stillPending: emptyBuf }
+            else
+              let
+                seedIdxs =
+                  Array.mapMaybe (\d -> Map.lookup d.key dagCtx.idxByKey) dirtyArr
+                    <> Array.mapMaybe (\k -> Map.lookup k dagCtx.idxByKey) stdlibPreSeedKeys
+                ancMask = perf.computeAncestors dagCtx.depOffsets dagCtx.depFlat seedIdxs
+                partP =
+                  foldl
+                    (\acc k ->
+                      let
+                        needed = case Map.lookup k dagCtx.idxByKey of
+                          Just ki -> Array.index ancMask ki == Just true
+                          Nothing -> true
+                      in
+                        if needed then acc { fl = pushBuf acc.fl k }
+                        else acc { sp = pushBuf acc.sp k }
+                    )
+                    { fl: emptyBuf, sp: emptyBuf }
+                    pendingAll
+              in
+                { toFlush: finishBuf partP.fl, stillPending: partP.sp }
+        eGlobal <- flushPendingInsts host packPath instsKey partitionedPending.toFlush st.globalEnv
         case eGlobal of
           Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
           Right globalEnv1 -> do
@@ -564,12 +1013,12 @@ runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
             eExtraParsed <-
               if Array.null needParseDirty then pure (Right Map.empty)
               else do
-                rItems <- Host.readTextFilesPar (map (\d -> d.node.path) needParseDirty)
+                rItems <- host.readTextFilesPar (map (\d -> d.node.path) needParseDirty)
                 case collectReadErrors rItems of
                   Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
                   Right contents ->
                     let
-                      parsedArr = Host.parMap (\it -> parseOne { path: it.path, source: it.value }) contents
+                      parsedArr = host.parMap (\it -> parseOneWith perf { path: it.path, source: it.value }) contents
                     in
                       case collectEither parsedArr of
                         Left err -> pure (Left err)
@@ -603,8 +1052,8 @@ runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
                           s
                       )
                       neededIfaceKeys0
-                      [ "Data.Generic.Rep", "Data.Ordering", "Data.Eq", "Data.Ord", "Data.HeytingAlgebra", "Data.Functor", "Data.Semigroup", "Data.Monoid", "Control.Apply", "Control.Applicative", "Data.Foldable", "Data.Traversable", "Data.Tuple", "Data.Either" ]
-                eIfaces1 <- loadInterfaces packPath ifaceKey st.curHashes st.loadedIfaces st.loadedIfaceKeys (Array.fromFoldable neededIfaceKeys)
+                      stdlibPreSeedKeys
+                eIfaces1 <- loadInterfaces host packPath ifaceKey st.curHashes st.loadedIfaces st.loadedIfaceKeys (Array.fromFoldable neededIfaceKeys)
                 case eIfaces1 of
                   Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
                   Right { ifaces: loadedIfaces1, keys: loadedIfaceKeys1 } -> do
@@ -621,7 +1070,7 @@ runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
                       Right jobs -> do
                         let
                           compiledRes =
-                            Host.parMap (compileOneInc opts.emitCoreFnJson loadedIfaces1 globalEnv1 st.curHashes) jobs
+                            host.parMap (compileOneInc host opts.emitCoreFnJson loadedIfaces1 globalEnv1 st.curHashes) jobs
                         case collectLevelErrors compiledRes of
                           Left err -> pure (Left err)
                           Right compiledArr -> do
@@ -636,7 +1085,7 @@ runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
                                 st
                                   { loadedIfaces = loadedIfaces1
                                   , loadedIfaceKeys = loadedIfaceKeys1
-                                  , pendingCleanInsts = emptyBuf
+                                  , pendingCleanInsts = partitionedPending.stillPending
                                   , globalEnv = globalEnv1
                                   , manifestDirty = true
                                   }
@@ -652,7 +1101,7 @@ runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
                                           node = case Map.lookup key byKey of
                                             Just n -> n
                                             Nothing ->
-                                              { modKey: key, path: "", mtimeNs: "", size: 0, sourceHash: "", deps: Set.empty, cached: Nothing, parsed: Nothing }
+                                              { modKey: key, path: "", mtimeNs: "", size: 0, sourceHash: "", deps: Set.empty, depList: [], depsCsv: "", cached: Nothing, parsed: Nothing }
                                           entry =
                                             { modKey: r.modKey
                                             , sourcePath: node.path
@@ -662,7 +1111,7 @@ runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
                                             , ifaceHash: r.ifaceHash
                                             , transInstHash: r.transInstHash
                                             , hasInsts: r.hasInsts
-                                            , deps: Array.fromFoldable node.deps
+                                            , deps: r.coreDeps
                                             , depHashes: r.depHashes
                                             }
                                           cw1 = pushBuf s.cacheWrites { path: ifaceKey r.modKey, content: r.ifaceStr }
@@ -736,46 +1185,57 @@ runLevels opts onLevel packPath ifaceKey instsKey byKey levels idx st =
                               levelMemsArr = finishBuf merged.levelMems
                             if Array.null levelMemsArr then pure unit
                             else onLevel levelMemsArr
-                            runLevels opts onLevel packPath ifaceKey instsKey byKey levels (idx + 1) merged.st
+                            runLevels host opts onLevel packPath ifaceKey instsKey dagCtx byKey levels (idx + 1) merged.st
 
 flushPendingInsts
-  :: String
+  :: MuHost
+  -> String
   -> (String -> String)
   -> Array String
   -> GlobalEnv
   -> Effect (Either String GlobalEnv)
-flushPendingInsts packPath instsKey pending globalEnv =
+flushPendingInsts host packPath instsKey pending globalEnv =
   if Array.null pending then pure (Right globalEnv)
   else do
-    items <- Host.readPackEntries packPath (map instsKey pending)
+    items <- host.readPackEntries packPath (map instsKey pending)
     case collectReadErrors items of
       Left err -> pure (Left err)
       Right contents ->
         let
-          decoded = Host.parMap (\it -> decodeLocalInsts it.value) contents
+          decoded = host.parMap (\it -> decodeLocalInstsWith host.perf it.value) contents
         in
           case collectEither decoded of
             Left err -> pure (Left err)
             Right instsArr ->
-              pure (Right (foldl (\ge ci -> extendGlobalEnv ci.localClasses ci.localInstances ci.localNewtypes ge) globalEnv instsArr))
+              pure
+                (Right
+                  (extendGlobalEnv
+                    (Array.concatMap (\ci -> ci.localClasses) instsArr)
+                    (Array.concatMap (\ci -> ci.localInstances) instsArr)
+                    (Array.concatMap (\ci -> ci.localNewtypes) instsArr)
+                    globalEnv
+                  )
+                )
 
 loadInterfaces
-  :: String
+  :: MuHost
+  -> String
   -> (String -> String)
   -> Map String ModHashes
   -> Map ModuleName ModuleInterface
   -> Set String
   -> Array String
   -> Effect (Either String { ifaces :: Map ModuleName ModuleInterface, keys :: Set String })
-loadInterfaces packPath ifaceKey curHashes ifaces0 keys0 keysToLoad =
+loadInterfaces host packPath ifaceKey curHashes ifaces0 keys0 keysToLoad =
   if Array.null keysToLoad then pure (Right { ifaces: ifaces0, keys: keys0 })
   else do
-    items <- Host.readPackEntries packPath (map ifaceKey keysToLoad)
+    items <- host.readPackEntries packPath (map ifaceKey keysToLoad)
     case collectReadErrors items of
       Left err -> pure (Left err)
       Right contents ->
         let
-          decoded = Host.parMap (\it -> decodeInterface it.value) contents
+          perf = host.perf
+          decoded = host.parMap (\it -> decodeInterfaceWith perf it.value) contents
         in
           case collectEither decoded of
             Left err -> pure (Left err)
@@ -784,7 +1244,7 @@ loadInterfaces packPath ifaceKey curHashes ifaces0 keys0 keysToLoad =
                 st1 =
                   foldl
                     (\acc iface ->
-                      let k = Host.joinStrings "." iface.moduleName
+                      let k = perf.joinStrings "." iface.moduleName
                       in
                         { ifaces: Map.insert iface.moduleName iface acc.ifaces
                         , keys: Set.insert k acc.keys
@@ -798,7 +1258,7 @@ loadInterfaces packPath ifaceKey curHashes ifaces0 keys0 keysToLoad =
                     (\s iface ->
                       foldl
                         (\s' o ->
-                          let tk = Host.joinStrings "." o.targetMod
+                          let tk = perf.joinStrings "." o.targetMod
                           in
                             if Map.member tk curHashes && not (Set.member tk st1.keys) then Set.insert tk s'
                             else s'
@@ -811,12 +1271,12 @@ loadInterfaces packPath ifaceKey curHashes ifaces0 keys0 keysToLoad =
               if Set.isEmpty opTargetKeys then
                 pure (Right st1)
               else
-                loadInterfaces packPath ifaceKey curHashes st1.ifaces st1.keys (Array.fromFoldable opTargetKeys)
+                loadInterfaces host packPath ifaceKey curHashes st1.ifaces st1.keys (Array.fromFoldable opTargetKeys)
 
-compileOnePure :: Boolean -> Map ModuleName ModuleInterface -> GlobalEnv -> ParsedInput -> Either (Array Diagnostic) LevelCompiled
-compileOnePure emitJson ifaces globalEnv p = do
-  res <- checkModule ifaces globalEnv p.path p.surf
-  let json = if emitJson then Just (moduleToJson res.coreModule) else Nothing
+compileOnePureWith :: MuPerfOps -> Boolean -> Map ModuleName ModuleInterface -> GlobalEnv -> ParsedInput -> Either (Array Diagnostic) LevelCompiled
+compileOnePureWith perf emitJson ifaces globalEnv p = do
+  res <- checkModuleWithPerf perf ifaces globalEnv p.path p.surf
+  let json = if emitJson then Just (moduleToJsonWith perf res.coreModule) else Nothing
   Right
     { modKey: p.key
     , moduleName: res.coreModule.moduleName
@@ -833,26 +1293,31 @@ compileOnePure emitJson ifaces globalEnv p = do
     , hasInsts: false
     , instsStr: ""
     , transInstHash: ""
+    , coreDeps: []
     , depHashes: []
     }
 
 compileOneInc
-  :: Boolean
+  :: MuHost
+  -> Boolean
   -> Map ModuleName ModuleInterface
   -> GlobalEnv
   -> Map String ModHashes
   -> { node :: ModuleNode, parsed :: ParsedInput, localDeps :: Array String }
   -> Either (Array Diagnostic) LevelCompiled
-compileOneInc emitJson ifaces globalEnv curHashes job = do
-  res <- checkModule ifaces globalEnv job.node.path job.parsed.surf
+compileOneInc host emitJson ifaces globalEnv curHashes job = do
+  let perf = host.perf
+  res <- checkModuleWithPerf perf ifaces globalEnv job.node.path job.parsed.surf
   let
-    json = if emitJson then Just (moduleToJson res.coreModule) else Nothing
-    ifaceStr = encodeInterface res.interface
-    ifaceHash = Host.sha256Hex ifaceStr
+    json = if emitJson then Just (encodeModuleJsonWith host res.coreModule) else Nothing
+    ifaceStr = encodeInterfaceWith perf res.interface
+    ifaceHash = host.sha256Hex ifaceStr
     hasInsts = not (Array.null res.localClasses) || not (Array.null res.localInstances) || not (Array.null res.localNewtypes)
-    instsStr = if hasInsts then encodeLocalInsts res.localClasses res.localInstances res.localNewtypes else ""
-    depHashes = computeDepHashes job.localDeps curHashes
-    transInstHash = computeTransInstHash instsStr job.localDeps curHashes
+    instsStr = if hasInsts then encodeLocalInstsWith perf res.localClasses res.localInstances res.localNewtypes else ""
+    cDeps = coreModuleDeps perf job.node.deps job.parsed.key res.coreModule
+    localDeps = Array.filter (\d -> Map.member d curHashes) cDeps
+    depHashes = computeDepHashes localDeps curHashes
+    transInstHash = computeTransInstHash host instsStr localDeps curHashes
   Right
     { modKey: job.parsed.key
     , moduleName: res.coreModule.moduleName
@@ -869,12 +1334,21 @@ compileOneInc emitJson ifaces globalEnv curHashes job = do
     , hasInsts
     , instsStr
     , transInstHash
+    , coreDeps: cDeps
     , depHashes
     }
 
-sortedLocalDeps :: Set String -> Map String ModuleNode -> Array String
-sortedLocalDeps deps byKey =
-  Array.filter (\d -> Map.member d byKey) (Array.fromFoldable deps)
+coreModuleDeps :: MuPerfOps -> Set String -> String -> CoreFn.Module -> Array String
+coreModuleDeps perf surfDeps selfKey cm =
+  Array.fromFoldable
+    (foldl
+      (\s (Tuple _ mn) ->
+        let k = perf.joinStrings "." mn
+        in if k == selfKey || k == "Prim" then s else Set.insert k s
+      )
+      surfDeps
+      cm.imports
+    )
 
 computeDepHashes :: Array String -> Map String ModHashes -> Array (Tuple String String)
 computeDepHashes localDeps curHashes =
@@ -886,8 +1360,8 @@ computeDepHashes localDeps curHashes =
     )
     localDeps
 
-computeTransInstHash :: String -> Array String -> Map String ModHashes -> String
-computeTransInstHash instsStr localDeps curHashes =
+computeTransInstHash :: MuHost -> String -> Array String -> Map String ModHashes -> String
+computeTransInstHash host instsStr localDeps curHashes =
   let
     depInstHashes =
       map
@@ -897,38 +1371,309 @@ computeTransInstHash instsStr localDeps curHashes =
         )
         localDeps
   in
-    Host.sha256Hex (instsStr <> "\n" <> Host.joinStrings "|" depInstHashes)
+    host.sha256Hex (instsStr <> "\n" <> host.perf.joinStrings "|" depInstHashes)
 
-depsHashesMatch :: Array String -> Array (Tuple String String) -> Map String ModHashes -> Boolean
-depsHashesMatch localDeps saved curHashes =
-  if Array.length localDeps /= Array.length saved then false
-  else
-    Array.all
-      (\(Tuple d expected) ->
-        case Map.lookup d curHashes of
-          Nothing -> false
-          Just h -> (h.ifaceHash <> ":" <> h.transInstHash) == expected
-      )
-      saved
+depsHashesMatchFast :: Array String -> Map String ModuleNode -> Array (Tuple String String) -> Map String ModHashes -> Boolean
+depsHashesMatchFast depList byKey saved curHashes =
+  let
+    localCount = foldl (\c d -> if Map.member d byKey then c + 1 else c) 0 depList
+  in
+    if localCount /= Array.length saved then false
+    else
+      Array.all
+        (\(Tuple d expected) ->
+          case Map.lookup d curHashes of
+            Nothing -> false
+            Just h -> (h.ifaceHash <> ":" <> h.transInstHash) == expected
+        )
+        saved
 
-findMissingStat :: Array Host.StatItem -> Maybe String
+findMissingStat :: Array StatItem -> Maybe String
 findMissingStat stats =
   case Array.find (\s -> not s.exists) stats of
     Nothing -> Nothing
     Just s -> Just s.path
 
-manifestEntryToSummary :: ManifestEntry -> ModuleManifestEntry
-manifestEntryToSummary e =
+manifestEntryToSummary :: MuHost -> ManifestEntry -> ModuleManifestEntry
+manifestEntryToSummary host e =
   let
-    depStr = Host.joinStrings "," (map (\(Tuple d h) -> d <> "=" <> h) e.depHashes)
-    digest = Host.sha256Hex (e.sourceHash <> "|" <> e.ifaceHash <> "|" <> e.transInstHash <> "|" <> depStr)
+    depStr = host.perf.joinStrings "," (map (\(Tuple d h) -> d <> "=" <> h) e.depHashes)
+    digest = host.sha256Hex (e.sourceHash <> "|" <> e.ifaceHash <> "|" <> e.transInstHash <> "|" <> depStr)
   in
     { name: e.modKey
     , path: e.sourcePath
     , digest
+    , deps: e.deps
     }
 
-collectReadErrors :: Array Host.ReadFileItem -> Either String (Array Host.ReadFileItem)
+-- | Reusable in-memory cache handle for lazy on-demand materialization across multiple
+-- | calls within a single build (avoids re-reading `manifest.txt`, rebuilding `dagPlan`,
+-- | or re-decoding ancestor `.insts`/`.iface` entries).
+newtype CacheSession = CacheSession
+  { packPath :: String
+  , byKey :: Map String ManifestEntry
+  , orderedEntries :: Array ManifestEntry
+  , idxByKey :: Map String Int
+  , depOffsets :: Array Int
+  , depFlat :: Array Int
+  , curHashes :: Map String ModHashes
+  , loadedInstKeys :: Set String
+  , globalEnv :: GlobalEnv
+  , loadedIfaces :: Map ModuleName ModuleInterface
+  , loadedIfaceKeys :: Set String
+  }
+
+openCacheSession :: MuHost -> String -> Effect (Either String CacheSession)
+openCacheSession host cacheDir = do
+  let
+    perf = host.perf
+    manifestPath = cacheDir <> "/manifest.txt"
+    packPath = cacheDir <> "/externs.pack"
+  manRes <- host.readTextFile manifestPath
+  if not manRes.ok then
+    pure (Left ("mu: missing cache manifest: " <> manifestPath))
+  else case decodeManifestWith perf manRes.value of
+    Left err -> pure (Left ("mu: invalid cache manifest: " <> err))
+    Right entries ->
+      let
+        byKey = foldl (\m e -> Map.insert e.modKey e m) Map.empty entries
+        dagPlan = perf.buildDagPlan (map (\e -> e.modKey) entries) (map (\e -> perf.joinStrings "," e.deps) entries)
+        orderedEntries = Array.mapMaybe (\i -> Array.index entries i) dagPlan.order
+        orderedKeys = map (\e -> e.modKey) orderedEntries
+        idxByKey =
+          (foldl
+            (\acc k -> { m: Map.insert k acc.i acc.m, i: acc.i + 1 })
+            { m: Map.empty, i: 0 }
+            orderedKeys
+          ).m
+        curHashes =
+          foldl
+            (\m e -> Map.insert e.modKey { ifaceHash: e.ifaceHash, transInstHash: e.transInstHash } m)
+            Map.empty
+            orderedEntries
+      in
+        pure
+          (Right
+            (CacheSession
+              { packPath
+              , byKey
+              , orderedEntries
+              , idxByKey
+              , depOffsets: dagPlan.depOffsets
+              , depFlat: dagPlan.depFlat
+              , curHashes
+              , loadedInstKeys: Set.empty
+              , globalEnv: emptyGlobalEnv
+              , loadedIfaces: Map.empty
+              , loadedIfaceKeys: Set.empty
+              }
+            )
+          )
+
+materializeFromSession
+  :: MuHost
+  -> CacheSession
+  -> Array String
+  -> Map String String
+  -> Effect (Either (Array Diagnostic) { session :: CacheSession, modules :: Array CompiledModuleMem })
+materializeFromSession host origSess@(CacheSession sess) targetKeys sourceOverrides =
+  if Array.null targetKeys then pure (Right { session: origSess, modules: [] })
+  else do
+    let
+      perf = host.perf
+      ifaceKey k = k <> ".iface"
+      instsKey k = k <> ".insts"
+      targetSet = Set.fromFoldable targetKeys
+      orderedTargets = Array.filter (\e -> Set.member e.modKey targetSet) sess.orderedEntries
+    if Array.length orderedTargets /= Array.length (Array.fromFoldable targetSet) then
+      pure (Left [ diagnosticFromErrorString Nothing Nothing "mu: requested cached module not found in manifest" ])
+    else do
+      let
+        needDisk = Array.filter (\e -> not (Map.member e.modKey sourceOverrides)) orderedTargets
+      rItems <-
+        if Array.null needDisk then pure []
+        else host.readTextFilesPar (map (\e -> e.sourcePath) needDisk)
+      case collectReadErrors rItems of
+        Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
+        Right diskContents -> do
+          let
+            diskByPath = foldl (\m it -> Map.insert it.path it.value m) Map.empty diskContents
+            inputs =
+              map
+                (\e ->
+                  let
+                    src = case Map.lookup e.modKey sourceOverrides of
+                      Just s -> s
+                      Nothing -> case Map.lookup e.sourcePath diskByPath of
+                        Just s -> s
+                        Nothing -> ""
+                  in
+                    { path: e.sourcePath, source: src }
+                )
+                orderedTargets
+            parsedArr = host.parMap (parseOneWith perf) inputs
+          case collectEither parsedArr of
+            Left err -> pure (Left err)
+            Right parsedList -> do
+              let
+                parsedByKey = foldl (\m p -> Map.insert p.key p m) Map.empty parsedList
+                extraParsedDeps = Array.concatMap (\p -> p.depList) parsedList
+                seedIdxs =
+                  Array.mapMaybe (\e -> Map.lookup e.modKey sess.idxByKey) orderedTargets
+                    <> Array.mapMaybe (\d -> Map.lookup d sess.idxByKey) extraParsedDeps
+                    <> Array.mapMaybe (\k -> Map.lookup k sess.idxByKey) stdlibPreSeedKeys
+                ancMask = perf.computeAncestors sess.depOffsets sess.depFlat seedIdxs
+                -- If any target's own .insts was already merged into sess.globalEnv from an earlier call,
+                -- build a clean one-off GlobalEnv for this call without polluting or self-colliding.
+                canReuseGlobal = not (Array.any (\k -> Set.member k sess.loadedInstKeys) targetKeys)
+                baseGlobalEnv = if canReuseGlobal then sess.globalEnv else emptyGlobalEnv
+                baseInstKeys = if canReuseGlobal then sess.loadedInstKeys else Set.empty
+                instKeysToLoad =
+                  Array.mapMaybe
+                    (\e ->
+                      if not e.hasInsts || Set.member e.modKey targetSet || Set.member e.modKey baseInstKeys then Nothing
+                      else case Map.lookup e.modKey sess.idxByKey of
+                        Just ki | Array.index ancMask ki == Just true -> Just e.modKey
+                        _ -> Nothing
+                    )
+                    sess.orderedEntries
+                neededIfaceSet0 =
+                  foldl
+                    (\s e ->
+                      foldl
+                        (\s' d ->
+                          if Map.member d sess.byKey && not (Set.member d targetSet) && not (Set.member d sess.loadedIfaceKeys) then Set.insert d s'
+                          else s'
+                        )
+                        s
+                        e.deps
+                    )
+                    Set.empty
+                    orderedTargets
+                neededIfaceSet1 =
+                  foldl
+                    (\s d ->
+                      if Map.member d sess.byKey && not (Set.member d targetSet) && not (Set.member d sess.loadedIfaceKeys) then Set.insert d s
+                      else s
+                    )
+                    neededIfaceSet0
+                    extraParsedDeps
+                neededIfaceSet =
+                  foldl
+                    (\s pk ->
+                      if Map.member pk sess.byKey && not (Set.member pk targetSet) && not (Set.member pk sess.loadedIfaceKeys) then Set.insert pk s
+                      else s
+                    )
+                    neededIfaceSet1
+                    stdlibPreSeedKeys
+              eGlobal <- flushPendingInsts host sess.packPath instsKey instKeysToLoad baseGlobalEnv
+              case eGlobal of
+                Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
+                Right globalEnv0 -> do
+                  eIfaces <- loadInterfaces host sess.packPath ifaceKey sess.curHashes sess.loadedIfaces sess.loadedIfaceKeys (Array.fromFoldable neededIfaceSet)
+                  case eIfaces of
+                    Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
+                    Right { ifaces: loadedIfaces0, keys: loadedIfaceKeys0 } ->
+                      let
+                        nextSess =
+                          CacheSession
+                            (if canReuseGlobal then
+                              sess
+                                { loadedInstKeys = foldl (\s k -> Set.insert k s) sess.loadedInstKeys instKeysToLoad
+                                , globalEnv = globalEnv0
+                                , loadedIfaces = loadedIfaces0
+                                , loadedIfaceKeys = loadedIfaceKeys0
+                                }
+                            else
+                              sess
+                                { loadedIfaces = loadedIfaces0
+                                , loadedIfaceKeys = loadedIfaceKeys0
+                                }
+                            )
+                        targetDepMap = foldl (\m e -> Map.insert e.modKey (Set.fromFoldable e.deps) m) Map.empty orderedTargets
+                        targetLevels = groupIntoLevels (map (\e -> e.modKey) orderedTargets) targetDepMap
+                        runTargetLevels lvlIdx ifaces gEnv outBuf =
+                          case Array.index targetLevels lvlIdx of
+                            Nothing -> Right { session: nextSess, modules: finishBuf outBuf }
+                            Just ks ->
+                              let
+                                jobs = Array.mapMaybe (\k -> Map.lookup k parsedByKey) ks
+                                compiledRes = host.parMap (compileOnePureWith perf false ifaces gEnv) jobs
+                              in
+                                case collectLevelErrors compiledRes of
+                                  Left err -> Left err
+                                  Right compiledArr ->
+                                    let
+                                      nextIfaces = foldl (\m r -> Map.insert r.moduleName r.interface m) ifaces compiledArr
+                                      nextGEnv =
+                                        extendGlobalEnv
+                                          (Array.concatMap (\r -> r.localClasses) compiledArr)
+                                          (Array.concatMap (\r -> r.localInstances) compiledArr)
+                                          (Array.concatMap (\r -> r.localNewtypes) compiledArr)
+                                          gEnv
+                                      nextOut =
+                                        foldl
+                                          (\buf r ->
+                                            let
+                                              hashes = case Map.lookup r.modKey sess.curHashes of
+                                                Just h -> h
+                                                Nothing -> { ifaceHash: "", transInstHash: "" }
+                                            in
+                                              pushBuf buf
+                                                { modKey: r.modKey
+                                                , moduleName: r.moduleName
+                                                , modulePath: r.modulePath
+                                                , coreModule: r.coreModule
+                                                , interface: r.interface
+                                                , ifaceHash: hashes.ifaceHash
+                                                , transInstHash: hashes.transInstHash
+                                                , json: Nothing
+                                                , warnings: r.warnings
+                                                }
+                                          )
+                                          outBuf
+                                          compiledArr
+                                    in
+                                      runTargetLevels (lvlIdx + 1) nextIfaces nextGEnv nextOut
+                      in
+                        pure (runTargetLevels 0 loadedIfaces0 globalEnv0 emptyBuf)
+
+-- | Materialize a requested subset of cached modules directly from their `.purs`
+-- | sources + `.mu-cache/externs.pack` without storing or decoding a separate AST pack.
+compileModulesFromCache
+  :: MuHost
+  -> String
+  -> Array String
+  -> Effect (Either (Array Diagnostic) (Array CompiledModuleMem))
+compileModulesFromCache host cacheDir targetKeys = do
+  eSess <- openCacheSession host cacheDir
+  case eSess of
+    Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
+    Right sess -> do
+      res <- materializeFromSession host sess targetKeys Map.empty
+      pure (map (\r -> r.modules) res)
+
+-- | Typecheck an alternate source text (e.g. pre-edit `.purs` for deferred proof verification)
+-- | of a single module against its unchanged dependencies in `.mu-cache/externs.pack`.
+compileSourceFromCache
+  :: MuHost
+  -> String
+  -> String
+  -> String
+  -> Effect (Either (Array Diagnostic) CompiledModuleMem)
+compileSourceFromCache host cacheDir modKey sourceText = do
+  eSess <- openCacheSession host cacheDir
+  case eSess of
+    Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
+    Right sess -> do
+      res <- materializeFromSession host sess [ modKey ] (Map.insert modKey sourceText Map.empty)
+      pure case res of
+        Left err -> Left err
+        Right r -> case Array.head r.modules of
+          Just m -> Right m
+          Nothing -> Left [ diagnosticFromErrorString (Just modKey) Nothing ("mu: failed to materialize module " <> modKey) ]
+
+collectReadErrors :: Array ReadFileItem -> Either String (Array ReadFileItem)
 collectReadErrors items =
   case Array.find (\it -> not it.ok) items of
     Just bad -> Left ("mu: failed to read " <> bad.path <> ": " <> bad.error)
@@ -939,18 +1684,69 @@ wrapStrErr = case _ of
   Left err -> Left [ diagnosticFromErrorString Nothing Nothing err ]
   Right x -> Right x
 
-parseOne :: SourceInput -> Either (Array Diagnostic) ParsedInput
-parseOne inp =
-  case parseOneRaw inp of
+parseOneWith :: MuPerfOps -> SourceInput -> Either (Array Diagnostic) ParsedInput
+parseOneWith perf inp =
+  case parseOneRawWith perf inp of
     Left err -> Left [ diagnosticFromErrorString Nothing (Just inp.path) err ]
     Right ok -> Right ok
 
-parseOneRaw :: SourceInput -> Either String ParsedInput
-parseOneRaw inp = do
-  tokens <- tokenize inp.path inp.source
+parseOneRawWith :: MuPerfOps -> SourceInput -> Either String ParsedInput
+parseOneRawWith perf inp = do
+  tokens <- tokenizeWith perf inp.path inp.source
   surf <- parseModule tokens
-  let deps = Set.fromFoldable (map (\imp -> Host.joinStrings "." imp.moduleName) surf.imports)
-  Right { path: inp.path, key: Host.joinStrings "." surf.name, surf, deps }
+  let
+    deps = Set.fromFoldable (map (\imp -> perf.joinStrings "." imp.moduleName) surf.imports)
+    depList = Array.fromFoldable deps
+    depsCsv = perf.joinStrings "," depList
+  Right { path: inp.path, key: perf.joinStrings "." surf.name, surf, deps, depList, depsCsv }
+
+groupIntoLevelsFast :: Array String -> Array Int -> Array Int -> Array (Array String)
+groupIntoLevelsFast orderedKeys depOffsets depFlat =
+  let
+    n = Array.length orderedKeys
+    go i levelOf buckets maxLvl =
+      if i >= n then
+        if maxLvl < 0 then []
+        else collect 0 maxLvl buckets emptyBuf
+      else
+        let
+          start = case Array.index depOffsets i of
+            Just s -> s
+            Nothing -> 0
+          end = case Array.index depOffsets (i + 1) of
+            Just e -> e
+            Nothing -> start
+          lvl = maxDepLvl start end levelOf 0
+          key = case Array.index orderedKeys i of
+            Just k -> k
+            Nothing -> ""
+          b = case Map.lookup lvl buckets of
+            Nothing -> pushBuf emptyBuf key
+            Just ab -> pushBuf ab key
+          mx = if lvl > maxLvl then lvl else maxLvl
+        in
+          go (i + 1) (Map.insert i lvl levelOf) (Map.insert lvl b buckets) mx
+
+    maxDepLvl k end levelOf mx =
+      if k >= end then mx
+      else
+        let
+          d = case Array.index depFlat k of
+            Just x -> x
+            Nothing -> -1
+          dl = case Map.lookup d levelOf of
+            Just l -> l + 1
+            Nothing -> 0
+        in
+          maxDepLvl (k + 1) end levelOf (if dl > mx then dl else mx)
+
+    collect l maxLvl buckets out =
+      if l > maxLvl then finishBuf out
+      else case Map.lookup l buckets of
+        Nothing -> collect (l + 1) maxLvl buckets out
+        Just ab -> collect (l + 1) maxLvl buckets (pushBuf out (finishBuf ab))
+  in
+    go 0 Map.empty Map.empty (-1)
 
 -- | Partition topologically ordered keys into independent DAG levels.
 groupIntoLevels :: Array String -> Map String (Set String) -> Array (Array String)
@@ -1023,31 +1819,44 @@ flattenAcyclic sccs =
 
 collectEither :: forall e a. Array (Either e a) -> Either e (Array a)
 collectEither xs =
-  case foldl
-    (\acc item -> case acc of
-      Left err -> Left err
-      Right ys -> case item of
-        Left err -> Left err
-        Right y -> Right (pushBuf ys y)
-    )
-    (Right emptyBuf)
-    xs of
-    Left err -> Left err
-    Right buf -> Right (finishBuf buf)
+  case Array.find isLeft xs of
+    Just (Left err) -> Left err
+    _ ->
+      Right
+        (Array.mapMaybe
+          (\item -> case item of
+            Right y -> Just y
+            Left _ -> Nothing
+          )
+          xs
+        )
+  where
+  isLeft = case _ of
+    Left _ -> true
+    Right _ -> false
 
 collectLevelErrors :: forall a. Array (Either (Array Diagnostic) a) -> Either (Array Diagnostic) (Array a)
 collectLevelErrors xs =
-  let
-    res =
-      foldl
+  if Array.any isLeft xs then
+    Left
+      (foldl
         (\acc item -> case item of
-          Left errs ->
-            if Array.length acc.errs < 15 then acc { errs = acc.errs <> errs }
-            else acc
-          Right y -> acc { ok = pushBuf acc.ok y }
+          Left errs -> if Array.length acc < 15 then acc <> errs else acc
+          Right _ -> acc
         )
-        { errs: [], ok: emptyBuf }
+        []
         xs
-  in
-    if Array.null res.errs then Right (finishBuf res.ok)
-    else Left res.errs
+      )
+  else
+    Right
+      (Array.mapMaybe
+        (\item -> case item of
+          Right y -> Just y
+          Left _ -> Nothing
+        )
+        xs
+      )
+  where
+  isLeft = case _ of
+    Left _ -> true
+    Right _ -> false

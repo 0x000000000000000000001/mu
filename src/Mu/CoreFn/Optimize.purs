@@ -1,5 +1,6 @@
 module Mu.CoreFn.Optimize
   ( optimizeCoreFnDecls
+  , optimizeCoreFnDeclsWith
   ) where
 
 import Prelude
@@ -17,7 +18,8 @@ import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ConstructorType(..), CoreFnType(..), Expr(..), Literal(..), Meta(..), ModuleName, Qualified(..), emptySpan)
 import Mu.CoreFn.Usage (annotateUsageDecls)
-import Mu.FFI.Host as Host
+import Mu.Pure (MuPerfOps, PtrMemo, ptrMemoApply, purePerfOps)
+import Mu.Pure as Pure
 
 -- | CoreFn optimization pass matching PureScript's CoreFn.Optimizer + CoreFn.CSE:
 -- | 1. Eliminate `Data.Function.apply` ($) and `Data.Function.applyFlipped` (#).
@@ -27,11 +29,14 @@ import Mu.FFI.Host as Host
 -- |    binding scope (top-level or directly under the dict-binding `Abs`),
 -- |    deduplicating repeated applications and reinlining single-use non-plural ones.
 optimizeCoreFnDecls :: ModuleName -> Array Bind -> Array Bind
-optimizeCoreFnDecls modName decls =
+optimizeCoreFnDecls = optimizeCoreFnDeclsWith purePerfOps
+
+optimizeCoreFnDeclsWith :: MuPerfOps -> ModuleName -> Array Bind -> Array Bind
+optimizeCoreFnDeclsWith perf modName decls =
   let
     applied = map optBindApply decls
     inlined = inlineSingleUseDicts modName applied
-    csed = optimizeCSE modName inlined
+    csed = optimizeCSE perf modName inlined
   in
     annotateUsageDecls csed
 
@@ -204,7 +209,8 @@ type BoundInfo =
 
 type CSEEnv =
   { modName :: ModuleName
-  , tb :: Host.TypeTableBuf
+  , perf :: MuPerfOps
+  , tyMemo :: PtrMemo
   , depth :: Int
   , deepestTopLevel :: Int
   , topBound :: Map String BoundInfo
@@ -372,13 +378,14 @@ isSimpleExpr = case _ of
   TypeApp _ e _ -> isSimpleExpr e
   _ -> false
 
-optimizeCSE :: ModuleName -> Array Bind -> Array Bind
-optimizeCSE modName decls =
+optimizeCSE :: MuPerfOps -> ModuleName -> Array Bind -> Array Bind
+optimizeCSE perf modName decls =
   let
     initEnv :: CSEEnv
     initEnv =
       { modName
-      , tb: Host.newTypeTable 64
+      , perf
+      , tyMemo: perf.newPtrMemo 64
       , depth: 0
       , deepestTopLevel: 0
       , topBound: Map.empty
@@ -776,7 +783,7 @@ floatExpr env res = case res.summary.noFloatWithin of
   Nothing ->
     let
       deepest = maxScopeUsed res.summary.scopesUsed
-      key = exprCseKey env.tb res.val
+      key = exprCseKey env.perf env.tyMemo res.val
       scopeMap = case Map.lookup deepest res.state.seen of
         Just m -> m
         Nothing -> Map.empty
@@ -869,69 +876,59 @@ replaceLocalsExpr modName repl = go
 -- Structural CSE key with O(1) pointer-memoized CoreFnType interning
 --------------------------------------------------------------------------------
 
-internTyId :: Host.TypeTableBuf -> CoreFnType -> Int
-internTyId tb ty = case ty of
-  CFInt -> Host.ttIntern tb ty "I"
-  CFNumber -> Host.ttIntern tb ty "N"
-  CFString -> Host.ttIntern tb ty "S"
-  CFBoolean -> Host.ttIntern tb ty "B"
-  CFChar -> Host.ttIntern tb ty "C"
-  CFUnit -> Host.ttIntern tb ty "U"
-  CFAny -> Host.ttIntern tb ty "?"
-  CFTypeLevelString s -> Host.ttIntern tb ty ("\"" <> show (SCU.length s) <> ":" <> s)
-  CFTypeVar v -> Host.ttIntern tb ty ("'" <> v)
-  _ ->
-    let
-      cached = Host.ttLookupPtr tb ty
-    in
-      if cached >= 0 then cached
-      else internCompoundTy tb ty
+tyCseKey :: MuPerfOps -> PtrMemo -> CoreFnType -> String
+tyCseKey perf memo = go
+  where
+  go ty = case ty of
+    CFInt -> "I"
+    CFNumber -> "N"
+    CFString -> "S"
+    CFBoolean -> "B"
+    CFChar -> "C"
+    CFUnit -> "U"
+    CFAny -> "?"
+    CFTypeLevelString s -> "\"" <> show (SCU.length s) <> ":" <> s
+    CFTypeVar v -> "'" <> v
+    _ -> ptrMemoApply memo goCompound ty
 
-internCompoundTy :: Host.TypeTableBuf -> CoreFnType -> Int
-internCompoundTy tb ty = case ty of
-  CFArray t ->
-    Host.ttIntern tb ty ("[" <> show (internTyId tb t) <> "]")
-  CFAdt fqn args ->
-    Host.ttIntern tb ty ("D(" <> Host.joinStrings "." fqn <> ":" <> Host.joinInts "," (map (internTyId tb) args) <> ")")
-  CFTypeApp c args ->
-    Host.ttIntern tb ty ("T(" <> show (internTyId tb c) <> ":" <> Host.joinInts "," (map (internTyId tb) args) <> ")")
-  CFFunc args ret ->
-    Host.ttIntern tb ty ("F(" <> Host.joinInts "," (map (internTyId tb) args) <> "->" <> show (internTyId tb ret) <> ")")
-  CFRow fs tail ->
-    let
-      fKeys = map (\(Tuple k t) -> k <> ":" <> show (internTyId tb t)) fs
-      tStr = case tail of
-        Nothing -> ""
-        Just t -> "|" <> show (internTyId tb t)
-    in
-      Host.ttIntern tb ty ("R(" <> Host.joinStrings "," fKeys <> tStr <> ")")
-  CFRecord r ->
-    Host.ttIntern tb ty ("{" <> show (internTyId tb r) <> "}")
-  CFForAll vs b ->
-    Host.ttIntern tb ty ("Q(" <> Host.joinStrings "," vs <> "." <> show (internTyId tb b) <> ")")
-  CFConstrainedType cs b ->
-    let
-      cKeys = map (\(Tuple fqn args) -> Host.joinStrings "." fqn <> ":" <> Host.joinInts "," (map (internTyId tb) args)) cs
-    in
-      Host.ttIntern tb ty ("C(" <> Host.joinStrings ";" cKeys <> "=>" <> show (internTyId tb b) <> ")")
-  _ -> internTyId tb ty
+  goCompound = case _ of
+    CFArray t -> "[" <> go t <> "]"
+    CFAdt fqn args -> "D(" <> perf.joinStrings "." fqn <> ":" <> perf.joinStrings "," (map go args) <> ")"
+    CFTypeApp c args -> "T(" <> go c <> ":" <> perf.joinStrings "," (map go args) <> ")"
+    CFFunc args ret -> "F(" <> perf.joinStrings "," (map go args) <> "->" <> go ret <> ")"
+    CFRow fs tail ->
+      let
+        fKeys = map (\(Tuple k t) -> k <> ":" <> go t) fs
+        tStr = case tail of
+          Nothing -> ""
+          Just t -> "|" <> go t
+      in
+        "R(" <> perf.joinStrings "," fKeys <> tStr <> ")"
+    CFRecord r -> "{" <> go r <> "}"
+    CFForAll vs b -> "Q(" <> perf.joinStrings "," vs <> "." <> go b <> ")"
+    CFConstrainedType cs b ->
+      let
+        cKeys = map (\(Tuple fqn args) -> perf.joinStrings "." fqn <> ":" <> perf.joinStrings "," (map go args)) cs
+      in
+        "C(" <> perf.joinStrings ";" cKeys <> "=>" <> go b <> ")"
+    other -> go other
 
-annCseKey :: Host.TypeTableBuf -> Ann -> String
-annCseKey tb ann =
+annCseKey :: MuPerfOps -> PtrMemo -> Ann -> String
+annCseKey perf memo ann =
   let
     t = case ann.typ of
       Nothing -> "_"
-      Just ty -> show (internTyId tb ty)
+      Just ty -> tyCseKey perf memo ty
     m = case ann.meta of
       Nothing -> "_"
-      Just meta -> metaKey meta
+      Just meta -> metaKey perf meta
   in
     t <> "|" <> m
 
-metaKey :: Meta -> String
-metaKey = case _ of
-  IsConstructor ProductType fs -> "CP:" <> Host.joinStrings "," fs
-  IsConstructor SumType fs -> "CS:" <> Host.joinStrings "," fs
+metaKey :: MuPerfOps -> Meta -> String
+metaKey perf = case _ of
+  IsConstructor ProductType fs -> "CP:" <> perf.joinStrings "," fs
+  IsConstructor SumType fs -> "CS:" <> perf.joinStrings "," fs
   IsNewtype -> "N"
   IsTypeClassConstructor -> "C"
   IsForeign -> "F"
@@ -941,30 +938,30 @@ metaKey = case _ of
 qnameKey :: Qualified String -> String
 qnameKey (Qualified mbMod ident) = case mbMod of
   Nothing -> ident
-  Just mn -> Host.joinStrings "." mn <> "." <> ident
+  Just mn -> Pure.joinStrings "." mn <> "." <> ident
 
-exprCseKey :: Host.TypeTableBuf -> Expr -> String
-exprCseKey tb = go
+exprCseKey :: MuPerfOps -> PtrMemo -> Expr -> String
+exprCseKey perf memo = go
   where
   go = case _ of
-    Var ann q -> "V(" <> annCseKey tb ann <> ";" <> qnameKey q <> ")"
-    Constructor ann tn cn fs -> "K(" <> annCseKey tb ann <> ";" <> tn <> ";" <> cn <> ";" <> Host.joinStrings "," fs <> ")"
-    Accessor ann f e -> "G(" <> annCseKey tb ann <> ";" <> f <> ";" <> go e <> ")"
-    TypeApp ann e ty -> "Y(" <> annCseKey tb ann <> ";" <> go e <> ";" <> show (internTyId tb ty) <> ")"
-    App ann fn arg -> "A(" <> annCseKey tb ann <> ";" <> go fn <> ";" <> go arg <> ")"
-    Abs ann arg body -> "L(" <> annCseKey tb ann <> ";" <> arg <> ";" <> go body <> ")"
+    Var ann q -> "V(" <> annCseKey perf memo ann <> ";" <> qnameKey q <> ")"
+    Constructor ann tn cn fs -> "K(" <> annCseKey perf memo ann <> ";" <> tn <> ";" <> cn <> ";" <> perf.joinStrings "," fs <> ")"
+    Accessor ann f e -> "G(" <> annCseKey perf memo ann <> ";" <> f <> ";" <> go e <> ")"
+    TypeApp ann e ty -> "Y(" <> annCseKey perf memo ann <> ";" <> go e <> ";" <> tyCseKey perf memo ty <> ")"
+    App ann fn arg -> "A(" <> annCseKey perf memo ann <> ";" <> go fn <> ";" <> go arg <> ")"
+    Abs ann arg body -> "L(" <> annCseKey perf memo ann <> ";" <> arg <> ";" <> go body <> ")"
     ObjectUpdate ann e copy fs ->
-      "U(" <> annCseKey tb ann <> ";" <> go e <> ";"
+      "U(" <> annCseKey perf memo ann <> ";" <> go e <> ";"
         <> (case copy of
               Nothing -> "_"
-              Just cs -> Host.joinStrings "," cs)
-        <> ";" <> Host.joinStrings "," (map (\(Tuple k v) -> k <> "=" <> go v) fs) <> ")"
-    Literal ann lit -> "X(" <> annCseKey tb ann <> ";" <> goLit lit <> ")"
+              Just cs -> perf.joinStrings "," cs)
+        <> ";" <> perf.joinStrings "," (map (\(Tuple k v) -> k <> "=" <> go v) fs) <> ")"
+    Literal ann lit -> "X(" <> annCseKey perf memo ann <> ";" <> goLit lit <> ")"
     Case ann scrs alts ->
-      "C(" <> annCseKey tb ann <> ";" <> Host.joinStrings "," (map go scrs)
-        <> ";" <> Host.joinStrings ";" (map goAlt alts) <> ")"
+      "C(" <> annCseKey perf memo ann <> ";" <> perf.joinStrings "," (map go scrs)
+        <> ";" <> perf.joinStrings ";" (map goAlt alts) <> ")"
     Let ann binds body ->
-      "E(" <> annCseKey tb ann <> ";" <> Host.joinStrings ";" (map goBind binds) <> ";" <> go body <> ")"
+      "E(" <> annCseKey perf memo ann <> ";" <> perf.joinStrings ";" (map goBind binds) <> ";" <> go body <> ")"
 
   goLit = case _ of
     IntLiteral i -> "i" <> show i
@@ -972,32 +969,32 @@ exprCseKey tb = go
     StringLiteral s -> "s" <> show (SCU.length s) <> ":" <> s
     CharLiteral c -> "c" <> show (Char.toCharCode c)
     BooleanLiteral b -> if b then "bt" else "bf"
-    ArrayLiteral xs -> "a[" <> Host.joinStrings "," (map go xs) <> "]"
-    ObjectLiteral fs -> "o{" <> Host.joinStrings "," (map (\(Tuple k v) -> k <> "=" <> go v) fs) <> "}"
+    ArrayLiteral xs -> "a[" <> perf.joinStrings "," (map go xs) <> "]"
+    ObjectLiteral fs -> "o{" <> perf.joinStrings "," (map (\(Tuple k v) -> k <> "=" <> go v) fs) <> "}"
 
   goBind = case _ of
-    NonRec ann ident e -> "NR(" <> annCseKey tb ann <> ";" <> ident <> ";" <> go e <> ")"
-    Rec bs -> "RC(" <> Host.joinStrings ";" (map (\b -> annCseKey tb b.ann <> ":" <> b.ident <> "=" <> go b.expr) bs) <> ")"
+    NonRec ann ident e -> "NR(" <> annCseKey perf memo ann <> ";" <> ident <> ";" <> go e <> ")"
+    Rec bs -> "RC(" <> perf.joinStrings ";" (map (\b -> annCseKey perf memo b.ann <> ":" <> b.ident <> "=" <> go b.expr) bs) <> ")"
 
   goAlt (CaseAlternative binders rhs) =
-    Host.joinStrings "," (map binderCseKey binders) <> "->" <> case rhs of
+    perf.joinStrings "," (map (binderCseKey perf) binders) <> "->" <> case rhs of
       Right b -> go b
-      Left gs -> Host.joinStrings "|" (map (\(Tuple g b) -> go g <> "=>" <> go b) gs)
+      Left gs -> perf.joinStrings "|" (map (\(Tuple g b) -> go g <> "=>" <> go b) gs)
 
-binderCseKey :: Binder -> String
-binderCseKey = case _ of
+binderCseKey :: MuPerfOps -> Binder -> String
+binderCseKey perf = case _ of
   NullBinder _ -> "_"
   VarBinder _ v -> "v" <> v
-  NamedBinder _ v b -> v <> "@" <> binderCseKey b
-  ConstructorBinder _ tn cn args -> "k" <> qnameKey tn <> ":" <> qnameKey cn <> "(" <> Host.joinStrings "," (map binderCseKey args) <> ")"
+  NamedBinder _ v b -> v <> "@" <> binderCseKey perf b
+  ConstructorBinder _ tn cn args -> "k" <> qnameKey tn <> ":" <> qnameKey cn <> "(" <> perf.joinStrings "," (map (binderCseKey perf) args) <> ")"
   LiteralBinder _ lit -> case lit of
     IntLiteral i -> "i" <> show i
     NumberLiteral n -> "n" <> show n
     StringLiteral s -> "s" <> show (SCU.length s) <> ":" <> s
     CharLiteral c -> "c" <> show (Char.toCharCode c)
     BooleanLiteral b -> if b then "bt" else "bf"
-    ArrayLiteral xs -> "a[" <> Host.joinStrings "," (map binderCseKey xs) <> "]"
-    ObjectLiteral fs -> "o{" <> Host.joinStrings "," (map (\(Tuple k v) -> k <> "=" <> binderCseKey v) fs) <> "}"
+    ArrayLiteral xs -> "a[" <> perf.joinStrings "," (map (binderCseKey perf) xs) <> "]"
+    ObjectLiteral fs -> "o{" <> perf.joinStrings "," (map (\(Tuple k v) -> k <> "=" <> binderCseKey perf v) fs) <> "}"
 
 --------------------------------------------------------------------------------
 -- O(N) BindList flattening via 64-element batching

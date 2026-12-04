@@ -383,6 +383,8 @@ unifyRows span fs1 tail1 fs2 tail2 st0 = do
           st3 <- unify span tL (if Array.null split1.rightOnly then mid else TRow split1.rightOnly (Just mid)) st2
           unify span tR (if Array.null split1.leftOnly then mid else TRow split1.leftOnly (Just mid)) st3
 
+-- | O(N log N) label-indexed field partition (preserves duplicate-label multiplicity
+-- | and field order without O(N^2) Array.index/slice reboxing on large b8x rows).
 partitionFields
   :: Array (Tuple String Ty)
   -> Array (Tuple String Ty)
@@ -391,36 +393,72 @@ partitionFields
      , rightOnly :: Array (Tuple String Ty)
      }
 partitionFields left right =
-  let
-    step acc (Tuple k v1) =
-      case findAndRemove k acc.remaining of
-        Nothing ->
-          acc { leftOnly = Array.snoc acc.leftOnly (Tuple k v1) }
-        Just { value: v2, rest } ->
-          acc
-            { shared = Array.snoc acc.shared (Tuple v1 v2)
-            , remaining = rest
-            }
-    res = foldl step { shared: [], leftOnly: [], remaining: right } left
-  in
-    { shared: res.shared
-    , leftOnly: res.leftOnly
-    , rightOnly: res.remaining
-    }
+  if Array.null left then
+    { shared: [], leftOnly: [], rightOnly: right }
+  else if Array.null right then
+    { shared: [], leftOnly: left, rightOnly: [] }
+  else
+    let
+      -- Index right fields by label -> queue of (index, Ty)
+      rightIndexed =
+        foldl
+          (\acc (Tuple k v) ->
+            let
+              idx = acc.idx
+              m' = case Map.lookup k acc.byKey of
+                Nothing -> Map.insert k [ Tuple idx v ] acc.byKey
+                Just xs -> Map.insert k (Array.snoc xs (Tuple idx v)) acc.byKey
+            in
+              { idx: idx + 1, byKey: m' }
+          )
+          { idx: 0, byKey: Map.empty }
+          right
 
-findAndRemove
-  :: String
-  -> Array (Tuple String Ty)
-  -> Maybe { value :: Ty, rest :: Array (Tuple String Ty) }
-findAndRemove key xs = go 0
-  where
-  go i = case Array.index xs i of
-    Nothing -> Nothing
-    Just (Tuple k v) ->
-      if k == key then
-        Just { value: v, rest: Array.slice 0 i xs <> Array.slice (i + 1) (Array.length xs) xs }
-      else
-        go (i + 1)
+      step acc (Tuple k v1) =
+        case Map.lookup k acc.byKey of
+          Nothing ->
+            acc { leftOnly = Array.snoc acc.leftOnly (Tuple k v1) }
+          Just xs ->
+            case Array.uncons xs of
+              Nothing ->
+                acc { leftOnly = Array.snoc acc.leftOnly (Tuple k v1) }
+              Just { head: Tuple rIdx v2, tail } ->
+                let
+                  byKey' =
+                    if Array.null tail then Map.delete k acc.byKey
+                    else Map.insert k tail acc.byKey
+                in
+                  { shared: Array.snoc acc.shared (Tuple v1 v2)
+                  , leftOnly: acc.leftOnly
+                  , byKey: byKey'
+                  , usedRight: Set.insert rIdx acc.usedRight
+                  , usedCount: acc.usedCount + 1
+                  }
+
+      res =
+        foldl step
+          { shared: [], leftOnly: [], byKey: rightIndexed.byKey, usedRight: Set.empty, usedCount: 0 }
+          left
+
+      rightOnly =
+        if res.usedCount == Array.length right then []
+        else
+          (foldl
+            (\acc item ->
+              let
+                out' =
+                  if Set.member acc.idx res.usedRight then acc.out
+                  else Array.snoc acc.out item
+              in
+                { idx: acc.idx + 1, out: out' }
+            )
+            { idx: 0, out: [] }
+            right).out
+    in
+      { shared: res.shared
+      , leftOnly: res.leftOnly
+      , rightOnly
+      }
 
 fieldNames :: Array (Tuple String Ty) -> String
 fieldNames fs = intercalate ", " (map (\(Tuple k _) -> k) fs)

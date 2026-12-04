@@ -11,11 +11,19 @@ module Mu.Type.Types
   , substRigidConstraint
   , mkAdtApp
   , freeMetas
+  , hasFreeMeta
+  , hasOuterFreeMeta
   , freeMetasConstraint
   , freeRigidVars
   , tyToCoreFn
+  , tyToCoreFnWith
+  , tyToCoreFnMemo
   , constraintToCoreFn
+  , constraintToCoreFnWith
+  , constraintToCoreFnMemo
   , schemeToCoreFn
+  , schemeToCoreFnWith
+  , schemeToCoreFnMemo
   , showTy
   , showConstraint
   ) where
@@ -30,7 +38,8 @@ import Data.Maybe (Maybe(..))
 import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
-import Mu.CoreFn.Types (CoreFnType(..))
+import Mu.CoreFn.Types (CoreFnType(..), NewtypeCFInfo)
+import Mu.Pure (PtrMemo, ptrMemoApply)
 
 -- | Internal inference type representation.
 data Ty
@@ -90,88 +99,214 @@ mkAdtApp fqn allArgs =
   else
     TAdt fqn allArgs
 
+-- | Sharing-preserving substitution: returns the original `Ty` reference (zero allocations)
+-- | whenever no meta variable inside `ty` is bound in `s`.
 applySubst :: Subst -> Ty -> Ty
-applySubst s = go
+applySubst s ty =
+  if Map.size s == 0 then ty
+  else applySubstNonEmpty s ty
+
+applySubstNonEmpty :: Subst -> Ty -> Ty
+applySubstNonEmpty s ty =
+  case goOpt ty of
+    Nothing -> ty
+    Just ty' -> ty'
   where
-  go = case _ of
+  go :: Ty -> Ty
+  go t = case goOpt t of
+    Nothing -> t
+    Just t' -> t'
+
+  mapTyOpt :: Array Ty -> Maybe (Array Ty)
+  mapTyOpt xs =
+    let
+      n = Array.length xs
+      scan i =
+        if i >= n then Nothing
+        else case Array.index xs i of
+          Nothing -> Nothing
+          Just x -> case goOpt x of
+            Nothing -> scan (i + 1)
+            Just x' ->
+              let
+                prefix = Array.slice 0 i xs
+                rest = Array.slice (i + 1) n xs
+              in
+                Just (prefix <> [ x' ] <> map go rest)
+    in
+      scan 0
+
+  mapFieldOpt :: Array (Tuple String Ty) -> Maybe (Array (Tuple String Ty))
+  mapFieldOpt xs =
+    let
+      n = Array.length xs
+      scan i =
+        if i >= n then Nothing
+        else case Array.index xs i of
+          Nothing -> Nothing
+          Just (Tuple k v) -> case goOpt v of
+            Nothing -> scan (i + 1)
+            Just v' ->
+              let
+                prefix = Array.slice 0 i xs
+                rest = Array.slice (i + 1) n xs
+              in
+                Just (prefix <> [ Tuple k v' ] <> map (\(Tuple k2 v2) -> Tuple k2 (go v2)) rest)
+    in
+      scan 0
+
+  mapConstraintOpt :: Array TyConstraint -> Maybe (Array TyConstraint)
+  mapConstraintOpt xs =
+    let
+      n = Array.length xs
+      scan i =
+        if i >= n then Nothing
+        else case Array.index xs i of
+          Nothing -> Nothing
+          Just c -> case mapTyOpt c.args of
+            Nothing -> scan (i + 1)
+            Just args' ->
+              let
+                prefix = Array.slice 0 i xs
+                rest = Array.slice (i + 1) n xs
+              in
+                Just (prefix <> [ c { args = args' } ] <> map (\c2 -> case mapTyOpt c2.args of
+                  Nothing -> c2
+                  Just as2 -> c2 { args = as2 }) rest)
+    in
+      scan 0
+
+  goOpt :: Ty -> Maybe Ty
+  goOpt = case _ of
     TMeta n -> case Map.lookup n s of
-      Nothing -> TMeta n
-      Just t -> go t
-    TRigid v -> TRigid v
-    TInt -> TInt
-    TNumber -> TNumber
-    TString -> TString
-    TBoolean -> TBoolean
-    TChar -> TChar
-    TUnit -> TUnit
-    TAny -> TAny
-    TArray t -> TArray (go t)
-    TAdt fqn args -> mkAdtApp fqn (map go args)
+      Nothing -> Nothing
+      Just t -> Just (go t)
+    TRigid _ -> Nothing
+    TInt -> Nothing
+    TNumber -> Nothing
+    TString -> Nothing
+    TBoolean -> Nothing
+    TChar -> Nothing
+    TUnit -> Nothing
+    TAny -> Nothing
+    TArray t -> map TArray (goOpt t)
+    TAdt fqn args -> map (mkAdtApp fqn) (mapTyOpt args)
     TApp c args ->
       let
-        c' = go c
-        args' = map go args
+        mc' = goOpt c
+        mArgs' = mapTyOpt args
       in
-        case c' of
-          TAdt fqn prefix -> mkAdtApp fqn (prefix <> args')
-          TApp inner prefix -> TApp inner (prefix <> args')
-          _ -> TApp c' args'
-    TFunc a b -> TFunc (go a) (go b)
-    TRecord r -> TRecord (go r)
+        case mc', mArgs' of
+          Nothing, Nothing -> Nothing
+          _, _ ->
+            let
+              c' = case mc' of
+                Nothing -> c
+                Just x -> x
+              args' = case mArgs' of
+                Nothing -> args
+                Just x -> x
+            in
+              Just case c' of
+                TAdt fqn prefix -> mkAdtApp fqn (prefix <> args')
+                TApp inner prefix -> TApp inner (prefix <> args')
+                _ -> TApp c' args'
+    TFunc a b ->
+      case goOpt a, goOpt b of
+        Nothing, Nothing -> Nothing
+        Just a', Nothing -> Just (TFunc a' b)
+        Nothing, Just b' -> Just (TFunc a b')
+        Just a', Just b' -> Just (TFunc a' b')
+    TRecord r -> map TRecord (goOpt r)
     TRow fields mTail ->
       let
-        fields' = map (\(Tuple k v) -> Tuple k (go v)) fields
+        mFields' = mapFieldOpt fields
+        mTail' = case mTail of
+          Nothing -> Nothing
+          Just tl -> map Just (goOpt tl)
+        needsFlatten = case mTail' of
+          Just (Just (TRow _ _)) -> true
+          Just (Just _) -> Array.null fields
+          _ -> false
       in
-        case map go mTail of
-          Just (TRow moreFields deepTail) ->
-            let combined = fields' <> moreFields
-            in case deepTail of
-              Just dt | Array.null combined -> dt
-              _ -> TRow combined deepTail
-          Just tl | Array.null fields' -> tl
-          otherTail ->
-            TRow fields' otherTail
+        if not needsFlatten then
+          case mFields', mTail' of
+            Nothing, Nothing -> Nothing
+            Just fs', Nothing -> Just (TRow fs' mTail)
+            Nothing, Just tl' -> Just (TRow fields tl')
+            Just fs', Just tl' -> Just (TRow fs' tl')
+        else
+          let
+            fields' = case mFields' of
+              Nothing -> fields
+              Just fs' -> fs'
+            tailVal = case mTail' of
+              Just t -> t
+              Nothing -> mTail
+          in
+            Just case tailVal of
+              Just (TRow moreFields deepTail) ->
+                let combined = fields' <> moreFields
+                in case deepTail of
+                  Just dt | Array.null combined -> dt
+                  _ -> TRow combined deepTail
+              Just tl | Array.null fields' -> tl
+              otherTail ->
+                TRow fields' otherTail
     TForall vs body ->
       let
         bodyMetas = rawMetas body
-        metaRigids =
-          foldl
-            (\acc m -> case Map.lookup m s of
-              Nothing -> acc
-              Just t -> Set.union acc (freeRigidVars (go t))
-            )
-            Set.empty
-            bodyMetas
-        hasCapture = Array.any (\v -> Set.member v metaRigids) vs
       in
-        if not hasCapture then
-          TForall vs (go body)
+        if Array.null bodyMetas then Nothing
         else
           let
-            avoid0 = Set.union metaRigids (Set.union (freeRigidVars body) (Set.fromFoldable vs))
-            pickFresh base avoid = goN 1
-              where
-              goN n =
-                let cand = base <> "$" <> show n
-                in if Set.member cand avoid then goN (n + 1) else cand
-            renamed =
+            metaRigids =
               foldl
-                (\acc v ->
-                  if Set.member v metaRigids then
-                    let v' = pickFresh v acc.avoid
-                    in
-                      { avoid: Set.insert v' acc.avoid
-                      , vs: Array.snoc acc.vs v'
-                      , sub: Map.insert v (TRigid v') acc.sub
-                      }
-                  else
-                    acc { vs = Array.snoc acc.vs v }
+                (\acc m -> case Map.lookup m s of
+                  Nothing -> acc
+                  Just t -> Set.union acc (freeRigidVars (go t))
                 )
-                { avoid: avoid0, vs: [], sub: Map.empty }
-                vs
+                Set.empty
+                bodyMetas
+            hasCapture = Array.any (\v -> Set.member v metaRigids) vs
           in
-            TForall renamed.vs (go (substRigid renamed.sub body))
-    TConstrained cs body -> TConstrained (map (\c -> c { args = map go c.args }) cs) (go body)
+            if not hasCapture then
+              map (TForall vs) (goOpt body)
+            else
+              let
+                avoid0 = Set.union metaRigids (Set.union (freeRigidVars body) (Set.fromFoldable vs))
+                pickFresh base avoid = goN 1
+                  where
+                  goN n =
+                    let cand = base <> "$" <> show n
+                    in if Set.member cand avoid then goN (n + 1) else cand
+                renamed =
+                  foldl
+                    (\acc v ->
+                      if Set.member v metaRigids then
+                        let v' = pickFresh v acc.avoid
+                        in
+                          { avoid: Set.insert v' acc.avoid
+                          , vs: Array.snoc acc.vs v'
+                          , sub: Map.insert v (TRigid v') acc.sub
+                          }
+                      else
+                        acc { vs = Array.snoc acc.vs v }
+                    )
+                    { avoid: avoid0, vs: [], sub: Map.empty }
+                    vs
+              in
+                Just (TForall renamed.vs (go (substRigid renamed.sub body)))
+    TConstrained cs body ->
+      let
+        mCs' = mapConstraintOpt cs
+        mBody' = goOpt body
+      in
+        case mCs', mBody' of
+          Nothing, Nothing -> Nothing
+          Just cs', Nothing -> Just (TConstrained cs' body)
+          Nothing, Just body' -> Just (TConstrained cs body')
+          Just cs', Just body' -> Just (TConstrained cs' body')
 
   rawMetas :: Ty -> Array Int
   rawMetas = goM []
@@ -309,6 +444,74 @@ freeMetas s ty =
       let st1 = foldl (\acc c -> foldl (\a x -> collect x a) acc c.args) st cs
       in collect body st1
 
+-- | Zero-allocation check whether `ty` contains any unresolved unification variable.
+hasFreeMeta :: Subst -> Ty -> Boolean
+hasFreeMeta s = go
+  where
+  hasSub = Map.size s > 0
+  go = case _ of
+    TMeta n ->
+      if hasSub then
+        case Map.lookup n s of
+          Nothing -> true
+          Just t -> go t
+      else true
+    TRigid _ -> false
+    TInt -> false
+    TNumber -> false
+    TString -> false
+    TBoolean -> false
+    TChar -> false
+    TUnit -> false
+    TAny -> false
+    TArray e -> go e
+    TAdt _ args -> Array.any go args
+    TApp c args -> go c || Array.any go args
+    TFunc a b -> go a || go b
+    TRecord r -> go r
+    TRow fields mTail ->
+      Array.any (\(Tuple _ v) -> go v) fields
+        || case mTail of
+          Nothing -> false
+          Just tl -> go tl
+    TForall _ body -> go body
+    TConstrained cs body ->
+      Array.any (\c -> Array.any go c.args) cs || go body
+
+-- | Zero-allocation check whether `ty` contains any unresolved unification variable NOT in `ignore`.
+hasOuterFreeMeta :: Subst -> Set Int -> Ty -> Boolean
+hasOuterFreeMeta s ignore = go
+  where
+  hasSub = Map.size s > 0
+  go = case _ of
+    TMeta n ->
+      if hasSub then
+        case Map.lookup n s of
+          Nothing -> not (Set.member n ignore)
+          Just t -> go t
+      else not (Set.member n ignore)
+    TRigid _ -> false
+    TInt -> false
+    TNumber -> false
+    TString -> false
+    TBoolean -> false
+    TChar -> false
+    TUnit -> false
+    TAny -> false
+    TArray e -> go e
+    TAdt _ args -> Array.any go args
+    TApp c args -> go c || Array.any go args
+    TFunc a b -> go a || go b
+    TRecord r -> go r
+    TRow fields mTail ->
+      Array.any (\(Tuple _ v) -> go v) fields
+        || case mTail of
+          Nothing -> false
+          Just tl -> go tl
+    TForall _ body -> go body
+    TConstrained cs body ->
+      Array.any (\c -> Array.any go c.args) cs || go body
+
 freeMetasConstraint :: Subst -> TyConstraint -> Array Int
 freeMetasConstraint s c =
   Array.concatMap (freeMetas s) c.args
@@ -340,14 +543,268 @@ freeRigidVars = case _ of
     let s1 = foldl (\acc c -> foldl (\a x -> Set.union a (freeRigidVars x)) acc c.args) Set.empty cs
     in Set.union s1 (freeRigidVars body)
 
--- | Convert a zonked `Ty` into `CoreFnType`, flattening curried `TFunc` into `CFFunc`.
-tyToCoreFn :: Subst -> Map Int String -> Ty -> CoreFnType
-tyToCoreFn subst metaNames ty = go (applySubst subst ty)
+cfTypeSize :: CoreFnType -> Int
+cfTypeSize = case _ of
+  CFAdt _ args -> 1 + cfArgsSize args
+  CFArray t -> 1 + cfTypeSize t
+  CFTypeApp c args -> 1 + cfTypeSize c + cfArgsSize args
+  CFFunc args ret -> 1 + cfArgsSize args + cfTypeSize ret
+  CFRecord r -> 1 + cfTypeSize r
+  CFRow fs mTail ->
+    1 + cfFieldsSize fs + case mTail of
+      Just t -> cfTypeSize t
+      Nothing -> 0
+  CFForAll _ b -> 1 + cfTypeSize b
+  CFConstrainedType cs b -> 1 + cfConstraintsSize cs + cfTypeSize b
+  _ -> 1
+
+cfArgsSize :: Array CoreFnType -> Int
+cfArgsSize args = go 0 0
   where
-  go = case _ of
-    TMeta n -> case Map.lookup n metaNames of
-      Just name -> CFTypeVar name
-      Nothing -> CFAny
+  n = Array.length args
+  go i acc =
+    if i >= n then acc
+    else case Array.index args i of
+      Just a -> go (i + 1) (acc + cfTypeSize a)
+      Nothing -> acc
+
+cfFieldsSize :: Array (Tuple String CoreFnType) -> Int
+cfFieldsSize fs = go 0 0
+  where
+  n = Array.length fs
+  go i acc =
+    if i >= n then acc
+    else case Array.index fs i of
+      Just (Tuple _ v) -> go (i + 1) (acc + cfTypeSize v)
+      Nothing -> acc
+
+cfConstraintsSize :: Array (Tuple (Array String) (Array CoreFnType)) -> Int
+cfConstraintsSize cs = go 0 0
+  where
+  n = Array.length cs
+  go i acc =
+    if i >= n then acc
+    else case Array.index cs i of
+      Just (Tuple _ as) -> go (i + 1) (acc + cfArgsSize as)
+      Nothing -> acc
+
+-- | Convert a `Ty` directly into an unwrapped `CoreFnType`, resolving `subst`
+-- | on the fly (zero intermediate `applySubst` tree allocation), expanding
+-- | pre-unwrapped newtypes from `ntByLast` in a single pass, and memoizing
+-- | compound `Ty` pointers in `memo` (turning O(N^2) shared RowList chains into O(N)
+-- | and preserving pointer sharing for `ToJson.ttLookupPtr`).
+tyToCoreFnMemo :: Maybe PtrMemo -> Map String (Array NewtypeCFInfo) -> Subst -> Map Int String -> Ty -> CoreFnType
+tyToCoreFnMemo mMemo ntByLast subst metaNames ty0 = go ty0
+  where
+  hasSub :: Boolean
+  hasSub = Map.size subst > 0
+
+  hasNt :: Boolean
+  hasNt = Map.size ntByLast > 0
+
+  lookupNt :: Array String -> Maybe NewtypeCFInfo
+  lookupNt fqn =
+    if not hasNt then Nothing
+    else case Array.last fqn of
+      Nothing -> Nothing
+      Just lastName ->
+        if lastName == "EffectFnAff" && fqn == [ "Effect", "Aff", "Compat", "EffectFnAff" ] then
+          Nothing
+        else case Map.lookup lastName ntByLast of
+          Nothing -> Nothing
+          Just arr -> case arr of
+            [ single ] -> if single.fqn == fqn then Just single else Nothing
+            _ -> Array.find (\nt -> nt.fqn == fqn) arr
+
+  mkCFFunc' :: Array CoreFnType -> CoreFnType -> CoreFnType
+  mkCFFunc' args ret = case ret of
+    CFFunc more ret2 -> CFFunc (args <> more) ret2
+    _ -> CFFunc args ret
+
+  isRecExp :: Array { fqn :: Array String, args :: Array CoreFnType } -> Array String -> Array CoreFnType -> Boolean
+  isRecExp visited fqn rawArgs =
+    Array.any (\v -> v.fqn == fqn && cfArgsSize rawArgs >= cfArgsSize v.args) visited
+
+  isPartialNtCF :: CoreFnType -> Boolean
+  isPartialNtCF = case _ of
+    CFAdt fqn args -> case lookupNt fqn of
+      Just nt -> Array.length args < Array.length nt.typeVars
+      Nothing -> false
+    _ -> false
+
+  -- Convert a type argument passed to a newtype: preserve under-applied newtype
+  -- constructors (e.g. `Identity` in `ExceptT e Identity a`) unexpanded so they
+  -- receive their missing arguments inside the enclosing newtype's body, while
+  -- converting all other arguments through memoized `go` to preserve DAG sharing.
+  goNtArg :: Ty -> CoreFnType
+  goNtArg t = case t of
+    TMeta n | hasSub -> case Map.lookup n subst of
+      Just t' -> goNtArg t'
+      Nothing -> go t
+    TAdt fqn args ->
+      case lookupNt fqn of
+        Just nt | Array.length args < Array.length nt.typeVars ->
+          CFAdt fqn (map goNtArg args)
+        _ -> go t
+    TApp c args ->
+      case flattenTApp c args of
+        Tuple (TAdt fqn allArgs) [] ->
+          case lookupNt fqn of
+            Just nt | Array.length allArgs < Array.length nt.typeVars ->
+              CFAdt fqn (map goNtArg allArgs)
+            _ -> go t
+        _ -> go t
+    _ -> go t
+
+  flattenCFAppRaw :: CoreFnType -> Array CoreFnType -> Tuple CoreFnType (Array CoreFnType)
+  flattenCFAppRaw c extra = case c of
+    CFTypeApp inner more -> flattenCFAppRaw inner (more <> extra)
+    CFAdt fqn prev -> Tuple (CFAdt fqn (prev <> extra)) []
+    _ -> Tuple c extra
+
+  applyExtraCF :: Array { fqn :: Array String, args :: Array CoreFnType } -> CoreFnType -> Array CoreFnType -> CoreFnType
+  applyExtraCF visited base extra =
+    if Array.null extra then base
+    else case base of
+      CFAdt fqn args ->
+        let allArgs = args <> extra
+        in
+          if fqn == [ "Prim", "Array" ] then
+            case allArgs of
+              [ e ] -> CFArray (finalizeNtArg visited e)
+              _ -> CFAdt fqn (map (finalizeNtArg visited) allArgs)
+          else if fqn == [ "Prim", "Function" ] then
+            case allArgs of
+              [ a, b ] -> mkCFFunc' [ finalizeNtArg visited a ] (finalizeNtArg visited b)
+              _ -> CFAdt fqn (map (finalizeNtArg visited) allArgs)
+          else if fqn == [ "Prim", "Record" ] then
+            case allArgs of
+              [ r ] -> CFRecord (finalizeNtArg visited r)
+              _ -> CFAdt fqn (map (finalizeNtArg visited) allArgs)
+          else
+            expandCF visited fqn allArgs
+      CFTypeApp h args -> CFTypeApp h (args <> map (finalizeNtArg visited) extra)
+      other -> CFTypeApp other (map (finalizeNtArg visited) extra)
+
+  finalizeNtArg :: Array { fqn :: Array String, args :: Array CoreFnType } -> CoreFnType -> CoreFnType
+  finalizeNtArg visited t = case t of
+    CFAdt fqn args | isPartialNtCF t -> expandCF visited fqn args
+    _ -> t
+
+  expandCF :: Array { fqn :: Array String, args :: Array CoreFnType } -> Array String -> Array CoreFnType -> CoreFnType
+  expandCF visited fqn args' =
+    if not hasNt then CFAdt fqn (map (finalizeNtArg visited) args')
+    else if not (Array.null visited) && isRecExp visited fqn args' then
+      CFAdt fqn (map (finalizeNtArg visited) args')
+    else case lookupNt fqn of
+      Nothing -> CFAdt fqn (map (finalizeNtArg visited) args')
+      Just nt ->
+        let
+          visited' = Array.cons { fqn, args: args' } visited
+        in
+          if Array.null args' then nt.body
+          else case nt.typeVars of
+            [] ->
+              applyExtraCF visited' nt.body args'
+            [ v0 ] ->
+              case args' of
+                [ a0 ] -> substCF1 visited' v0 a0 nt.body
+                _ -> case Array.uncons args' of
+                  Just { head: a0, tail: remArgs } ->
+                    applyExtraCF visited' (substCF1 visited' v0 a0 nt.body) remArgs
+                  Nothing -> nt.body
+            _ ->
+              let
+                nVars = Array.length nt.typeVars
+                sub = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip nt.typeVars (Array.take nVars args'))
+                remArgs = Array.drop nVars args'
+                unwrapped = substCF visited' sub nt.body
+              in
+                applyExtraCF visited' unwrapped remArgs
+
+  substCF1Head :: Array { fqn :: Array String, args :: Array CoreFnType } -> String -> CoreFnType -> CoreFnType -> CoreFnType
+  substCF1Head visited v0 t0 = case _ of
+    CFTypeVar v -> if v == v0 then t0 else CFTypeVar v
+    other -> substCF1 visited v0 t0 other
+
+  substCF1 :: Array { fqn :: Array String, args :: Array CoreFnType } -> String -> CoreFnType -> CoreFnType -> CoreFnType
+  substCF1 visited v0 t0 = go1
+    where
+    go1 = case _ of
+      CFTypeVar v -> if v == v0 then finalizeNtArg visited t0 else CFTypeVar v
+      CFAdt fqn args -> expandCF visited fqn (map (substCF1Head visited v0 t0) args)
+      CFArray t -> CFArray (go1 t)
+      CFTypeApp c args ->
+        case flattenCFAppRaw c args of
+          Tuple (CFAdt fqn allArgs) [] -> expandCF visited fqn (map (substCF1Head visited v0 t0) allArgs)
+          Tuple h allArgs -> applyExtraCF visited (substCF1Head visited v0 t0 h) (map (substCF1Head visited v0 t0) allArgs)
+      CFFunc args ret -> mkCFFunc' (map go1 args) (go1 ret)
+      CFRecord r -> CFRecord (go1 r)
+      CFRow fs mTail ->
+        let fs' = map (\(Tuple k v) -> Tuple k (go1 v)) fs
+        in case map go1 mTail of
+          Just (CFRow more deep) -> CFRow (fs' <> more) deep
+          other -> CFRow fs' other
+      CFForAll vs b ->
+        if Array.elem v0 vs then CFForAll vs b else CFForAll vs (go1 b)
+      CFConstrainedType cs b ->
+        CFConstrainedType (map (\(Tuple q as) -> Tuple q (map go1 as)) cs) (go1 b)
+      other -> other
+
+  substCFHead :: Array { fqn :: Array String, args :: Array CoreFnType } -> Map String CoreFnType -> CoreFnType -> CoreFnType
+  substCFHead visited sub = case _ of
+    CFTypeVar v -> case Map.lookup v sub of
+      Just t -> t
+      Nothing -> CFTypeVar v
+    other -> substCF visited sub other
+
+  substCF :: Array { fqn :: Array String, args :: Array CoreFnType } -> Map String CoreFnType -> CoreFnType -> CoreFnType
+  substCF visited sub = goSub
+    where
+    goSub = case _ of
+      CFTypeVar v -> case Map.lookup v sub of
+        Just t -> finalizeNtArg visited t
+        Nothing -> CFTypeVar v
+      CFAdt fqn args -> expandCF visited fqn (map (substCFHead visited sub) args)
+      CFArray t -> CFArray (goSub t)
+      CFTypeApp c args ->
+        case flattenCFAppRaw c args of
+          Tuple (CFAdt fqn allArgs) [] -> expandCF visited fqn (map (substCFHead visited sub) allArgs)
+          Tuple h allArgs -> applyExtraCF visited (substCFHead visited sub h) (map (substCFHead visited sub) allArgs)
+      CFFunc args ret -> mkCFFunc' (map goSub args) (goSub ret)
+      CFRecord r -> CFRecord (goSub r)
+      CFRow fs mTail ->
+        let fs' = map (\(Tuple k v) -> Tuple k (goSub v)) fs
+        in case map goSub mTail of
+          Just (CFRow more deep) -> CFRow (fs' <> more) deep
+          other -> CFRow fs' other
+      CFForAll vs b ->
+        let sub' = foldl (\acc v -> Map.delete v acc) sub vs
+        in CFForAll vs (substCF visited sub' b)
+      CFConstrainedType cs b ->
+        CFConstrainedType (map (\(Tuple q as) -> Tuple q (map goSub as)) cs) (goSub b)
+      other -> other
+
+  expandFromTy :: Array String -> Array Ty -> CoreFnType
+  expandFromTy fqn rawTyArgs =
+    if not hasNt then CFAdt fqn (map go rawTyArgs)
+    else case lookupNt fqn of
+      Nothing -> CFAdt fqn (map go rawTyArgs)
+      Just _ -> expandCF [] fqn (map goNtArg rawTyArgs)
+
+  go :: Ty -> CoreFnType
+  go t = case t of
+    TMeta n ->
+      if hasSub then
+        case Map.lookup n subst of
+          Just t' -> go t'
+          Nothing -> case Map.lookup n metaNames of
+            Just name -> CFTypeVar name
+            Nothing -> CFAny
+      else
+        case Map.lookup n metaNames of
+          Just name -> CFTypeVar name
+          Nothing -> CFAny
     TRigid v -> CFTypeVar v
     TInt -> CFInt
     TNumber -> CFNumber
@@ -356,10 +813,31 @@ tyToCoreFn subst metaNames ty = go (applySubst subst ty)
     TChar -> CFChar
     TUnit -> CFUnit
     TAny -> CFAny
+    _ -> case mMemo of
+      Nothing -> goCompound t
+      Just memo -> ptrMemoApply memo goCompound t
+
+  flattenTApp :: Ty -> Array Ty -> Tuple Ty (Array Ty)
+  flattenTApp c extra = case c of
+    TMeta n | hasSub -> case Map.lookup n subst of
+      Just c' -> flattenTApp c' extra
+      Nothing -> Tuple c extra
+    TApp inner more -> flattenTApp inner (more <> extra)
+    TAdt fqn prev -> Tuple (TAdt fqn (prev <> extra)) []
+    _ -> Tuple c extra
+
+  goCompound :: Ty -> CoreFnType
+  goCompound = case _ of
     TArray e -> CFArray (go e)
     TAdt [ "Prim", "Symbol", s ] [] -> CFTypeLevelString s
-    TAdt fqn args -> CFAdt fqn (map go args)
-    TApp c args -> CFTypeApp (go c) (map go args)
+    TAdt fqn args -> expandFromTy fqn args
+    TApp c args ->
+      case flattenTApp c args of
+        Tuple (TAdt [ "Prim", "Array" ] [ e ]) [] -> CFArray (go e)
+        Tuple (TAdt [ "Prim", "Function" ] [ a, b ]) [] -> mkCFFunc' [ go a ] (go b)
+        Tuple (TAdt [ "Prim", "Record" ] [ r ]) [] -> CFRecord (go r)
+        Tuple (TAdt fqn allArgs) [] -> expandFromTy fqn allArgs
+        Tuple head' allArgs -> applyExtraCF [] (goNtArg head') (map goNtArg allArgs)
     TFunc a b ->
       let
         a' = go a
@@ -370,26 +848,73 @@ tyToCoreFn subst metaNames ty = go (applySubst subst ty)
           _ -> CFFunc [ a' ] b'
     TRecord r -> CFRecord (go r)
     TRow fields mTail ->
-      CFRow (map (\(Tuple k v) -> Tuple k (go v)) fields) (map go mTail)
+      let
+        fs' = map (\(Tuple k v) -> Tuple k (go v)) fields
+      in
+        case mTail of
+          Nothing -> CFRow fs' Nothing
+          Just tl ->
+            let
+              tailWasSubst = case tl of
+                TMeta n -> hasSub && Map.member n subst
+                _ -> false
+              tl' = go tl
+            in
+              case tl' of
+                CFRow more deep ->
+                  let combined = fs' <> more
+                  in
+                    if tailWasSubst && Array.null combined then
+                      case deep of
+                        Just dt -> dt
+                        Nothing -> CFRow [] Nothing
+                    else
+                      CFRow combined deep
+                other ->
+                  if tailWasSubst && Array.null fs' then other
+                  else CFRow fs' (Just other)
     TForall vs body ->
-      CFForAll vs (go body)
+      if hasSub then
+        tyToCoreFnMemo Nothing ntByLast emptySubst metaNames (applySubstNonEmpty subst (TForall vs body))
+      else
+        CFForAll vs (go body)
     TConstrained cs body ->
       CFConstrainedType (map (\c -> Tuple c.classFqn (map go c.args)) cs) (go body)
+    other -> go other
+
+tyToCoreFnWith :: Map String (Array NewtypeCFInfo) -> Subst -> Map Int String -> Ty -> CoreFnType
+tyToCoreFnWith = tyToCoreFnMemo Nothing
+
+-- | Convert a zonked `Ty` into `CoreFnType`, flattening curried `TFunc` into `CFFunc`.
+tyToCoreFn :: Subst -> Map Int String -> Ty -> CoreFnType
+tyToCoreFn = tyToCoreFnWith Map.empty
+
+constraintToCoreFnMemo :: Maybe PtrMemo -> Map String (Array NewtypeCFInfo) -> Subst -> Map Int String -> TyConstraint -> Tuple (Array String) (Array CoreFnType)
+constraintToCoreFnMemo mMemo ntByLast subst metaNames c =
+  Tuple c.classFqn (map (tyToCoreFnMemo mMemo ntByLast subst metaNames) c.args)
+
+constraintToCoreFnWith :: Map String (Array NewtypeCFInfo) -> Subst -> Map Int String -> TyConstraint -> Tuple (Array String) (Array CoreFnType)
+constraintToCoreFnWith = constraintToCoreFnMemo Nothing
 
 constraintToCoreFn :: Subst -> Map Int String -> TyConstraint -> Tuple (Array String) (Array CoreFnType)
-constraintToCoreFn subst metaNames c =
-  Tuple c.classFqn (map (tyToCoreFn subst metaNames) c.args)
+constraintToCoreFn = constraintToCoreFnWith Map.empty
 
-schemeToCoreFn :: Subst -> Map Int String -> Scheme -> CoreFnType
-schemeToCoreFn subst metaNames scheme =
+schemeToCoreFnMemo :: Maybe PtrMemo -> Map String (Array NewtypeCFInfo) -> Subst -> Map Int String -> Scheme -> CoreFnType
+schemeToCoreFnMemo mMemo ntByLast subst metaNames scheme =
   let
-    body0 = tyToCoreFn subst metaNames scheme.ty
+    body0 = tyToCoreFnMemo mMemo ntByLast subst metaNames scheme.ty
     body1 =
       if Array.null scheme.constraints then body0
-      else CFConstrainedType (map (constraintToCoreFn subst metaNames) scheme.constraints) body0
+      else CFConstrainedType (map (constraintToCoreFnMemo mMemo ntByLast subst metaNames) scheme.constraints) body0
   in
     if Array.null scheme.vars then body1
     else CFForAll scheme.vars body1
+
+schemeToCoreFnWith :: Map String (Array NewtypeCFInfo) -> Subst -> Map Int String -> Scheme -> CoreFnType
+schemeToCoreFnWith = schemeToCoreFnMemo Nothing
+
+schemeToCoreFn :: Subst -> Map Int String -> Scheme -> CoreFnType
+schemeToCoreFn = schemeToCoreFnWith Map.empty
 
 showTy :: Subst -> Ty -> String
 showTy subst ty = go (applySubst subst ty)

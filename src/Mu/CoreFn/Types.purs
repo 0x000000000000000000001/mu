@@ -23,7 +23,9 @@ module Mu.CoreFn.Types
   , emptyAnn
   , typedAnn
   , NewtypeCFInfo
+  , unwrapCoreFnType
   , unwrapNewtypesInModule
+  , unwrapNewtypesInModuleWith
   ) where
 
 import Prelude
@@ -35,6 +37,7 @@ import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
 import Data.Tuple (Tuple(..))
+import Mu.Pure (PtrMemo, ptrMemoApply, purePtrMemo)
 
 type SourcePos =
   { line :: Int
@@ -215,12 +218,163 @@ type NewtypeCFInfo =
   , body :: CoreFnType
   }
 
+-- | Unwrap newtypes inside a single `CoreFnType` using a pre-indexed `ntByLast` map.
+-- | Used to pre-expand newtype bodies once when registering them in `GlobalEnv`.
+unwrapCoreFnType :: Map String (Array NewtypeCFInfo) -> Array (Array String) -> CoreFnType -> CoreFnType
+unwrapCoreFnType ntByLast initVisited ty =
+  if Map.size ntByLast == 0 then ty
+  else go (map (\fqn -> { fqn, argSize: 0 }) initVisited) ty
+  where
+  lookupNt :: Array String -> Maybe NewtypeCFInfo
+  lookupNt fqn = case Array.last fqn of
+    Nothing -> Nothing
+    Just lastName ->
+      if lastName == "EffectFnAff" && fqn == [ "Effect", "Aff", "Compat", "EffectFnAff" ] then
+        Nothing
+      else case Map.lookup lastName ntByLast of
+        Nothing -> Nothing
+        Just arr ->
+          case arr of
+            [ single ] -> if single.fqn == fqn then Just single else Nothing
+            _ -> Array.find (\nt -> nt.fqn == fqn) arr
+
+  mkCFFunc' :: Array CoreFnType -> CoreFnType -> CoreFnType
+  mkCFFunc' args ret = case ret of
+    CFFunc more ret2 -> CFFunc (args <> more) ret2
+    _ -> CFFunc args ret
+
+  typeSize' :: CoreFnType -> Int
+  typeSize' = case _ of
+    CFAdt _ args -> 1 + foldl (\acc a -> acc + typeSize' a) 0 args
+    CFArray t -> 1 + typeSize' t
+    CFTypeApp c args -> 1 + typeSize' c + foldl (\acc a -> acc + typeSize' a) 0 args
+    CFFunc args ret -> 1 + foldl (\acc a -> acc + typeSize' a) 0 args + typeSize' ret
+    CFRecord r -> 1 + typeSize' r
+    CFRow fs mTail ->
+      1 + foldl (\acc (Tuple _ v) -> acc + typeSize' v) 0 fs
+        + case mTail of
+            Just t -> typeSize' t
+            Nothing -> 0
+    CFForAll _ b -> 1 + typeSize' b
+    CFConstrainedType cs b ->
+      1 + foldl (\acc (Tuple _ as) -> acc + foldl (\s a -> s + typeSize' a) 0 as) 0 cs + typeSize' b
+    _ -> 1
+
+  argsSize' :: Array CoreFnType -> Int
+  argsSize' = foldl (\acc a -> acc + typeSize' a) 0
+
+  isRecExp' :: Array { fqn :: Array String, argSize :: Int } -> Array String -> Int -> Boolean
+  isRecExp' visited fqn sz =
+    Array.any (\v -> v.fqn == fqn && sz >= v.argSize) visited
+
+  substRaw' :: Map String CoreFnType -> CoreFnType -> CoreFnType
+  substRaw' sub = goSub
+    where
+    goSub = case _ of
+      CFTypeVar v -> case Map.lookup v sub of
+        Just t -> t
+        Nothing -> CFTypeVar v
+      CFAdt fqn args -> CFAdt fqn (map goSub args)
+      CFArray t -> CFArray (goSub t)
+      CFTypeApp c args -> CFTypeApp (goSub c) (map goSub args)
+      CFFunc args ret -> mkCFFunc' (map goSub args) (goSub ret)
+      CFRecord r -> CFRecord (goSub r)
+      CFRow fs mTail ->
+        let fs' = map (\(Tuple k v) -> Tuple k (goSub v)) fs
+        in case map goSub mTail of
+          Just (CFRow more deep) -> CFRow (fs' <> more) deep
+          other -> CFRow fs' other
+      CFForAll vs b ->
+        let sub' = foldl (\acc v -> Map.delete v acc) sub vs
+        in CFForAll vs (substRaw' sub' b)
+      CFConstrainedType cs b ->
+        CFConstrainedType (map (\(Tuple q as) -> Tuple q (map goSub as)) cs) (goSub b)
+      other -> other
+
+  expand :: Array { fqn :: Array String, argSize :: Int } -> Array String -> Array CoreFnType -> CoreFnType
+  expand visited fqn rawArgs =
+    let sz = argsSize' rawArgs
+    in
+      if not (Array.null visited) && isRecExp' visited fqn sz then
+        CFAdt fqn (map (go visited) rawArgs)
+      else case lookupNt fqn of
+        Just nt ->
+          let visited' = Array.cons { fqn, argSize: sz } visited
+          in
+            if Array.null rawArgs then go visited' nt.body
+            else
+              let
+                nVars = Array.length nt.typeVars
+              in
+                if nVars == 0 then
+                  go visited' (CFTypeApp nt.body rawArgs)
+                else
+                  let
+                    sub = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip nt.typeVars (Array.take nVars rawArgs))
+                    remArgs = Array.drop nVars rawArgs
+                    substituted = substRaw' sub nt.body
+                    combined = if Array.null remArgs then substituted else CFTypeApp substituted remArgs
+                  in
+                    go visited' combined
+        Nothing ->
+          CFAdt fqn (map (go visited) rawArgs)
+
+  flattenCFApp' :: CoreFnType -> Array CoreFnType -> Tuple CoreFnType (Array CoreFnType)
+  flattenCFApp' c extra = case c of
+    CFTypeApp inner more -> flattenCFApp' inner (more <> extra)
+    CFAdt fqn prev -> Tuple (CFAdt fqn (prev <> extra)) []
+    _ -> Tuple c extra
+
+  go :: Array { fqn :: Array String, argSize :: Int } -> CoreFnType -> CoreFnType
+  go visited = case _ of
+    CFAdt fqn args -> expand visited fqn args
+    CFArray t -> CFArray (go visited t)
+    CFTypeApp c args ->
+      case flattenCFApp' c args of
+        Tuple (CFAdt [ "Prim", "Array" ] [ e ]) [] -> CFArray (go visited e)
+        Tuple (CFAdt [ "Prim", "Function" ] [ a, b ]) [] -> mkCFFunc' [ go visited a ] (go visited b)
+        Tuple (CFAdt [ "Prim", "Record" ] [ r ]) [] -> CFRecord (go visited r)
+        Tuple (CFAdt fqn allArgs) [] -> expand visited fqn allArgs
+        Tuple h allArgs ->
+          let h' = go visited h
+          in case h' of
+            CFAdt [ "Prim", "Array" ] prev ->
+              case prev <> allArgs of
+                [ e ] -> CFArray (go visited e)
+                xs -> CFAdt [ "Prim", "Array" ] (map (go visited) xs)
+            CFAdt [ "Prim", "Function" ] prev ->
+              case prev <> allArgs of
+                [ a, b ] -> mkCFFunc' [ go visited a ] (go visited b)
+                xs -> CFAdt [ "Prim", "Function" ] (map (go visited) xs)
+            CFAdt [ "Prim", "Record" ] prev ->
+              case prev <> allArgs of
+                [ r ] -> CFRecord (go visited r)
+                xs -> CFAdt [ "Prim", "Record" ] (map (go visited) xs)
+            CFAdt fqn' prev -> expand visited fqn' (prev <> allArgs)
+            CFTypeApp h2 prev -> CFTypeApp h2 (prev <> map (go visited) allArgs)
+            _ -> CFTypeApp h' (map (go visited) allArgs)
+    CFFunc args ret -> mkCFFunc' (map (go visited) args) (go visited ret)
+    CFRecord r -> CFRecord (go visited r)
+    CFRow fs mTail ->
+      let fs' = map (\(Tuple k v) -> Tuple k (go visited v)) fs
+      in case map (go visited) mTail of
+        Just (CFRow more deep) -> CFRow (fs' <> more) deep
+        other -> CFRow fs' other
+    CFForAll vs b -> CFForAll vs (go visited b)
+    CFConstrainedType cs b ->
+      CFConstrainedType (map (\(Tuple q as) -> Tuple q (map (go visited) as)) cs) (go visited b)
+    other -> other
+
 -- | Unwrap newtypes inside all emitted `CoreFnType` annotations (`decls`, `dataDecls`,
 -- | `classDecls`, `foreigns`), matching Haskell `purs`'s `simplifyType` TAST contract
 -- | (preserving `Effect.Aff.Compat.EffectFnAff` and terminating on recursive newtypes).
-unwrapNewtypesInModule :: Map (Array String) NewtypeCFInfo -> Module -> Module
-unwrapNewtypesInModule ntMap mod =
-  if Map.size ntMap == 0 then mod
+-- | Expects `ntByLast` entries whose `body` is already pre-unwrapped in topological order.
+unwrapNewtypesInModule :: Map String (Array NewtypeCFInfo) -> Module -> Module
+unwrapNewtypesInModule = unwrapNewtypesInModuleWith (\_ -> purePtrMemo)
+
+unwrapNewtypesInModuleWith :: (Int -> PtrMemo) -> Map String (Array NewtypeCFInfo) -> Module -> Module
+unwrapNewtypesInModuleWith mkMemo ntByLast mod =
+  if Map.size ntByLast == 0 then mod
   else
     mod
       { foreigns = map (\(Tuple a n) -> Tuple (uAnn a) n) mod.foreigns
@@ -229,8 +383,69 @@ unwrapNewtypesInModule ntMap mod =
       , classDecls = map uClassDecl mod.classDecls
       }
   where
+  lookupNt :: Array String -> Maybe NewtypeCFInfo
+  lookupNt fqn = case Array.last fqn of
+    Nothing -> Nothing
+    Just lastName ->
+      if lastName == "EffectFnAff" && fqn == [ "Effect", "Aff", "Compat", "EffectFnAff" ] then
+        Nothing
+      else case Map.lookup lastName ntByLast of
+        Nothing -> Nothing
+        Just arr ->
+          case arr of
+            [ single ] -> if single.fqn == fqn then Just single else Nothing
+            _ -> Array.find (\nt -> nt.fqn == fqn) arr
+
+  memo :: PtrMemo
+  memo = mkMemo 512
+
   uTy :: CoreFnType -> CoreFnType
-  uTy = goTy []
+  uTy t = case t of
+    CFInt -> t
+    CFNumber -> t
+    CFString -> t
+    CFBoolean -> t
+    CFChar -> t
+    CFUnit -> t
+    CFAny -> t
+    CFTypeVar _ -> t
+    CFTypeLevelString _ -> t
+    _ -> ptrMemoApply memo goTop t
+
+  flattenCFApp :: CoreFnType -> Array CoreFnType -> Tuple CoreFnType (Array CoreFnType)
+  flattenCFApp c extra = case c of
+    CFTypeApp inner more -> flattenCFApp inner (more <> extra)
+    CFAdt fqn prev -> Tuple (CFAdt fqn (prev <> extra)) []
+    _ -> Tuple c extra
+
+  goTop :: CoreFnType -> CoreFnType
+  goTop = case _ of
+    CFAdt fqn args ->
+      case lookupNt fqn of
+        Nothing -> CFAdt fqn (map uTy args)
+        Just _ -> expandAdt [] fqn (map uNtArg args)
+    CFArray t -> CFArray (uTy t)
+    CFTypeApp c args ->
+      case flattenCFApp c args of
+        Tuple (CFAdt [ "Prim", "Array" ] [ e ]) [] -> CFArray (uTy e)
+        Tuple (CFAdt [ "Prim", "Function" ] [ a, b ]) [] -> mkCFFunc [ uTy a ] (uTy b)
+        Tuple (CFAdt [ "Prim", "Record" ] [ r ]) [] -> CFRecord (uTy r)
+        Tuple (CFAdt fqn allArgs) [] ->
+          case lookupNt fqn of
+            Nothing -> CFAdt fqn (map uTy allArgs)
+            Just _ -> expandAdt [] fqn (map uNtArg allArgs)
+        Tuple h allArgs -> applyExtraCF [] (uNtArg h) (map uNtArg allArgs)
+    CFFunc args ret -> mkCFFunc (map uTy args) (uTy ret)
+    CFRecord r -> CFRecord (uTy r)
+    CFRow fs mTail ->
+      let fs' = map (\(Tuple k v) -> Tuple k (uTy v)) fs
+      in case map uTy mTail of
+        Just (CFRow more deep) -> CFRow (fs' <> more) deep
+        other -> CFRow fs' other
+    CFForAll vs b -> CFForAll vs (uTy b)
+    CFConstrainedType cs b ->
+      CFConstrainedType (map (\(Tuple q as) -> Tuple q (map uTy as)) cs) (uTy b)
+    other -> other
 
   uAnn :: Ann -> Ann
   uAnn a = case a.typ of
@@ -288,64 +503,66 @@ unwrapNewtypesInModule ntMap mod =
     ObjectLiteral kvs -> ObjectLiteral (map (\(Tuple k v) -> Tuple k (f v)) kvs)
     other -> other
 
-  cfTypeSize :: CoreFnType -> Int
-  cfTypeSize = case _ of
-    CFArray t -> 1 + cfTypeSize t
-    CFAdt _ args -> 1 + foldl (\s t -> s + cfTypeSize t) 0 args
-    CFTypeApp c args -> 1 + cfTypeSize c + foldl (\s t -> s + cfTypeSize t) 0 args
-    CFFunc args ret -> 1 + cfTypeSize ret + foldl (\s t -> s + cfTypeSize t) 0 args
-    CFRecord r -> 1 + cfTypeSize r
-    CFRow fs mTail ->
-      1 + foldl (\s (Tuple _ t) -> s + cfTypeSize t) 0 fs
-        + (case mTail of
-            Nothing -> 0
-            Just tl -> cfTypeSize tl
-          )
-    CFForAll _ b -> 1 + cfTypeSize b
-    CFConstrainedType cs b ->
-      1 + cfTypeSize b + foldl (\s (Tuple _ as) -> s + foldl (\s2 t -> s2 + cfTypeSize t) 0 as) 0 cs
-    _ -> 1
-
-  argsSize :: Array CoreFnType -> Int
-  argsSize = foldl (\s t -> s + cfTypeSize t) 0
-
-  isRecursive :: Array String -> Int -> Array (Tuple (Array String) Int) -> Boolean
-  isRecursive fqn sz =
-    Array.any (\(Tuple seenFqn seenSz) -> seenFqn == fqn && sz >= seenSz)
-
-  substCF :: Map String CoreFnType -> CoreFnType -> CoreFnType
-  substCF sub = goS sub
-    where
-    goS m = case _ of
-      CFTypeVar v -> case Map.lookup v m of
-        Just t -> t
-        Nothing -> CFTypeVar v
-      CFArray t -> CFArray (goS m t)
-      CFAdt fqn args -> CFAdt fqn (map (goS m) args)
-      CFTypeApp c args -> applyExtraCF (goS m c) (map (goS m) args)
-      CFFunc args ret -> mkCFFunc (map (goS m) args) (goS m ret)
-      CFRecord r -> CFRecord (goS m r)
-      CFRow fs mTail ->
-        let
-          fs' = map (\(Tuple k v) -> Tuple k (goS m v)) fs
-        in
-          case map (goS m) mTail of
-            Just (CFRow more deep) -> CFRow (fs' <> more) deep
-            other -> CFRow fs' other
-      CFForAll vs b ->
-        let m' = foldl (\acc v -> Map.delete v acc) m vs
-        in CFForAll vs (goS m' b)
-      CFConstrainedType cs b ->
-        CFConstrainedType (map (\(Tuple q as) -> Tuple q (map (goS m) as)) cs) (goS m b)
-      other -> other
-
   mkCFFunc :: Array CoreFnType -> CoreFnType -> CoreFnType
   mkCFFunc args ret = case ret of
     CFFunc more ret2 -> CFFunc (args <> more) ret2
     _ -> CFFunc args ret
 
-  applyExtraCF :: CoreFnType -> Array CoreFnType -> CoreFnType
-  applyExtraCF base extra =
+  typeSize :: CoreFnType -> Int
+  typeSize = case _ of
+    CFAdt _ args -> 1 + foldl (\acc a -> acc + typeSize a) 0 args
+    CFArray t -> 1 + typeSize t
+    CFTypeApp c args -> 1 + typeSize c + foldl (\acc a -> acc + typeSize a) 0 args
+    CFFunc args ret -> 1 + foldl (\acc a -> acc + typeSize a) 0 args + typeSize ret
+    CFRecord r -> 1 + typeSize r
+    CFRow fs mTail ->
+      1 + foldl (\acc (Tuple _ v) -> acc + typeSize v) 0 fs
+        + case mTail of
+            Just t -> typeSize t
+            Nothing -> 0
+    CFForAll _ b -> 1 + typeSize b
+    CFConstrainedType cs b ->
+      1 + foldl (\acc (Tuple _ as) -> acc + foldl (\s a -> s + typeSize a) 0 as) 0 cs + typeSize b
+    _ -> 1
+
+  argsSize :: Array CoreFnType -> Int
+  argsSize = foldl (\acc a -> acc + typeSize a) 0
+
+  isRecExp :: Array { fqn :: Array String, args :: Array CoreFnType } -> Array String -> Array CoreFnType -> Boolean
+  isRecExp visited fqn rawArgs =
+    Array.any (\v -> v.fqn == fqn && argsSize rawArgs >= argsSize v.args) visited
+
+  isPartialNtCF :: CoreFnType -> Boolean
+  isPartialNtCF = case _ of
+    CFAdt fqn args -> case lookupNt fqn of
+      Just nt -> Array.length args < Array.length nt.typeVars
+      Nothing -> false
+    _ -> false
+
+  uNtArg :: CoreFnType -> CoreFnType
+  uNtArg t = case t of
+    CFAdt fqn args ->
+      case lookupNt fqn of
+        Just nt | Array.length args < Array.length nt.typeVars ->
+          CFAdt fqn (map uNtArg args)
+        _ -> uTy t
+    CFTypeApp c args ->
+      case flattenCFApp c args of
+        Tuple (CFAdt fqn allArgs) [] ->
+          case lookupNt fqn of
+            Just nt | Array.length allArgs < Array.length nt.typeVars ->
+              CFAdt fqn (map uNtArg allArgs)
+            _ -> uTy t
+        _ -> uTy t
+    _ -> uTy t
+
+  finalizeNtArg :: Array { fqn :: Array String, args :: Array CoreFnType } -> CoreFnType -> CoreFnType
+  finalizeNtArg visited t = case t of
+    CFAdt fqn args | isPartialNtCF t -> expandAdt visited fqn args
+    _ -> t
+
+  applyExtraCF :: Array { fqn :: Array String, args :: Array CoreFnType } -> CoreFnType -> Array CoreFnType -> CoreFnType
+  applyExtraCF visited base extra =
     if Array.null extra then base
     else case base of
       CFAdt fqn args ->
@@ -353,53 +570,75 @@ unwrapNewtypesInModule ntMap mod =
         in
           if fqn == [ "Prim", "Array" ] then
             case allArgs of
-              [ e ] -> CFArray e
-              _ -> CFAdt fqn allArgs
+              [ e ] -> CFArray (finalizeNtArg visited e)
+              _ -> CFAdt fqn (map (finalizeNtArg visited) allArgs)
           else if fqn == [ "Prim", "Function" ] then
             case allArgs of
-              [ a, b ] -> mkCFFunc [ a ] b
-              _ -> CFAdt fqn allArgs
+              [ a, b ] -> mkCFFunc [ finalizeNtArg visited a ] (finalizeNtArg visited b)
+              _ -> CFAdt fqn (map (finalizeNtArg visited) allArgs)
           else if fqn == [ "Prim", "Record" ] then
             case allArgs of
-              [ r ] -> CFRecord r
-              _ -> CFAdt fqn allArgs
+              [ r ] -> CFRecord (finalizeNtArg visited r)
+              _ -> CFAdt fqn (map (finalizeNtArg visited) allArgs)
           else
-            CFAdt fqn allArgs
-      CFTypeApp h args -> CFTypeApp h (args <> extra)
-      other -> CFTypeApp other extra
+            expandAdt visited fqn allArgs
+      CFTypeApp h args -> CFTypeApp h (args <> map (finalizeNtArg visited) extra)
+      other -> CFTypeApp other (map (finalizeNtArg visited) extra)
 
-  goTy :: Array (Tuple (Array String) Int) -> CoreFnType -> CoreFnType
-  goTy visited = case _ of
-    CFAdt fqn args ->
-      if fqn == [ "Effect", "Aff", "Compat", "EffectFnAff" ] then
-        CFAdt fqn (map (goTy visited) args)
-      else case Map.lookup fqn ntMap of
-        Just nt | Array.length args >= Array.length nt.typeVars ->
-          let
-            nVars = Array.length nt.typeVars
-            sz = argsSize (Array.take nVars args)
-          in
-            if isRecursive fqn sz visited then
-              CFAdt fqn (map (goTy visited) args)
-            else
-              let
-                sub = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip nt.typeVars (Array.take nVars args))
-                remArgs = Array.drop nVars args
-                unwrapped = applyExtraCF (substCF sub nt.body) remArgs
-              in
-                goTy (Array.cons (Tuple fqn sz) visited) unwrapped
-        _ ->
-          CFAdt fqn (map (goTy visited) args)
-    CFArray t -> CFArray (goTy visited t)
-    CFTypeApp c args -> applyExtraCF (goTy visited c) (map (goTy visited) args)
-    CFFunc args ret -> mkCFFunc (map (goTy visited) args) (goTy visited ret)
-    CFRecord r -> CFRecord (goTy visited r)
-    CFRow fs mTail ->
-      let fs' = map (\(Tuple k v) -> Tuple k (goTy visited v)) fs
-      in case map (goTy visited) mTail of
-        Just (CFRow more deep) -> CFRow (fs' <> more) deep
-        other -> CFRow fs' other
-    CFForAll vs b -> CFForAll vs (goTy visited b)
-    CFConstrainedType cs b ->
-      CFConstrainedType (map (\(Tuple q as) -> Tuple q (map (goTy visited) as)) cs) (goTy visited b)
-    other -> other
+  expandAdt :: Array { fqn :: Array String, args :: Array CoreFnType } -> Array String -> Array CoreFnType -> CoreFnType
+  expandAdt visited fqn args' =
+    if not (Array.null visited) && isRecExp visited fqn args' then
+      CFAdt fqn (map (finalizeNtArg visited) args')
+    else case lookupNt fqn of
+      Just nt ->
+        let visited' = Array.cons { fqn, args: args' } visited
+        in
+          if Array.null args' then nt.body
+          else
+            let nVars = Array.length nt.typeVars
+            in
+              if nVars == 0 then
+                applyExtraCF visited' nt.body args'
+              else
+                let
+                  sub = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip nt.typeVars (Array.take nVars args'))
+                  remArgs = Array.drop nVars args'
+                  unwrapped = substBody visited' sub nt.body
+                in
+                  applyExtraCF visited' unwrapped remArgs
+      Nothing ->
+        CFAdt fqn (map (finalizeNtArg visited) args')
+
+  substBodyHead :: Array { fqn :: Array String, args :: Array CoreFnType } -> Map String CoreFnType -> CoreFnType -> CoreFnType
+  substBodyHead visited sub = case _ of
+    CFTypeVar v -> case Map.lookup v sub of
+      Just t -> t
+      Nothing -> CFTypeVar v
+    other -> substBody visited sub other
+
+  substBody :: Array { fqn :: Array String, args :: Array CoreFnType } -> Map String CoreFnType -> CoreFnType -> CoreFnType
+  substBody visited sub = goSub
+    where
+    goSub = case _ of
+      CFTypeVar v -> case Map.lookup v sub of
+        Just t -> finalizeNtArg visited t
+        Nothing -> CFTypeVar v
+      CFAdt fqn args -> expandAdt visited fqn (map (substBodyHead visited sub) args)
+      CFArray t -> CFArray (goSub t)
+      CFTypeApp c args ->
+        case flattenCFApp c args of
+          Tuple (CFAdt fqn allArgs) [] -> expandAdt visited fqn (map (substBodyHead visited sub) allArgs)
+          Tuple h allArgs -> applyExtraCF visited (substBodyHead visited sub h) (map (substBodyHead visited sub) allArgs)
+      CFFunc args ret -> mkCFFunc (map goSub args) (goSub ret)
+      CFRecord r -> CFRecord (goSub r)
+      CFRow fs mTail ->
+        let fs' = map (\(Tuple k v) -> Tuple k (goSub v)) fs
+        in case map goSub mTail of
+          Just (CFRow more deep) -> CFRow (fs' <> more) deep
+          other -> CFRow fs' other
+      CFForAll vs b ->
+        let sub' = foldl (\acc v -> Map.delete v acc) sub vs
+        in CFForAll vs (substBody visited sub' b)
+      CFConstrainedType cs b ->
+        CFConstrainedType (map (\(Tuple q as) -> Tuple q (map goSub as)) cs) (goSub b)
+      other -> other

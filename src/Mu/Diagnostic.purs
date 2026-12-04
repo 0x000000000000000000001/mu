@@ -16,7 +16,7 @@ import Prelude
 import Data.Maybe (Maybe(..))
 import Data.String.CodeUnits as SCU
 import Mu.CoreFn.Types (SourceSpan)
-import Mu.FFI.Host as Host
+import Mu.Pure as Pure
 
 data DiagnosticSeverity
   = SevError
@@ -245,9 +245,9 @@ formatDiagnosticText d =
 diagnosticsToPursJson :: Array Diagnostic -> Array Diagnostic -> String
 diagnosticsToPursJson warnings errors =
   "{\"warnings\":["
-    <> Host.joinStrings "," (map diagnosticToPursJson warnings)
+    <> Pure.joinStrings "," (map diagnosticToPursJson warnings)
     <> "],\"errors\":["
-    <> Host.joinStrings "," (map diagnosticToPursJson errors)
+    <> Pure.joinStrings "," (map diagnosticToPursJson errors)
     <> "]}"
 
 diagnosticToPursJson :: Diagnostic -> String
@@ -294,4 +294,4 @@ optStrJson = case _ of
   Just s -> quoteJson s
 
 quoteJson :: String -> String
-quoteJson s = "\"" <> Host.escapeJsonString s <> "\""
+quoteJson s = "\"" <> Pure.escapeJsonString s <> "\""
