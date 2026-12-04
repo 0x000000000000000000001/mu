@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 84" width="480" height="336" role="img" aria-label="mu logo">
-  <!-- Rounded deep-black badge with subtle rim for both GitHub light & dark themes -->
-  <rect x="1" y="1" width="118" height="82" rx="16" fill="#0B0E14" stroke="#262C36" stroke-width="1.5"/>
+  <!-- Rounded deep-black badge with subtle rim matching gopurs/backends for both GitHub light & dark themes -->
+  <rect x="0.5" y="0.5" width="119" height="83" rx="16.5" fill="#1E242E"/>
+  <rect x="1.85" y="1.85" width="116.3" height="80.3" rx="15.15" fill="#0B0E14"/>
   <!-- Centered pure-white < mu > mark -->
   <g transform="translate(11.8, 9.9)" fill="#FFFFFF">
     <path d="M27.789,25.97l-4.27-4.271L7.689,37.53c-0.568,0.567-0.882,1.328-0.88,2.134c0,0.808,0.312,1.565,0.88,2.133l15.83,15.83l4.27-4.267L14.094,39.663L27.789,25.97z"/>

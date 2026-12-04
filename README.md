@@ -5,14 +5,14 @@
 <h1 align="center">💫<br>μ (mu)</h1>
 
 <p align="center">
-  <strong>An experimental PureScript compiler written in PureScript. Embed it directly in your PureScript backend (e.g., along with <a href="https://github.com/aristanetworks/purescript-backend-optimizer">PBO</a>) for an in-process typed IR, or run it standalone to emit it in serialized form.</strong>
+  An experimental <strong>PureScript compiler written in PureScript</strong>. Embed it directly in your PureScript backend (e.g., along with <a href="https://github.com/aristanetworks/purescript-backend-optimizer">PBO</a>) for an <strong>in-process typed IR</strong>, or run it <strong>standalone</strong> to emit it in serialized form.
 </p>
 
 ---
 
 ## Why `mu`?
 
-The name **$\mu$** evokes a **fixed point**. Using the compiler to rebuild itself should yield an equivalent compiler: μ -> μ.
+The name **$\mu$** evokes a **fixed point**, in type theory. Using the compiler to rebuild itself should yield an equivalent compiler: μ -> μ.
 
 The repo is the second step of a two-part question:
 
