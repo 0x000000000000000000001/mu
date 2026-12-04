@@ -17,9 +17,7 @@
 
 Keep software as close as possible to **pure mathematical concepts**, decoupled from hardware contingencies (memory management, diverse and future compute architectures, and low-level machine details), and let deterministic compilers handle the translation to specific targets. 
 
-This repo will therefore avoid low-level languages like Rust, C, Zig, etc. (They will preferably be the object of dedicated and autonomous backends, like [`gopurs`](https://github.com/0x000000000000000000001/gopurs), [`purust`](https://github.com/0x000000000000000000001/purust)....). Everything here will be written in PureScript.
-
-The repo is also the second step of a two-part question:
+The repo is the second step of a two-part question:
 
 1. **The backend question:** *"Can a PureScript-to-Go backend written in PureScript ([`gopurs`](https://github.com/0x000000000000000000001/gopurs)) match the performance of one written in Rust ([`googoo`](https://github.com/i-am-the-slime/iris-go-backend))?"*
    Based on [recent benchmarks](https://github.com/0x000000000000000000001/altbak.pub#focus-on-gopurs--googoo-where-compilation-works-on-both-sides), the answer looks like it may be yes.
