@@ -115,14 +115,10 @@ make build
 Emit serialized `corefn.json`, a typed superset of PureScript 0.15.x CoreFn (standard CoreFn parsers that ignore extra type annotations can consume it directly, while typed AOT backends get full `typeTable`, `dataDecls`, and `classDecls`):
 
 ```bash
-# Direct invocation
 ./bin/mu compile "src/**/*.purs" -o output
-
-# Drop-in `purs compile` compatibility mode (e.g. for Spago or existing backends)
-./bin/mu purs compile "src/**/*.purs" -o output
 ```
 
-You can also symlink [`tools/mu-purs-shim`](tools/mu-purs-shim) as `purs` on your `PATH` to swap `mu` in front of existing toolchains.
+For existing CoreFn-based toolchains that expect a `purs` binary (invoking `purs --version` and `purs compile ... -g corefn`), symlink [`tools/mu-purs-shim`](tools/mu-purs-shim) as `purs` on your `PATH` (note: `mu` only emits `corefn.json`, not JavaScript).
 
 Run the test suite and the 2-stage self-hosting fixed-point check (`mu(mu) = mu`):
 
