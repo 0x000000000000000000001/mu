@@ -52,7 +52,7 @@ Single Go binary compiled via `gopurs`, compared to a more classic flow (i.e., `
 | [**`purescript-backend-erl`**](https://github.com/0x000000000000000000001/purescript-backend-erl) *(Erlang)* | **~3–5×** |
 | [**`purescm`**](https://github.com/0x000000000000000000001/purescm) *(Chez Scheme)* | **~5–6×** |
 
-<sub>Apple M4 Pro (macOS arm64, Go 1.27, Node 24, `purs 0.15.15`, Erlang/OTP 29, Chez Scheme 10.4.1; medians). Full numbers in [`altbak.pub`](https://github.com/0x000000000000000000001/altbak.pub#compilation-times).</sub>
+<sub>Full numbers in [`altbak.pub`](https://github.com/0x000000000000000000001/altbak.pub#compilation-times).</sub>
 
 ---
 
