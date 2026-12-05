@@ -44,7 +44,7 @@ Because `mu` is written in PureScript, any PureScript backend can **import it di
 
 ### Embedded in PureScript backends *(single Go binary via `gopurs`)*
 
-Compared to classic flows (`purs` -> `purescript-backend-optimizer` -> ...)
+Single Go binary compiled via `gopurs`, compared to a more classic flow (i.e., `purs` -> `purescript-backend-optimizer` -> ...). 
 
 | Backend | Codegen *(cold)* |
 | --- | :---: |
