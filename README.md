@@ -74,40 +74,9 @@ Single Go binary compiled via `gopurs`, compared to a more classic flow (i.e., `
 
 ---
 
-## Quick start (standalone CLI)
+## Quick start
 
-Prerequisites: [`gopurs`](https://github.com/0x000000000000000000001/gopurs#quick-start), Go 1.27+, and [Spago](https://github.com/purescript/spago) (once, to fetch PureScript library dependencies).
-
-Build `bin/mu` from source (zero `purs`):
-
-```bash
-git clone https://github.com/0x000000000000000000001/mu.git && cd mu
-spago fetch
-make build
-```
-
-Emit serialized `corefn.json` (a typed superset of PureScript 0.15.x CoreFn — standard CoreFn parsers that ignore extra type annotations can consume it directly, while typed AOT backends get full `typeTable`, `dataDecls`, and `classDecls`):
-
-```bash
-# Direct invocation
-./bin/mu compile "src/**/*.purs" -o output
-
-# Drop-in `purs compile` compatibility mode (e.g. for Spago or existing backends)
-./bin/mu purs compile "src/**/*.purs" -o output
-```
-
-You can also symlink [`tools/mu-purs-shim`](tools/mu-purs-shim) as `purs` on your `PATH` to swap `mu` in front of existing toolchains.
-
-Run the test suite and the 2-stage self-hosting fixed-point check (`mu(mu) = mu`):
-
-```bash
-make test
-make bootstrap
-```
-
----
-
-## Embedding in a PureScript backend
+### Option 1: Embedding in a PureScript backend
 
 Add `mu` to your `spago.yaml`:
 
@@ -125,11 +94,42 @@ workspace:
 
 Key entry points in [`Mu.Api`](src/Mu/Api.purs):
 
-- **`compileSourcesInMemory`** — 100% pure PureScript multi-module compilation from `(path, source)` pairs (zero disk I/O, zero JSON, zero FFI).
-- **`compileFilesWithHost` / `compileFilesStreamingWithHost`** — incremental, DAG-parallel compilation using an injected [`MuHost`](src/Mu/Host.purs) capability record (implement just 9 OS primitives via `Mu.Host.mkMuHost`, or use [`Mu.Host.Default.defaultHost`](src/Mu/Host/Default.purs) for Go/JS hosts).
+- **`compileSourcesInMemory`**: 100% pure PureScript multi-module compilation from `(path, source)` pairs (zero disk I/O, zero JSON, zero FFI).
+- **`compileFilesWithHost` / `compileFilesStreamingWithHost`**: incremental, DAG-parallel compilation using an injected [`MuHost`](src/Mu/Host.purs) capability record (implement just 9 OS primitives via `Mu.Host.mkMuHost`, or use [`Mu.Host.Default.defaultHost`](src/Mu/Host/Default.purs) for Go/JS hosts).
 - Leave `emitCoreFnJson: false` (the default in `defaultCompileOptions`) to keep the typed IR entirely in memory and stream each compiled DAG level straight into `purescript-backend-optimizer` and your backend codegen.
 
 See [`gopurs`](https://github.com/0x000000000000000000001/gopurs) for a complete reference embedding `mu` + PBO + codegen into a single native binary.
+
+### Option 2: Standalone CLI
+
+Prerequisites: [`gopurs`](https://github.com/0x000000000000000000001/gopurs#quick-start), Go 1.27+, and [Spago](https://github.com/purescript/spago) (once, to fetch PureScript library dependencies).
+
+Build `bin/mu` from source (zero `purs`):
+
+```bash
+git clone https://github.com/0x000000000000000000001/mu.git && cd mu
+spago fetch
+make build
+```
+
+Emit serialized `corefn.json`, a typed superset of PureScript 0.15.x CoreFn (standard CoreFn parsers that ignore extra type annotations can consume it directly, while typed AOT backends get full `typeTable`, `dataDecls`, and `classDecls`):
+
+```bash
+# Direct invocation
+./bin/mu compile "src/**/*.purs" -o output
+
+# Drop-in `purs compile` compatibility mode (e.g. for Spago or existing backends)
+./bin/mu purs compile "src/**/*.purs" -o output
+```
+
+You can also symlink [`tools/mu-purs-shim`](tools/mu-purs-shim) as `purs` on your `PATH` to swap `mu` in front of existing toolchains.
+
+Run the test suite and the 2-stage self-hosting fixed-point check (`mu(mu) = mu`):
+
+```bash
+make test
+make bootstrap
+```
 
 ---
 
