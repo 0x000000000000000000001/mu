@@ -61,7 +61,7 @@ Single Go binary compiled via `gopurs`, compared to a more classic flow (i.e., `
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-embedded-ratio-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/bench-embedded-ratio-light.svg">
-  <img alt="Embedded cold codegen compilation ratio vs classic purs + Node flow: purescm, gopurs, and purescript-backend-erl (lower is better)" src="docs/assets/bench-embedded-ratio-light.svg">
+  <img alt="Embedded cold codegen compilation ratio vs baseline purs + Node flow: purescm, gopurs, and purescript-backend-erl (lower is better)" src="docs/assets/bench-embedded-ratio-light.svg">
 </picture>
 
 | Backend | Codegen *(cold)* |

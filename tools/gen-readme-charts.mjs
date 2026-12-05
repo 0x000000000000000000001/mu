@@ -67,7 +67,7 @@ const CHARTS = [
     ticks: [0, 20, 40, 60, 80, 100],
     rows: [
       { label: "PS → IR, mu", value: 4.52, color: "green", bold: true },
-      { label: "PS → IR, iris TAST fork", value: 10.74, color: "yellow", bold: false },
+      { label: "PS → IR, iris TAST fork", value: 10.74, color: "lime", bold: false },
       { label: "PS → IR, purs TAST fork", value: 57.72, color: "orange", bold: false },
       { label: "PS → IR, purs official", value: 71.94, color: "red", bold: false },
     ],
@@ -85,7 +85,7 @@ const CHARTS = [
     ticks: [0, 0.2, 0.4, 0.6, 0.8, 1, 1.2],
     rows: [
       { label: "PS → IR, mu", value: 0.06, display: "0.06x", color: "green", bold: true },
-      { label: "PS → IR, iris TAST fork", value: 0.15, display: "0.15x", color: "yellow", bold: false },
+      { label: "PS → IR, iris TAST fork", value: 0.15, display: "0.15x", color: "lime", bold: false },
       { label: "PS → IR, purs TAST fork", value: 0.8, display: "0.80x", color: "orange", bold: false },
       { label: "PS → IR, purs official", value: 1.0, display: "1.00x", color: "red", bold: false },
     ],
@@ -93,19 +93,19 @@ const CHARTS = [
   {
     id: "bench-embedded-ratio",
     ariaLabel:
-      "Embedded cold codegen compilation ratio vs classic purs + Node flow: purescm, gopurs, and purescript-backend-erl (lower is better)",
+      "Embedded cold codegen compilation ratio vs baseline purs + Node flow: purescm, gopurs, and purescript-backend-erl (lower is better)",
     unit: "x",
-    title: "Ratio /classic",
+    title: "Ratio /baseline",
     refValue: 1,
-    refLabel: "1× classic",
+    refLabel: "1× baseline",
     caption: "cold codegen",
     maxVal: 1.2,
     ticks: [0, 0.2, 0.4, 0.6, 0.8, 1, 1.2],
     rows: [
-      { label: "purescm (Chez Scheme)", value: 0.18, display: "0.18x", color: "green", bold: true },
+      { label: "purescm (Chez Scheme)", value: 0.18, display: "0.18x", color: "green", bold: false },
       { label: "gopurs (Go)", value: 0.2, display: "0.20x", color: "green", bold: false },
       { label: "backend-erl (Erlang)", value: 0.27, display: "0.27x", color: "lime", bold: false },
-      { label: "Classic (purs + Node)", value: 1.0, display: "1.00x", color: "red", bold: false },
+      { label: "Baseline (purs + Node)", value: 1.0, display: "1.00x", color: "red", bold: false },
     ],
   },
 ];
