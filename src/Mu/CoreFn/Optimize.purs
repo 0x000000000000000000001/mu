@@ -382,26 +382,9 @@ generatedAnn e =
     , usage: Nothing
     }
 
-isFunctionLikeType :: Maybe CoreFnType -> Boolean
-isFunctionLikeType = case _ of
-  Just (CFFunc _ _) -> true
-  Just (CFConstrainedType _ _) -> true
-  Just (CFForAll _ body) -> isFunctionLikeType (Just body)
-  _ -> false
-
--- | Float only value/dictionary-producing synthetic applications (e.g.
--- | parameterized instance constructors like `eqArray eqInt`), not
--- | partially-applied polymorphic functions (`composeFlipped semigroupoidFn`,
--- | `foldl foldableArray`, `bind bindAff`, ...). Hoisting function-typed
--- | dictionary applications creates thousands of module-local `$cse_*`
--- | wrappers that break call saturation in `--dev` and explode Release
--- | monomorphization/PBO work.
 shouldFloatExpr :: Expr -> Boolean
 shouldFloatExpr = case _ of
-  App ann fn _
-    | ann.meta == Just IsSyntheticApp
-    , not (isFunctionLikeType ann.typ) ->
-        isSimpleExpr fn
+  App ann fn _ | ann.meta == Just IsSyntheticApp -> isSimpleExpr fn
   _ -> false
 
 hasSyntheticAppExpr :: Expr -> Boolean
@@ -438,7 +421,6 @@ isSimpleExpr = case _ of
   Var _ _ -> true
   Accessor _ _ e -> isSimpleExpr e
   TypeApp _ e _ -> isSimpleExpr e
-  App ann fn _ | ann.meta == Just IsSyntheticApp -> isSimpleExpr fn
   _ -> false
 
 optimizeCSE :: MuPerfOps -> ModuleName -> Array Bind -> Array Bind
