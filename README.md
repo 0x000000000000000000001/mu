@@ -36,7 +36,7 @@ Because `mu` is written in PureScript, any PureScript backend can **import it di
 
 ### Frontend (`PureScript → IR`)
 
-| Scenario | Speedup vs `purs` | Example (`b8x`, 2,711 modules) |
+| Scenario | Speedup vs `purs` | Example ([`b8x`](https://github.com/0x000000000000000000001/b8x.pub/tree/main), 2,711 modules) |
 | --- | :---: | --- |
 | **Cold build** | **~8–10×** | `3.55 s` vs `36.26 s` |
 | **Incremental (leaf edit)** | **~7–8×** | `0.21 s` vs `1.66 s` |
