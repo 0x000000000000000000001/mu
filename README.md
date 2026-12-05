@@ -14,6 +14,8 @@
 
 In type theory, μ denotes a fixed point. Writing a PureScript compiler in PureScript is our way of "tying the knot" (as we like to say in the Haskell community).
 
+μ also stands for *micro*, which fits the nature of the compiler: a microcompiler that doesn't generate JavaScript (or any other language), only the IR that backends need to do so.
+
 The repo is an answer to this question:
 
 "Can a self-hosted PureScript frontend written in PureScript (compiled via `gopurs`, for example) offer the same developer experience as a Rust frontend like [Iris](https://github.com/purefunctor/purescript-iris), while taking on the fixed-point challenge of compiling itself?"
