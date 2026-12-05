@@ -74,6 +74,22 @@ Single Go binary compiled via `gopurs`, compared to a more classic flow (i.e., `
 
 ---
 
+## What it unlocks
+
+Breaking the language barrier between a Haskell frontend (`purs`) and PureScript-written optimizers and backends unlocks capabilities that were previously impractical or impossible:
+
+- **Zero JSON roundtrip on the hot path**: access the typed IR directly in memory with no required `corefn.json` serialization/deserialization overhead and no schema drift between Haskell and PureScript.
+- **Zero forced migration for existing backends**: `corefn.json` output remains fully supported for non-PureScript or JSON-based backends (`purescript-backend-erl`, `purescm`, etc.) that want to migrate step by step, while PureScript-written backends (`purescript-backend-es`, `purescript-backend-erl`, `purust`, etc.) can simply import `mu` as a Spago package to go in-memory (and compile themselves into a single native binary via `gopurs`).
+- **Composable backends as regular libraries**: because the frontend, optimizer, and backends all live in PureScript and share the same in-memory typed IR, one backend can import another as an ordinary library/import instead of gluing separate processes together through files (for example, [`gopurs`](https://github.com/0x000000000000000000001/gopurs) importing [`purwgsl`](https://github.com/0x000000000000000000001/purwgsl) to efficiently compile GPU calls directly into WGSL compute shaders).
+- **Cross-stage DAG pipelining**: as soon as a DAG level finishes typechecking in `mu`, PBO and backend codegen can start processing it immediately in the same process instead of waiting for a full frontend barrier and disk flush.
+- **Unified incremental cache & early cutoff**: share one incremental build graph and interface-based early cutoff across frontend, optimizer, and backend instead of maintaining separate cache layers.
+- **Single self-hosted static binary (zero GHC, zero Node.js)**: a backend compiles itself end-to-end (`mu` + PBO + codegen) into one standalone native binary, with no Haskell toolchain and no permanent `purs` fork to maintain or rebase (upstream `purs` can still be used untouched for IDE/LSP).
+- **A virtuous dogfooding loop**: since `mu` and PBO are PureScript compiled by the backend (e.g. `gopurs`), every codegen optimization directly speeds up the compiler itself, and every compiler bottleneck becomes a concrete benchmark. And because `mu` is backend-agnostic, any other backend (e.g. `purust`) can replace `gopurs` and use `mu` the exact same way.
+- **One language for the whole stack**: frontend, optimizer, and backends are all PureScript, so any PureScript developer can hack across the entire compiler pipeline, embed `mu` as a library, or target other runtimes.
+- **End-to-end dogfooding for every backend**: `mu`'s core stays pure PureScript and isolates OS and parallelism primitives behind the small [`MuHost`](src/Mu/Host.purs) capability record rather than accumulating backend-specific FFI files inside `mu`. Any PureScript backend can plug in its own host adapter on its side and dogfood itself end-to-end (frontend, optimizer, and backend) on its own target runtime.
+
+---
+
 ## Quick start
 
 ### Option 1: Embedding in a PureScript backend

@@ -322,10 +322,6 @@ export const sbWriteIntLine = (b) => (n) => {
 };
 export const sbFinish = (b) => b.parts.join("");
 
-export const newArrBuf = (_cap) => [];
-export const abPush = (b) => (v) => { b.push(v); return b; };
-export const abToArray = (b) => b;
-
 export const computeAncestors = (depOffsets) => (depFlat) => (seeds) => {
   const n = depOffsets.length - 1;
   const visited = new Array(n > 0 ? n : 0).fill(false);

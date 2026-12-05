@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
-	"gopurs/output/gopurs_runtime"
 	"io/fs"
 	"math"
 	"os"
@@ -21,7 +20,6 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
-	"unsafe"
 )
 
 var cpuProfFile *os.File
@@ -807,23 +805,21 @@ func IsUnicodeOp(cp int64) bool {
 	return unicode.IsSymbol(r) || unicode.IsPunct(r)
 }
 
-func ParMap(f gopurs_runtime.Value, xsVal gopurs_runtime.Value) gopurs_runtime.Value {
+func ParMap[A, B any](f func(A) B, xs []A) []B {
 	t0 := time.Now()
-	defer func() { muLogTiming(fmt.Sprintf("ParMap(%d)", gopurs_runtime.ArrayLength(xsVal)), time.Since(t0)) }()
-	n := gopurs_runtime.ArrayLength(xsVal)
+	n := len(xs)
+	defer func() { muLogTiming(fmt.Sprintf("ParMap(%d)", n), time.Since(t0)) }()
 	if n == 0 {
-		return gopurs_runtime.Array(nil)
+		return nil
 	}
 	if n == 1 {
-		return gopurs_runtime.Array([]gopurs_runtime.Value{
-			gopurs_runtime.Apply(f, gopurs_runtime.ArrayAccess(xsVal, 0)),
-		})
+		return []B{f(xs[0])}
 	}
 	workers := runtime.GOMAXPROCS(0)
 	if workers > n {
 		workers = n
 	}
-	out := make([]gopurs_runtime.Value, n)
+	out := make([]B, n)
 	var next atomic.Int64
 	var wg sync.WaitGroup
 	wg.Add(workers)
@@ -835,12 +831,12 @@ func ParMap(f gopurs_runtime.Value, xsVal gopurs_runtime.Value) gopurs_runtime.V
 				if i >= n {
 					return
 				}
-				out[i] = gopurs_runtime.Apply(f, gopurs_runtime.ArrayAccess(xsVal, i))
+				out[i] = f(xs[i])
 			}
 		}()
 	}
 	wg.Wait()
-	return gopurs_runtime.Array(out)
+	return out
 }
 
 // TopoSort performs O(V + E) deterministic Kahn topological sort over module names and CSR dependency names.
@@ -1088,7 +1084,8 @@ func JoinInts(sep string, xs []int64) string {
 
 type TypeTableBuf struct {
 	byJson  map[string]int64
-	byPtr   map[unsafe.Pointer]int64
+	byKey   any
+	capHint int64
 	items   []string
 	scratch []byte
 }
@@ -1099,7 +1096,7 @@ func NewTypeTable(capHint int64) *TypeTableBuf {
 	}
 	return &TypeTableBuf{
 		byJson:  make(map[string]int64, capHint),
-		byPtr:   make(map[unsafe.Pointer]int64, capHint),
+		capHint: capHint,
 		items:   make([]string, 0, capHint),
 		scratch: make([]byte, 0, 256),
 	}
@@ -1166,7 +1163,7 @@ func appendJsonIntArrBytes(dst []byte, xs []int64) []byte {
 	return append(dst, ']')
 }
 
-func ttInternScratch(tb *TypeTableBuf, v gopurs_runtime.Value) int64 {
+func ttInternScratch[T comparable](tb *TypeTableBuf, v T) int64 {
 	// Go compiler optimizes map lookup by string([]byte) with zero heap allocation on hit!
 	id, ok := tb.byJson[string(tb.scratch)]
 	if !ok {
@@ -1175,36 +1172,41 @@ func ttInternScratch(tb *TypeTableBuf, v gopurs_runtime.Value) int64 {
 		tb.byJson[s] = id
 		tb.items = append(tb.items, s)
 	}
-	if v.UnsafePtr != nil {
-		tb.byPtr[v.UnsafePtr] = id
+	m, ok := tb.byKey.(map[T]int64)
+	if !ok {
+		m = make(map[T]int64, tb.capHint)
+		tb.byKey = m
 	}
+	m[v] = id
 	return id
 }
 
-func TtLookupPtr(tb *TypeTableBuf, v gopurs_runtime.Value) int64 {
-	if v.UnsafePtr == nil {
-		return -1
-	}
-	if id, ok := tb.byPtr[v.UnsafePtr]; ok {
-		return id
+func TtLookupPtr[T comparable](tb *TypeTableBuf, v T) int64 {
+	if m, ok := tb.byKey.(map[T]int64); ok {
+		if id, found := m[v]; found {
+			return id
+		}
 	}
 	return -1
 }
 
-func TtIntern(tb *TypeTableBuf, v gopurs_runtime.Value, json string) int64 {
+func TtIntern[T comparable](tb *TypeTableBuf, v T, json string) int64 {
 	id, ok := tb.byJson[json]
 	if !ok {
 		id = int64(len(tb.items))
 		tb.byJson[json] = id
 		tb.items = append(tb.items, json)
 	}
-	if v.UnsafePtr != nil {
-		tb.byPtr[v.UnsafePtr] = id
+	m, ok := tb.byKey.(map[T]int64)
+	if !ok {
+		m = make(map[T]int64, tb.capHint)
+		tb.byKey = m
 	}
+	m[v] = id
 	return id
 }
 
-func TtInternNamed(tb *TypeTableBuf, v gopurs_runtime.Value, prefix string, s string) int64 {
+func TtInternNamed[T comparable](tb *TypeTableBuf, v T, prefix string, s string) int64 {
 	b := tb.scratch[:0]
 	b = append(b, prefix...)
 	b = appendJsonStrBytes(b, s)
@@ -1213,7 +1215,7 @@ func TtInternNamed(tb *TypeTableBuf, v gopurs_runtime.Value, prefix string, s st
 	return ttInternScratch(tb, v)
 }
 
-func TtInternUnary(tb *TypeTableBuf, v gopurs_runtime.Value, prefix string, id int64) int64 {
+func TtInternUnary[T comparable](tb *TypeTableBuf, v T, prefix string, id int64) int64 {
 	b := tb.scratch[:0]
 	b = append(b, prefix...)
 	b = strconv.AppendInt(b, id, 10)
@@ -1222,7 +1224,7 @@ func TtInternUnary(tb *TypeTableBuf, v gopurs_runtime.Value, prefix string, id i
 	return ttInternScratch(tb, v)
 }
 
-func TtInternAdt(tb *TypeTableBuf, v gopurs_runtime.Value, fqn []string, args []int64) int64 {
+func TtInternAdt[T comparable](tb *TypeTableBuf, v T, fqn []string, args []int64) int64 {
 	b := tb.scratch[:0]
 	b = append(b, `{"type":"Adt","fqn":`...)
 	b = appendJsonStrArrBytes(b, fqn)
@@ -1233,7 +1235,7 @@ func TtInternAdt(tb *TypeTableBuf, v gopurs_runtime.Value, fqn []string, args []
 	return ttInternScratch(tb, v)
 }
 
-func TtInternTypeApp(tb *TypeTableBuf, v gopurs_runtime.Value, cid int64, args []int64) int64 {
+func TtInternTypeApp[T comparable](tb *TypeTableBuf, v T, cid int64, args []int64) int64 {
 	b := tb.scratch[:0]
 	b = append(b, `{"type":"TypeApp","constructor":`...)
 	b = strconv.AppendInt(b, cid, 10)
@@ -1244,7 +1246,7 @@ func TtInternTypeApp(tb *TypeTableBuf, v gopurs_runtime.Value, cid int64, args [
 	return ttInternScratch(tb, v)
 }
 
-func TtInternFunc(tb *TypeTableBuf, v gopurs_runtime.Value, args []int64, retId int64) int64 {
+func TtInternFunc[T comparable](tb *TypeTableBuf, v T, args []int64, retId int64) int64 {
 	b := tb.scratch[:0]
 	b = append(b, `{"type":"Func","args":`...)
 	b = appendJsonIntArrBytes(b, args)
@@ -1255,7 +1257,7 @@ func TtInternFunc(tb *TypeTableBuf, v gopurs_runtime.Value, args []int64, retId 
 	return ttInternScratch(tb, v)
 }
 
-func TtInternRow(tb *TypeTableBuf, v gopurs_runtime.Value, labels []string, typeIds []int64, tailId int64) int64 {
+func TtInternRow[T comparable](tb *TypeTableBuf, v T, labels []string, typeIds []int64, tailId int64) int64 {
 	b := tb.scratch[:0]
 	b = append(b, `{"type":"Row","fields":[`...)
 	n := len(labels)
@@ -1283,7 +1285,7 @@ func TtInternRow(tb *TypeTableBuf, v gopurs_runtime.Value, labels []string, type
 	return ttInternScratch(tb, v)
 }
 
-func TtInternForAll(tb *TypeTableBuf, v gopurs_runtime.Value, vars []string, bodyId int64) int64 {
+func TtInternForAll[T comparable](tb *TypeTableBuf, v T, vars []string, bodyId int64) int64 {
 	b := tb.scratch[:0]
 	b = append(b, `{"type":"ForAll","vars":`...)
 	b = appendJsonStrArrBytes(b, vars)
@@ -1304,7 +1306,7 @@ func TtFormatConstraint(fqn []string, args []int64) string {
 	return string(b)
 }
 
-func TtInternConstrained(tb *TypeTableBuf, v gopurs_runtime.Value, cs []string, bodyId int64) int64 {
+func TtInternConstrained[T comparable](tb *TypeTableBuf, v T, cs []string, bodyId int64) int64 {
 	b := tb.scratch[:0]
 	b = append(b, `{"type":"ConstrainedType","constraints":[`...)
 	for i, c := range cs {
@@ -1345,61 +1347,66 @@ func TtEntriesJson(tb *TypeTableBuf) string {
 	return sb.String()
 }
 
-type ptrMemoEntry struct {
-	k unsafe.Pointer
-	v gopurs_runtime.Value
+type ptrMemoEntry[A comparable, B any] struct {
+	k A
+	v B
+}
+
+type ptrMemoImpl[A comparable, B any] struct {
+	byKey map[A]B
+	n     int
+	small [4]ptrMemoEntry[A, B]
 }
 
 type PtrMemo struct {
-	byPtr map[unsafe.Pointer]gopurs_runtime.Value
-	n     int
-	small [4]ptrMemoEntry
+	impl any
 }
 
 func NewPtrMemo(_ int64) *PtrMemo {
 	return &PtrMemo{}
 }
 
-func PtrMemoApply(m *PtrMemo, f gopurs_runtime.Value, v gopurs_runtime.Value) gopurs_runtime.Value {
-	if v.UnsafePtr == nil {
-		return gopurs_runtime.Apply(f, v)
+func PtrMemoApply[A comparable, B any](m *PtrMemo, f func(A) B, v A) B {
+	st, ok := m.impl.(*ptrMemoImpl[A, B])
+	if !ok {
+		st = &ptrMemoImpl[A, B]{}
+		m.impl = st
 	}
-	p := v.UnsafePtr
-	if m.byPtr != nil {
-		if cached, ok := m.byPtr[p]; ok {
+	if st.byKey != nil {
+		if cached, hit := st.byKey[v]; hit {
 			return cached
 		}
-		res := gopurs_runtime.Apply(f, v)
-		m.byPtr[p] = res
+		res := f(v)
+		st.byKey[v] = res
 		return res
 	}
-	for i := 0; i < m.n; i++ {
-		if m.small[i].k == p {
-			return m.small[i].v
+	for i := 0; i < st.n; i++ {
+		if st.small[i].k == v {
+			return st.small[i].v
 		}
 	}
-	res := gopurs_runtime.Apply(f, v)
-	if m.byPtr != nil {
-		m.byPtr[p] = res
+	res := f(v)
+	if st.byKey != nil {
+		st.byKey[v] = res
 		return res
 	}
-	for i := 0; i < m.n; i++ {
-		if m.small[i].k == p {
-			m.small[i].v = res
+	for i := 0; i < st.n; i++ {
+		if st.small[i].k == v {
+			st.small[i].v = res
 			return res
 		}
 	}
-	if m.n < len(m.small) {
-		m.small[m.n] = ptrMemoEntry{k: p, v: res}
-		m.n++
+	if st.n < len(st.small) {
+		st.small[st.n] = ptrMemoEntry[A, B]{k: v, v: res}
+		st.n++
 		return res
 	}
-	mp := make(map[unsafe.Pointer]gopurs_runtime.Value, 8)
-	for i := 0; i < m.n; i++ {
-		mp[m.small[i].k] = m.small[i].v
+	mp := make(map[A]B, 8)
+	for i := 0; i < st.n; i++ {
+		mp[st.small[i].k] = st.small[i].v
 	}
-	mp[p] = res
-	m.byPtr = mp
+	mp[v] = res
+	st.byKey = mp
 	return res
 }
 
@@ -1595,27 +1602,6 @@ func SbFinish(b *StrBuf) string {
 	return b.sb.String()
 }
 
-type ArrBuf struct {
-	items []gopurs_runtime.Value
-}
-
-func NewArrBuf(capHint int64) *ArrBuf {
-	c := int(capHint)
-	if c < 16 {
-		c = 16
-	}
-	return &ArrBuf{items: make([]gopurs_runtime.Value, 0, c)}
-}
-
-func AbPush(b *ArrBuf, v gopurs_runtime.Value) *ArrBuf {
-	b.items = append(b.items, v)
-	return b
-}
-
-func AbToArray(b *ArrBuf) gopurs_runtime.Value {
-	return gopurs_runtime.Array(b.items)
-}
-
 func ComputeAncestors(depOffsets []int64, depFlat []int64, seeds []int64) []bool {
 	n := len(depOffsets) - 1
 	if n <= 0 {
@@ -1718,7 +1704,7 @@ func EnqueueOutputFile(_ int64, modName string, jsonStr string) string {
 	return ""
 }
 
-func FlushAsyncOutputWriter(_ gopurs_runtime.Value) WriteResult {
+func FlushAsyncOutputWriter[A any](_ A) WriteResult {
 	t0 := time.Now()
 	asyncOutMu.Lock()
 	ch := asyncOutCh
@@ -1978,19 +1964,19 @@ func PrintCompiledSummary(outputDir string, quiet bool, modNames []string) {
 	}
 }
 
-func RunDag(
+func RunDag[Env, Res any](
 	_ int64,
 	depOffsets []int64,
 	depFlat []int64,
 	priorities []int64,
-	initEnv gopurs_runtime.Value,
-	workerFn gopurs_runtime.Value,
-	commitFn gopurs_runtime.Value,
-	isErrFn gopurs_runtime.Value,
-) gopurs_runtime.Value {
+	initEnv Env,
+	workerFn func(Env, int64) Res,
+	commitFn func(Res, Env) Env,
+	isErrFn func(Res) bool,
+) []Res {
 	n := len(priorities)
 	if n == 0 {
-		return gopurs_runtime.Array(nil)
+		return nil
 	}
 	// Build reverse adjacency list (dependents[dep] = list of nodes waiting on dep) and indegree[i].
 	indegree := make([]int32, n)
@@ -2083,13 +2069,13 @@ func RunDag(
 		}
 	}
 
-	results := make([]gopurs_runtime.Value, n)
+	results := make([]Res, n)
 	var mu sync.Mutex
 	cond := sync.NewCond(&mu)
 	sharedEnv := initEnv
 	remaining := n
 	hadErr := false
-	var firstErr gopurs_runtime.Value
+	var firstErr Res
 
 	workers := runtime.GOMAXPROCS(0)
 	if workers > n {
@@ -2129,8 +2115,8 @@ func RunDag(
 					twork = time.Now()
 				}
 
-				res := gopurs_runtime.Apply2(workerFn, snap, gopurs_runtime.Int(int64(node)))
-				isErr := gopurs_runtime.Apply(isErrFn, res).IntVal != 0
+				res := workerFn(snap, int64(node))
+				isErr := isErrFn(res)
 
 				var tl, tc time.Time
 				if muTiming {
@@ -2154,7 +2140,7 @@ func RunDag(
 					return
 				}
 				results[node] = res
-				sharedEnv = gopurs_runtime.Apply2(commitFn, res, sharedEnv)
+				sharedEnv = commitFn(res, sharedEnv)
 				if muTiming {
 					commitNs.Add(time.Since(tc).Nanoseconds())
 				}
@@ -2195,7 +2181,7 @@ func RunDag(
 	}
 
 	if hadErr {
-		return gopurs_runtime.Array([]gopurs_runtime.Value{firstErr})
+		return []Res{firstErr}
 	}
-	return gopurs_runtime.Array(results)
+	return results
 }

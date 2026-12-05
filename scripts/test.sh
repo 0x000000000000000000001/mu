@@ -444,6 +444,13 @@ else
   ko "M11 Mu.Api transitive FFI isolation check failed"
 fi
 
+if ! grep -rn "gopurs_runtime" "$ROOT/src/" >/dev/null 2>&1 \
+  && GOWORK=off GO111MODULE=off GOTOOLCHAIN=local go vet "$ROOT/src/Mu/FFI/Host.go" >/dev/null 2>&1; then
+  ok "Host FFI hygiene: src/ has 0 gopurs_runtime refs and src/Mu/FFI/Host.go passes standalone go vet"
+else
+  ko "Host FFI hygiene failed: gopurs_runtime leaked into src/ or src/Mu/FFI/Host.go failed standalone go vet"
+fi
+
 mkdir -p "$TMP/api-consumer/src" "$TMP/api-consumer/proj"
 ln -s "$ROOT/src" "$TMP/api-consumer/mu-src"
 ln -s "$ROOT/bootstrap" "$TMP/api-consumer/bootstrap"

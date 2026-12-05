@@ -58,10 +58,6 @@ module Mu.FFI.Host
   , sbWriteEscapedLine
   , sbWriteIntLine
   , sbFinish
-  , ArrBuf
-  , newArrBuf
-  , abPush
-  , abToArray
   , computeAncestors
   , writeOutputFileSync
   , startAsyncOutputWriter
@@ -169,10 +165,6 @@ foreign import sbWriteLine :: StrBuf -> String -> StrBuf
 foreign import sbWriteEscapedLine :: StrBuf -> String -> StrBuf
 foreign import sbWriteIntLine :: StrBuf -> Int -> StrBuf
 foreign import sbFinish :: StrBuf -> String
-foreign import data ArrBuf :: Type -> Type
-foreign import newArrBuf :: forall a. Int -> ArrBuf a
-foreign import abPush :: forall a. ArrBuf a -> a -> ArrBuf a
-foreign import abToArray :: forall a. ArrBuf a -> Array a
 foreign import computeAncestors :: Array Int -> Array Int -> Array Int -> Array Boolean
 foreign import writeOutputFileSync :: String -> String -> String -> String
 foreign import startAsyncOutputWriter :: String -> Effect Int
