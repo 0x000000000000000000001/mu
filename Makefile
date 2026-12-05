@@ -1,25 +1,22 @@
-GOPURS_DIR := ../gopurs/gopurs
-GOPURS_BIN := $(GOPURS_DIR)/bin/gopurs
+GOPURS_BIN ?= $(shell if [ -x ../gopurs/gopurs/bin/gopurs ]; then echo ../gopurs/gopurs/bin/gopurs; else command -v gopurs 2>/dev/null || echo gopurs; fi)
 
 .PHONY: all build dev test bootstrap clean
 
 all: build
 
 build:
-	$(GOPURS_BIN) --spago --main Mu.Cli
 	mkdir -p bin
-	cd output && GOWORK=off GOPROXY=off GOTOOLCHAIN=local go build -mod=readonly -trimpath -o ../bin/mu ./main
+	$(GOPURS_BIN) --spago --main Mu.Cli -o bin/mu
 
 dev:
-	$(GOPURS_BIN) --dev --spago --main Mu.Cli
 	mkdir -p bin
-	cd output && GOWORK=off GOPROXY=off GOTOOLCHAIN=local go build -mod=readonly -trimpath -o ../bin/mu ./main
+	$(GOPURS_BIN) --dev --spago --main Mu.Cli -o bin/mu
 
 test: build
-	bash scripts/test.sh
+	GOPURS_BIN="$(GOPURS_BIN)" bash scripts/test.sh
 
 bootstrap: dev
-	bash scripts/bootstrap.sh
+	GOPURS_BIN="$(GOPURS_BIN)" bash scripts/bootstrap.sh
 
 clean:
 	rm -rf output bin .bootstrap examples/hello/output examples/hello/hello examples/adt/output examples/adt/adt examples/classes/output examples/classes/classes

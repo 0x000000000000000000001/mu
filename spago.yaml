@@ -17,34 +17,50 @@ workspace:
     registry: 77.7.0
   extraPackages:
     arrays:
-      path: ../gopurs/gopurs-arrays
+      git: https://github.com/0x000000000000000000001/gopurs-arrays.git
+      ref: af7449525585efa2608bbf63214806aec22b41ba
     effect:
-      path: ../gopurs/gopurs-effect
+      git: https://github.com/0x000000000000000000001/gopurs-effect.git
+      ref: bdf88ffa1235112c712946663e18b6d19527dd98
     enums:
-      path: ../gopurs/gopurs-enums
+      git: https://github.com/0x000000000000000000001/gopurs-enums.git
+      ref: 7585a5f3e153840789b1dba5e4e0c03cb525a03d
     foldable-traversable:
-      path: ../gopurs/gopurs-foldable-traversable
+      git: https://github.com/0x000000000000000000001/gopurs-foldable-traversable.git
+      ref: 7769b35ca8ea4319e211e12ce15d6968c500678c
     functions:
-      path: ../gopurs/gopurs-functions
+      git: https://github.com/0x000000000000000000001/gopurs-functions.git
+      ref: e2c031eb43df58e8bb193c66eab0e6a6542c8ca6
     integers:
-      path: ../gopurs/gopurs-integers
+      git: https://github.com/0x000000000000000000001/gopurs-integers.git
+      ref: 08016bb3384512b1c203f8ea0a21b8c8d9c3fbbb
     lazy:
-      path: ../gopurs/gopurs-lazy
+      git: https://github.com/0x000000000000000000001/gopurs-lazy.git
+      ref: 94d9dd3abbf5b26fcac2e144fcb90baa82f6b794
     numbers:
-      path: ../gopurs/gopurs-numbers
+      git: https://github.com/0x000000000000000000001/gopurs-numbers.git
+      ref: 40d9f02a88d7b9ea9f02cfd02fd5cadcfa17c326
     ordered-collections:
-      path: ../gopurs/gopurs-ordered-collections
+      git: https://github.com/0x000000000000000000001/gopurs-ordered-collections.git
+      ref: 92aba6aa4a2cc4bb336549b9bc8555bdbf637426
     partial:
-      path: ../gopurs/gopurs-partial
+      git: https://github.com/0x000000000000000000001/gopurs-partial.git
+      ref: 4a305f1e37ed71863582272b27c9ed0ba514d706
     prelude:
-      path: ../gopurs/gopurs-prelude
+      git: https://github.com/0x000000000000000000001/gopurs-prelude.git
+      ref: 9fd353f32beb1b9ec59efca22dabe61e4baf4189
     refs:
-      path: ../gopurs/gopurs-refs
+      git: https://github.com/0x000000000000000000001/gopurs-refs.git
+      ref: f4f5c5806e6c82a79d10d8ab5c1527c610642cb4
     st:
-      path: ../gopurs/gopurs-st
+      git: https://github.com/0x000000000000000000001/gopurs-st.git
+      ref: bc4eea0d97b655550e8df42829f174b3b722c77a
     strings:
-      path: ../gopurs/gopurs-strings
+      git: https://github.com/0x000000000000000000001/gopurs-strings.git
+      ref: efc93c628982b8aa97ed3c468297e4807871f105
     unfoldable:
-      path: ../gopurs/gopurs-unfoldable
+      git: https://github.com/0x000000000000000000001/gopurs-unfoldable.git
+      ref: 1fadd00231f459038c235a34a3bc0d691f764b8a
     unsafe-coerce:
-      path: ../gopurs/gopurs-unsafe-coerce
+      git: https://github.com/0x000000000000000000001/gopurs-unsafe-coerce.git
+      ref: 39977a5ae0d38078ced78103db5b03c30d9e8609

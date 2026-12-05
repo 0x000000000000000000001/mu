@@ -671,59 +671,76 @@
     },
     "extra_packages": {
       "arrays": {
-        "path": "../gopurs/gopurs-arrays"
+        "git": "https://github.com/0x000000000000000000001/gopurs-arrays.git",
+        "ref": "af7449525585efa2608bbf63214806aec22b41ba"
       },
       "effect": {
-        "path": "../gopurs/gopurs-effect"
+        "git": "https://github.com/0x000000000000000000001/gopurs-effect.git",
+        "ref": "bdf88ffa1235112c712946663e18b6d19527dd98"
       },
       "enums": {
-        "path": "../gopurs/gopurs-enums"
+        "git": "https://github.com/0x000000000000000000001/gopurs-enums.git",
+        "ref": "7585a5f3e153840789b1dba5e4e0c03cb525a03d"
       },
       "foldable-traversable": {
-        "path": "../gopurs/gopurs-foldable-traversable"
+        "git": "https://github.com/0x000000000000000000001/gopurs-foldable-traversable.git",
+        "ref": "7769b35ca8ea4319e211e12ce15d6968c500678c"
       },
       "functions": {
-        "path": "../gopurs/gopurs-functions"
+        "git": "https://github.com/0x000000000000000000001/gopurs-functions.git",
+        "ref": "e2c031eb43df58e8bb193c66eab0e6a6542c8ca6"
       },
       "integers": {
-        "path": "../gopurs/gopurs-integers"
+        "git": "https://github.com/0x000000000000000000001/gopurs-integers.git",
+        "ref": "08016bb3384512b1c203f8ea0a21b8c8d9c3fbbb"
       },
       "lazy": {
-        "path": "../gopurs/gopurs-lazy"
+        "git": "https://github.com/0x000000000000000000001/gopurs-lazy.git",
+        "ref": "94d9dd3abbf5b26fcac2e144fcb90baa82f6b794"
       },
       "numbers": {
-        "path": "../gopurs/gopurs-numbers"
+        "git": "https://github.com/0x000000000000000000001/gopurs-numbers.git",
+        "ref": "40d9f02a88d7b9ea9f02cfd02fd5cadcfa17c326"
       },
       "ordered-collections": {
-        "path": "../gopurs/gopurs-ordered-collections"
+        "git": "https://github.com/0x000000000000000000001/gopurs-ordered-collections.git",
+        "ref": "92aba6aa4a2cc4bb336549b9bc8555bdbf637426"
       },
       "partial": {
-        "path": "../gopurs/gopurs-partial"
+        "git": "https://github.com/0x000000000000000000001/gopurs-partial.git",
+        "ref": "4a305f1e37ed71863582272b27c9ed0ba514d706"
       },
       "prelude": {
-        "path": "../gopurs/gopurs-prelude"
+        "git": "https://github.com/0x000000000000000000001/gopurs-prelude.git",
+        "ref": "9fd353f32beb1b9ec59efca22dabe61e4baf4189"
       },
       "refs": {
-        "path": "../gopurs/gopurs-refs"
+        "git": "https://github.com/0x000000000000000000001/gopurs-refs.git",
+        "ref": "f4f5c5806e6c82a79d10d8ab5c1527c610642cb4"
       },
       "st": {
-        "path": "../gopurs/gopurs-st"
+        "git": "https://github.com/0x000000000000000000001/gopurs-st.git",
+        "ref": "bc4eea0d97b655550e8df42829f174b3b722c77a"
       },
       "strings": {
-        "path": "../gopurs/gopurs-strings"
+        "git": "https://github.com/0x000000000000000000001/gopurs-strings.git",
+        "ref": "efc93c628982b8aa97ed3c468297e4807871f105"
       },
       "unfoldable": {
-        "path": "../gopurs/gopurs-unfoldable"
+        "git": "https://github.com/0x000000000000000000001/gopurs-unfoldable.git",
+        "ref": "1fadd00231f459038c235a34a3bc0d691f764b8a"
       },
       "unsafe-coerce": {
-        "path": "../gopurs/gopurs-unsafe-coerce"
+        "git": "https://github.com/0x000000000000000000001/gopurs-unsafe-coerce.git",
+        "ref": "39977a5ae0d38078ced78103db5b03c30d9e8609"
       }
     }
   },
   "packages": {
     "arrays": {
-      "type": "local",
-      "path": "../gopurs/gopurs-arrays",
+      "type": "git",
+      "url": "https://github.com/0x000000000000000000001/gopurs-arrays.git",
+      "rev": "af7449525585efa2608bbf63214806aec22b41ba",
       "dependencies": [
         "bifunctors",
         "control",
@@ -797,8 +814,9 @@
       ]
     },
     "effect": {
-      "type": "local",
-      "path": "../gopurs/gopurs-effect",
+      "type": "git",
+      "url": "https://github.com/0x000000000000000000001/gopurs-effect.git",
+      "rev": "bdf88ffa1235112c712946663e18b6d19527dd98",
       "dependencies": [
         "prelude"
       ]
@@ -815,8 +833,9 @@
       ]
     },
     "enums": {
-      "type": "local",
-      "path": "../gopurs/gopurs-enums",
+      "type": "git",
+      "url": "https://github.com/0x000000000000000000001/gopurs-enums.git",
+      "rev": "7585a5f3e153840789b1dba5e4e0c03cb525a03d",
       "dependencies": [
         "control",
         "either",
@@ -839,8 +858,9 @@
       ]
     },
     "foldable-traversable": {
-      "type": "local",
-      "path": "../gopurs/gopurs-foldable-traversable",
+      "type": "git",
+      "url": "https://github.com/0x000000000000000000001/gopurs-foldable-traversable.git",
+      "rev": "7769b35ca8ea4319e211e12ce15d6968c500678c",
       "dependencies": [
         "bifunctors",
         "const",
@@ -856,8 +876,9 @@
       ]
     },
     "functions": {
-      "type": "local",
-      "path": "../gopurs/gopurs-functions",
+      "type": "git",
+      "url": "https://github.com/0x000000000000000000001/gopurs-functions.git",
+      "rev": "e2c031eb43df58e8bb193c66eab0e6a6542c8ca6",
       "dependencies": [
         "prelude"
       ]
@@ -911,8 +932,9 @@
       ]
     },
     "integers": {
-      "type": "local",
-      "path": "../gopurs/gopurs-integers",
+      "type": "git",
+      "url": "https://github.com/0x000000000000000000001/gopurs-integers.git",
+      "rev": "08016bb3384512b1c203f8ea0a21b8c8d9c3fbbb",
       "dependencies": [
         "maybe",
         "numbers",
@@ -929,8 +951,9 @@
       ]
     },
     "lazy": {
-      "type": "local",
-      "path": "../gopurs/gopurs-lazy",
+      "type": "git",
+      "url": "https://github.com/0x000000000000000000001/gopurs-lazy.git",
+      "rev": "94d9dd3abbf5b26fcac2e144fcb90baa82f6b794",
       "dependencies": [
         "control",
         "foldable-traversable",
@@ -990,16 +1013,18 @@
       ]
     },
     "numbers": {
-      "type": "local",
-      "path": "../gopurs/gopurs-numbers",
+      "type": "git",
+      "url": "https://github.com/0x000000000000000000001/gopurs-numbers.git",
+      "rev": "40d9f02a88d7b9ea9f02cfd02fd5cadcfa17c326",
       "dependencies": [
         "functions",
         "maybe"
       ]
     },
     "ordered-collections": {
-      "type": "local",
-      "path": "../gopurs/gopurs-ordered-collections",
+      "type": "git",
+      "url": "https://github.com/0x000000000000000000001/gopurs-ordered-collections.git",
+      "rev": "92aba6aa4a2cc4bb336549b9bc8555bdbf637426",
       "dependencies": [
         "arrays",
         "foldable-traversable",
@@ -1024,13 +1049,15 @@
       ]
     },
     "partial": {
-      "type": "local",
-      "path": "../gopurs/gopurs-partial",
+      "type": "git",
+      "url": "https://github.com/0x000000000000000000001/gopurs-partial.git",
+      "rev": "4a305f1e37ed71863582272b27c9ed0ba514d706",
       "dependencies": []
     },
     "prelude": {
-      "type": "local",
-      "path": "../gopurs/gopurs-prelude",
+      "type": "git",
+      "url": "https://github.com/0x000000000000000000001/gopurs-prelude.git",
+      "rev": "9fd353f32beb1b9ec59efca22dabe61e4baf4189",
       "dependencies": []
     },
     "profunctor": {
@@ -1049,8 +1076,9 @@
       ]
     },
     "refs": {
-      "type": "local",
-      "path": "../gopurs/gopurs-refs",
+      "type": "git",
+      "url": "https://github.com/0x000000000000000000001/gopurs-refs.git",
+      "rev": "f4f5c5806e6c82a79d10d8ab5c1527c610642cb4",
       "dependencies": [
         "effect",
         "prelude"
@@ -1065,8 +1093,9 @@
       ]
     },
     "st": {
-      "type": "local",
-      "path": "../gopurs/gopurs-st",
+      "type": "git",
+      "url": "https://github.com/0x000000000000000000001/gopurs-st.git",
+      "rev": "bc4eea0d97b655550e8df42829f174b3b722c77a",
       "dependencies": [
         "partial",
         "prelude",
@@ -1075,8 +1104,9 @@
       ]
     },
     "strings": {
-      "type": "local",
-      "path": "../gopurs/gopurs-strings",
+      "type": "git",
+      "url": "https://github.com/0x000000000000000000001/gopurs-strings.git",
+      "rev": "efc93c628982b8aa97ed3c468297e4807871f105",
       "dependencies": [
         "arrays",
         "control",
@@ -1128,8 +1158,9 @@
       "dependencies": []
     },
     "unfoldable": {
-      "type": "local",
-      "path": "../gopurs/gopurs-unfoldable",
+      "type": "git",
+      "url": "https://github.com/0x000000000000000000001/gopurs-unfoldable.git",
+      "rev": "1fadd00231f459038c235a34a3bc0d691f764b8a",
       "dependencies": [
         "foldable-traversable",
         "maybe",
@@ -1139,8 +1170,9 @@
       ]
     },
     "unsafe-coerce": {
-      "type": "local",
-      "path": "../gopurs/gopurs-unsafe-coerce",
+      "type": "git",
+      "url": "https://github.com/0x000000000000000000001/gopurs-unsafe-coerce.git",
+      "rev": "39977a5ae0d38078ced78103db5b03c30d9e8609",
       "dependencies": []
     }
   }

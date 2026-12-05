@@ -64,14 +64,75 @@ Single Go binary compiled via `gopurs`, compared to a more classic flow (i.e., `
   <img alt="Embedded cold codegen compilation ratio vs baseline purs + Node flow: purescm, gopurs, and purescript-backend-erl (lower is better)" src="docs/assets/bench-embedded-ratio-light.svg">
 </picture>
 
-| Backend | Codegen *(cold)* |
-| --- | :---: |
-| [**`gopurs`**](https://github.com/0x000000000000000000001/gopurs) *(Go)* | **~5–9×** |
-| [**`purescript-backend-erl`**](https://github.com/0x000000000000000000001/purescript-backend-erl) *(Erlang)* | **~3–5×** |
-| [**`purescm`**](https://github.com/0x000000000000000000001/purescm) *(Chez Scheme)* | **~5–6×** |
+| Backend | Codegen *(cold)* | Measured *(embedded vs `purs` + Node)* |
+| --- | :---: | --- |
+| [**`gopurs`**](https://github.com/0x000000000000000000001/gopurs) *(Go)* | **~5–9×** | `68.81 s` vs `346.83 s` *(51 projects)* |
+| [**`purescript-backend-erl`**](https://github.com/0x000000000000000000001/purescript-backend-erl) *(Erlang, POC)* | **~3–5×** | `2.44 s` vs `8.92 s` *(532 modules)* |
+| [**`purescm`**](https://github.com/0x000000000000000000001/purescm) *(Chez Scheme, POC)* | **~5–6×** | `1.03 s` vs `5.70 s` *(384 modules)* |
 
-<sub>Full numbers in [`altbak.pub`](https://github.com/0x000000000000000000001/altbak.pub#compilation-times).</sub>
+<sub>Full frontend & `gopurs` numbers in [`altbak.pub`](https://github.com/0x000000000000000000001/altbak.pub#compilation-times).</sub>
 
 ---
 
-WIP... more info soon.
+## Quick start (standalone CLI)
+
+Prerequisites: [`gopurs`](https://github.com/0x000000000000000000001/gopurs#quick-start), Go 1.27+, and [Spago](https://github.com/purescript/spago) (once, to fetch PureScript library dependencies).
+
+Build `bin/mu` from source (zero `purs`):
+
+```bash
+git clone https://github.com/0x000000000000000000001/mu.git && cd mu
+spago fetch
+make build
+```
+
+Emit serialized `corefn.json` (a typed superset of PureScript 0.15.x CoreFn — standard CoreFn parsers that ignore extra type annotations can consume it directly, while typed AOT backends get full `typeTable`, `dataDecls`, and `classDecls`):
+
+```bash
+# Direct invocation
+./bin/mu compile "src/**/*.purs" -o output
+
+# Drop-in `purs compile` compatibility mode (e.g. for Spago or existing backends)
+./bin/mu purs compile "src/**/*.purs" -o output
+```
+
+You can also symlink [`tools/mu-purs-shim`](tools/mu-purs-shim) as `purs` on your `PATH` to swap `mu` in front of existing toolchains.
+
+Run the test suite and the 2-stage self-hosting fixed-point check (`mu(mu) = mu`):
+
+```bash
+make test
+make bootstrap
+```
+
+---
+
+## Embedding in a PureScript backend
+
+Add `mu` to your `spago.yaml`:
+
+```yaml
+package:
+  dependencies:
+    - mu
+
+workspace:
+  extraPackages:
+    mu:
+      git: https://github.com/0x000000000000000000001/mu.git
+      ref: main # pin a commit SHA for reproducible builds
+```
+
+Key entry points in [`Mu.Api`](src/Mu/Api.purs):
+
+- **`compileSourcesInMemory`** — 100% pure PureScript multi-module compilation from `(path, source)` pairs (zero disk I/O, zero JSON, zero FFI).
+- **`compileFilesWithHost` / `compileFilesStreamingWithHost`** — incremental, DAG-parallel compilation using an injected [`MuHost`](src/Mu/Host.purs) capability record (implement just 9 OS primitives via `Mu.Host.mkMuHost`, or use [`Mu.Host.Default.defaultHost`](src/Mu/Host/Default.purs) for Go/JS hosts).
+- Leave `emitCoreFnJson: false` (the default in `defaultCompileOptions`) to keep the typed IR entirely in memory and stream each compiled DAG level straight into `purescript-backend-optimizer` and your backend codegen.
+
+See [`gopurs`](https://github.com/0x000000000000000000001/gopurs) for a complete reference embedding `mu` + PBO + codegen into a single native binary.
+
+---
+
+## License
+
+[MIT License](LICENSE)

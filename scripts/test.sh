@@ -3,7 +3,13 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MU_BIN="${MU_BIN:-$ROOT/bin/mu}"
-GOPURS_BIN="$ROOT/../gopurs/gopurs/bin/gopurs"
+if [[ -z "${GOPURS_BIN:-}" ]]; then
+  if [[ -x "$ROOT/../gopurs/gopurs/bin/gopurs" ]]; then
+    GOPURS_BIN="$ROOT/../gopurs/gopurs/bin/gopurs"
+  else
+    GOPURS_BIN="$(command -v gopurs 2>/dev/null || echo gopurs)"
+  fi
+fi
 TYPED_PURS="$HOME/.local/bin/purs"
 
 TMP="$(mktemp -d /tmp/mu-test-XXXXXX)"

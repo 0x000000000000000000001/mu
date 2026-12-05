@@ -4,7 +4,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MU_STAGE1="${MU_STAGE1:-$ROOT/bin/mu}"
 MU_STAGE2="${MU_STAGE2:-$ROOT/bin/mu-stage2}"
-GOPURS_BIN="$ROOT/../gopurs/gopurs/bin/gopurs"
+if [[ -z "${GOPURS_BIN:-}" ]]; then
+  if [[ -x "$ROOT/../gopurs/gopurs/bin/gopurs" ]]; then
+    GOPURS_BIN="$ROOT/../gopurs/gopurs/bin/gopurs"
+  else
+    GOPURS_BIN="$(command -v gopurs 2>/dev/null || echo gopurs)"
+  fi
+fi
 BOOTSTRAP_DIR="$ROOT/.bootstrap"
 BOOTSTRAP_MODE="${BOOTSTRAP_MODE:-dev}"
 
