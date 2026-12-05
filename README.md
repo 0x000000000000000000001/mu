@@ -14,7 +14,7 @@
 
 In type theory, μ denotes a fixed point. Writing a PureScript compiler in PureScript is our way of "tying the knot" (as we like to say in the Haskell community).
 
-μ also stands for *micro*, which fits the nature of the compiler: a microcompiler that doesn't generate JavaScript (or any other language), only the IR that backends need to do so.
+μ also stands for *micro*, which fits the nature of the compiler: a microcompiler that doesn't generate JavaScript (or any other language), only the IR that backends need to do so. 
 
 The repo is an answer to this question:
 
@@ -32,9 +32,21 @@ In doing so, `mu` picks up the torch of an attempt first undertaken (and aborted
 
 ## Performance
 
-Because `mu` is written in PureScript, any PureScript backend can **import it directly in-process** (dropping `purs`, `spago`, Node.js, and `corefn.json` disk I/O) and compile the whole toolchain (`mu` + PBO + backend) into a **single multi-core native binary** (e.g. with [`gopurs`](https://github.com/0x000000000000000000001/gopurs)).
+Because `mu` is written in PureScript, any PureScript backend can **import it directly in-process** (dropping `purs`, `spago`, Node.js, and `corefn.json` disk I/O) and compile the whole toolchain (`mu` + PBO + backend) into a **single multi-core native binary** (e.g. with [`gopurs`](https://github.com/0x000000000000000000001/gopurs)). Lower is better in the charts below.
 
 ### Frontend (`PureScript → IR`)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-frontend-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/bench-frontend-light.svg">
+  <img alt="Frontend compilation time: mu vs iris TAST fork vs purs TAST fork vs purs official (lower is better)" src="docs/assets/bench-frontend-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-frontend-ratio-purs-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/bench-frontend-ratio-purs-light.svg">
+  <img alt="Frontend compilation ratio vs purs official: mu vs iris TAST fork vs purs TAST fork vs purs official (lower is better)" src="docs/assets/bench-frontend-ratio-purs-light.svg">
+</picture>
 
 | Scenario | Speedup vs `purs` | Example ([`b8x`](https://github.com/0x000000000000000000001/b8x.pub/tree/main), 2,711 modules) |
 | --- | :---: | --- |
@@ -44,7 +56,13 @@ Because `mu` is written in PureScript, any PureScript backend can **import it di
 
 ### Embedded in PureScript backends *(single Go binary via `gopurs`)*
 
-Single Go binary compiled via `gopurs`, compared to a more classic flow (i.e., `purs` -> `purescript-backend-optimizer` -> ...). 
+Single Go binary compiled via `gopurs`, compared to a more classic flow (i.e., `purs` -> `purescript-backend-optimizer` -> ...).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-embedded-ratio-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/bench-embedded-ratio-light.svg">
+  <img alt="Embedded cold codegen compilation ratio vs classic purs + Node flow: purescm, gopurs, and purescript-backend-erl (lower is better)" src="docs/assets/bench-embedded-ratio-light.svg">
+</picture>
 
 | Backend | Codegen *(cold)* |
 | --- | :---: |
