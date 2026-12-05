@@ -30,7 +30,7 @@ In doing so, `mu` picks up the torch of an attempt first undertaken (and aborted
 
 ## Performance
 
-Because `mu` is written in PureScript, any PureScript backend can **import it directly in-process** — dropping `purs`, `spago`, Node.js, and `corefn.json` disk I/O — and compile the whole toolchain (`mu` + PBO + backend) into a **single multi-core native binary** (e.g. with [`gopurs`](https://github.com/0x000000000000000000001/gopurs)).
+Because `mu` is written in PureScript, any PureScript backend can **import it directly in-process** (dropping `purs`, `spago`, Node.js, and `corefn.json` disk I/O) and compile the whole toolchain (`mu` + PBO + backend) into a **single multi-core native binary** (e.g. with [`gopurs`](https://github.com/0x000000000000000000001/gopurs)).
 
 ### Frontend (`PureScript → IR`)
 
@@ -42,11 +42,11 @@ Because `mu` is written in PureScript, any PureScript backend can **import it di
 
 ### Embedded in PureScript backends *(single Go binary via `gopurs`)*
 
-| Backend | Codegen *(cold)* | Incl. target compiler | Highlight |
-| --- | :---: | :---: | --- |
-| [**`gopurs`**](https://github.com/0x000000000000000000001/gopurs) *(Go)* | **~5–9×** *(vs JS host)* | **~1.7×** Rel / **~5×** `--dev` *(vs `purs → JS`)* | Matches Rust [`googoo`](https://github.com/i-am-the-slime/iris-go-backend) |
-| [**`purescript-backend-erl`**](https://github.com/0x000000000000000000001/purescript-backend-erl) *(Erlang)* | **~3–5×** *(vs `purs` + Node)* | **~1.5–2×** *(+ `erlc`)* | **~5–7×** vs `purs` + `purerl` |
-| [**`purescm`**](https://github.com/0x000000000000000000001/purescm) *(Chez Scheme)* | **~5–6×** *(vs `purs` + Node)* | **~2.2×** *(+ Chez `-O3`)* | `b8x` in `32.6 s` *(Node OOMs at 16 GB)* |
+| Backend | Codegen *(cold)* |
+| --- | :---: |
+| [**`gopurs`**](https://github.com/0x000000000000000000001/gopurs) *(Go)* | **~5–9×** *(vs JS host)* |
+| [**`purescript-backend-erl`**](https://github.com/0x000000000000000000001/purescript-backend-erl) *(Erlang)* | **~3–5×** *(vs `purs` + Node)* |
+| [**`purescm`**](https://github.com/0x000000000000000000001/purescm) *(Chez Scheme)* | **~5–6×** *(vs `purs` + Node)* |
 
 <sub>Apple M4 Pro (macOS arm64, Go 1.27, Node 24, `purs 0.15.15`, Erlang/OTP 29, Chez Scheme 10.4.1; medians). Full numbers in [`altbak.pub`](https://github.com/0x000000000000000000001/altbak.pub#compilation-times).</sub>
 
