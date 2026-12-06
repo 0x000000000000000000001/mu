@@ -871,13 +871,13 @@ synthesizeOrdFromOrd1 depth span classMap givens instances forbidNames appTy fCo
     fAppACfTy = tyToCoreFnWith cache2.newtypes emptySubst Map.empty (TApp fCon [ TRigid "a" ])
     orderingCfTy = CFAdt [ "Data", "Ordering", "Ordering" ] []
     cmpFnTy = CFFunc [ appCfTy, appCfTy ] orderingCfTy
-    eqThunkTy = CFFunc [ CFUnit ] (CFAdt [ "Data", "Eq", "Eq" ] [ appCfTy ])
+    eqThunkTy = CFFunc [ CFRecord (CFRow [] Nothing) ] (CFAdt [ "Data", "Eq", "Eq" ] [ appCfTy ])
     ordDictRecTy = CFRecord (CFRow [ Tuple "compare" cmpFnTy, Tuple "Eq0" eqThunkTy ] Nothing)
     ordHeadCfTy = CFAdt [ "Data", "Ord", "Ord" ] [ appCfTy ]
     ordDictCtorBaseTy =
       CFForAll [ "a" ]
         (CFFunc
-          [ CFRecord (CFRow [ Tuple "compare" (CFFunc [ CFTypeVar "a", CFTypeVar "a" ] orderingCfTy), Tuple "Eq0" (CFFunc [ CFUnit ] (CFAdt [ "Data", "Eq", "Eq" ] [ CFTypeVar "a" ])) ] Nothing) ]
+          [ CFRecord (CFRow [ Tuple "compare" (CFFunc [ CFTypeVar "a", CFTypeVar "a" ] orderingCfTy), Tuple "Eq0" (CFFunc [ CFRecord (CFRow [] Nothing) ] (CFAdt [ "Data", "Eq", "Eq" ] [ CFTypeVar "a" ])) ] Nothing) ]
           (CFAdt [ "Data", "Ord", "Ord" ] [ CFTypeVar "a" ])
         )
     cmp1BaseTy =
@@ -999,7 +999,7 @@ synthesizeRecordOrd depth span classMap givens instances forbidNames recTy field
     ordCfTy = CFAdt [ "Data", "Ordering", "Ordering" ] []
     cmpFnTy = CFFunc [ recCfTy, recCfTy ] ordCfTy
     eqHeadCfTy = CFAdt [ "Data", "Eq", "Eq" ] [ recCfTy ]
-    eqThunkTy = CFFunc [ CFUnit ] eqHeadCfTy
+    eqThunkTy = CFFunc [ CFRecord (CFRow [] Nothing) ] eqHeadCfTy
     ordDictRecTy = CFRecord (CFRow [ Tuple "compare" cmpFnTy, Tuple "Eq0" eqThunkTy ] Nothing)
     ordHeadCfTy = CFAdt [ "Data", "Ord", "Ord" ] [ recCfTy ]
     ordDictCtorBaseTy =
@@ -1008,7 +1008,7 @@ synthesizeRecordOrd depth span classMap givens instances forbidNames recTy field
           [ CFRecord
               (CFRow
                 [ Tuple "compare" (CFFunc [ CFTypeVar "a", CFTypeVar "a" ] ordCfTy)
-                , Tuple "Eq0" (CFFunc [ CFUnit ] (CFAdt [ "Data", "Eq", "Eq" ] [ CFTypeVar "a" ]))
+                , Tuple "Eq0" (CFFunc [ CFRecord (CFRow [] Nothing) ] (CFAdt [ "Data", "Eq", "Eq" ] [ CFTypeVar "a" ]))
                 ]
                 Nothing
               )

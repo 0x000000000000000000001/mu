@@ -2293,7 +2293,7 @@ lowerClassDecl ntByLast tctx decl = do
             sname = case Array.last sc.classFqn of
               Just s -> s <> show idx
               Nothing -> "Super" <> show idx
-            sTy = CFFunc [ CFUnit ] (CFAdt sc.classFqn (map (tyToCoreFnWith ntByLast emptySubst Map.empty) sc.args))
+            sTy = CFFunc [ CFRecord (CFRow [] Nothing) ] (CFAdt sc.classFqn (map (tyToCoreFnWith ntByLast emptySubst Map.empty) sc.args))
           in
             Tuple sname sTy
         )
@@ -2488,7 +2488,7 @@ checkInstanceDecl ctx localInstNames { raw, info, cls } cache0 = do
             Nothing -> "Super"
           fieldName = superShort <> show idx
           superDictCfTy = CFAdt instSuper.classFqn (map (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty) instSuper.args)
-          thunkTy = CFFunc [ CFUnit ] superDictCfTy
+          thunkTy = CFFunc [ CFRecord (CFRow [] Nothing) ] superDictCfTy
         Tuple superExpr c' <- solveConstraintCached raw.span emptySubst Map.empty ctx.allClassesByFqn givens ctx.instances localInstNames instSuper c
         let thunk = Abs (typedAnn raw.span thunkTy Nothing) "$__unused" superExpr
         Right (Tuple (Tuple fieldName thunk) c')
@@ -2508,7 +2508,7 @@ checkInstanceDecl ctx localInstNames { raw, info, cls } cache0 = do
               sname = case Array.last sc.classFqn of
                 Just s -> s <> show idx
                 Nothing -> "Super" <> show idx
-              sTy = CFFunc [ CFUnit ] (CFAdt instSuper.classFqn (map (tyToCoreFnMemoWithSize (Just ctx.sizeMemo) Nothing ctx.newtypesCF emptySubst Map.empty) instSuper.args))
+              sTy = CFFunc [ CFRecord (CFRow [] Nothing) ] (CFAdt instSuper.classFqn (map (tyToCoreFnMemoWithSize (Just ctx.sizeMemo) Nothing ctx.newtypesCF emptySubst Map.empty) instSuper.args))
             in
               Tuple sname sTy
           )
@@ -2526,7 +2526,7 @@ checkInstanceDecl ctx localInstNames { raw, info, cls } cache0 = do
                   sname = case Array.last sc.classFqn of
                     Just s -> s <> show idx
                     Nothing -> "Super" <> show idx
-                  sTy = CFFunc [ CFUnit ] (CFAdt sc.classFqn (map (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty) sc.args))
+                  sTy = CFFunc [ CFRecord (CFRow [] Nothing) ] (CFAdt sc.classFqn (map (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty) sc.args))
                 in
                   Tuple sname sTy
               )
