@@ -20,14 +20,14 @@ If you maintain a PureScript backend, you can migrate progressively in two steps
 Classic pipeline:
   purs (Haskell) → post-inference IR (serialized files) → PBO (PureScript) → optimized IR (in-process) → [your backend] (PureScript)
 
-Step 1 — Drop-in swap (zero backend changes):
+Step 1 (drop-in swap, zero backend changes):
   mu (PureScript) → post-inference IR (serialized files) → PBO (PureScript) → optimized IR (in-process) → [your backend] (PureScript)
 
-Step 2 — Short-circuit in-process (best performance, zero JSON I/O):
+Step 2 (short-circuit in-process, best performance, zero JSON I/O):
   [your backend] (PureScript, importing mu and PBO directly)
 ```
 
-For backends not written in PureScript, `mu` also works standalone as a direct drop-in frontend — standard CoreFn parsers that ignore extra type annotations can consume its serialized `corefn.json` directly:
+For backends not written in PureScript, `mu` also works standalone as a direct drop-in frontend. Standard CoreFn parsers that ignore extra type annotations can consume its serialized `corefn.json` directly:
 
 ```text
 Non-PureScript backend:
