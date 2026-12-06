@@ -12,7 +12,9 @@
 
 ## Performance
 
-Because `mu` is written in PureScript, any PureScript backend can **import it directly in-process** (dropping `purs`, `spago`, Node.js, and `corefn.json` disk I/O) and compile the whole toolchain (`mu` + PBO + backend) into a **single multi-core native binary** (e.g. with [`gopurs`](https://github.com/0x000000000000000000001/gopurs)). Lower is better in the charts below.
+Because `mu` is written in PureScript, any PureScript backend can **import it directly in-process** and drop `purs`, `spago`, Node.js, and `corefn.json` disk I/O.
+
+The whole toolchain (`mu` + PBO + backend) compiles into a **single multi-core native binary** (e.g. with [`gopurs`](https://github.com/0x000000000000000000001/gopurs)). Lower is better in the charts below.
 
 ### Frontend (`PureScript → IR`)
 
@@ -36,7 +38,7 @@ Because `mu` is written in PureScript, any PureScript backend can **import it di
 
 ### Embedded in PureScript backends *(single Go binary via `gopurs`)*
 
-Single Go binary compiled via `gopurs`, compared to a more classic flow (i.e., `purs` -> `purescript-backend-optimizer` -> ...).
+Single Go binary compiled via `gopurs`, compared to a classic pipeline (`purs` → `purescript-backend-optimizer` → codegen).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-embedded-ratio-dark.svg">
@@ -71,7 +73,7 @@ Step 2 (short-circuit in-process, best performance, zero JSON I/O):
   [your backend] (PureScript, importing mu and PBO directly)
 ```
 
-For backends not written in PureScript, `mu` also works standalone as a direct drop-in frontend. Standard CoreFn parsers that ignore extra type annotations can consume its serialized `corefn.json` directly:
+For backends not written in PureScript, `mu` also works as a **standalone drop-in frontend**. Standard CoreFn parsers that ignore extra type annotations can consume its serialized `corefn.json` directly:
 
 ```text
 Non-PureScript backend:
@@ -82,49 +84,57 @@ Non-PureScript backend:
 
 ## Why `mu`?
 
-In type theory, μ denotes a fixed point. Writing a PureScript compiler in PureScript is our way of "tying the knot" (as we like to say in the Haskell community).
+In type theory, **μ** denotes a **fixed point**. Writing a PureScript compiler in PureScript is our way of "tying the knot" (as we like to say in the Haskell community).
 
-μ also stands for *micro*, which fits the nature of the compiler: a microcompiler that doesn't generate JavaScript (or any other language), only the IR that backends need to do so. 
+**μ** also stands for ***micro***: a microcompiler that doesn't generate JavaScript (or any other language), only the **typed IR** that backends need.
 
-The repo is an answer to this question:
+This repo is an answer to a simple question:
 
-"Can a self-hosted PureScript frontend written in PureScript (compiled via `gopurs`, for example) offer the same developer experience as a Rust frontend like [Iris](https://github.com/purefunctor/purescript-iris), while taking on the fixed-point challenge of compiling itself?"
+> "Can a self-hosted PureScript frontend written in PureScript (compiled via `gopurs`, for example) offer the same developer experience as a Rust frontend like [Iris](https://github.com/purefunctor/purescript-iris), while taking on the fixed-point challenge of compiling itself?"
 
-Why asking this question?
+Why ask this question?
 
-Because the guiding philosophy is to keep software as close as possible to **pure mathematical concepts**, decoupled from hardware contingencies (memory management, diverse/specialized/future compute architectures/chips, low-level machine details...), and let deterministic compilers handle the translation to specific targets. 
+Because the guiding philosophy is to keep software as close as possible to **pure mathematical concepts**, decoupled from hardware contingencies (memory management, diverse or specialized compute architectures, low-level machine details), and let **deterministic compilers** handle the translation to specific targets.
 
-So… the higher the share of PureScript in your codebase, the better. This engine will make that easier for compiler backends.
+So the **higher the share of PureScript** in your codebase, the better. `mu` makes that practical for compiler backends too.
 
-In doing so, `mu` picks up the torch of an attempt first undertaken (and aborted) with [`purescript-in-purescript`](https://github.com/purescript/purescript-in-purescript), by [Gary Burgess](https://github.com/garyb) & [Phil Freeman](https://github.com/paf31) more than a decade ago. It has been revisited in several variations since (often split into separate pieces).
+In doing so, `mu` picks up the torch of an attempt first undertaken (and aborted) with [`purescript-in-purescript`](https://github.com/purescript/purescript-in-purescript) by [Gary Burgess](https://github.com/garyb) & [Phil Freeman](https://github.com/paf31) more than a decade ago. It has been revisited in several variations since (often split into separate pieces).
 
 ---
 
 ## What it unlocks
 
-Breaking the language barrier between a Haskell frontend (`purs`) and PureScript-written optimizers and backends unlocks capabilities that were previously impractical or impossible:
+Breaking the language barrier between a Haskell frontend (`purs`) and PureScript-written optimizers and backends unlocks capabilities that were previously impractical or impossible.
 
-- **Zero JSON roundtrip on the hot path**: access the typed IR directly in memory with no required `corefn.json` serialization/deserialization overhead and no schema drift between Haskell and PureScript.
-- **Zero forced migration for existing backends**: `corefn.json` output remains fully supported for non-PureScript or JSON-based backends (`purescript-backend-erl`, `purescm`, etc.) that want to migrate step by step, while PureScript-written backends (`purescript-backend-es`, `purescript-backend-erl`, `purust`, etc.) can simply import `mu` as a Spago package to go in-memory (and compile themselves into a single native binary via `gopurs`).
-- **Composable backends as regular libraries**: because the frontend, optimizer, and backends all live in PureScript and share the same in-memory typed IR, one backend can import another as an ordinary library/import instead of gluing separate processes together through files (for example, [`gopurs`](https://github.com/0x000000000000000000001/gopurs) importing [`purwgsl`](https://github.com/0x000000000000000000001/purwgsl) to efficiently compile GPU calls directly into WGSL compute shaders).
-- **Cross-stage DAG pipelining**: as soon as a DAG level finishes typechecking in `mu`, PBO and backend codegen can start processing it immediately in the same process instead of waiting for a full frontend barrier and disk flush.
+### Faster pipelines
+
+- **Zero JSON roundtrip on the hot path**: access the typed IR directly in memory, with no `corefn.json` serialization overhead and no schema drift between Haskell and PureScript.
+- **Cross-stage DAG pipelining**: as soon as a DAG level finishes typechecking in `mu`, PBO and backend codegen start processing it immediately in the same process, with no full-frontend barrier or disk flush.
 - **Unified incremental cache & early cutoff**: share one incremental build graph and interface-based early cutoff across frontend, optimizer, and backend instead of maintaining separate cache layers.
-- **Single self-hosted static binary & effortless end-user DX (zero GHC, zero Node.js, zero `purs`)**: a backend compiles itself end-to-end (`mu` + PBO + codegen) into one standalone native binary, with no Haskell toolchain and no permanent `purs` fork to maintain or rebase (upstream `purs` can still be used untouched for IDE/LSP). For users of your backend, that also brings a single-binary installation and day-to-day workflow (see [`gopurs#quick-start`](https://github.com/0x000000000000000000001/gopurs#quick-start) as a concrete example).
-- **A virtuous dogfooding loop**: since `mu` and PBO are PureScript compiled by the backend (e.g. `gopurs`), every codegen optimization directly speeds up the compiler itself, and every compiler bottleneck becomes a concrete benchmark. And because `mu` is backend-agnostic, any other backend (e.g. `purust`) can replace `gopurs` and use `mu` the exact same way.
+
+### Composable, multi-backend architecture
+
+- **Progressive migration, zero breakage**: `corefn.json` output remains fully supported for non-PureScript or JSON-based backends (`purescript-backend-erl`, `purescm`, etc.), while PureScript backends (`purescript-backend-es`, `purust`, etc.) can import `mu` as a Spago package to go in-memory and compile into a single native binary via `gopurs`.
+- **Backends as regular libraries**: because the frontend, optimizer, and backends share the same in-memory PureScript typed IR, one backend can import another directly instead of gluing separate processes through files (for example, [`gopurs`](https://github.com/0x000000000000000000001/gopurs) importing [`purwgsl`](https://github.com/0x000000000000000000001/purwgsl) to compile GPU calls straight into WGSL compute shaders).
+- **Backend-agnostic core (`MuHost`)**: `mu`'s core stays pure PureScript and isolates OS and parallelism primitives behind the small [`MuHost`](src/Mu/Host.purs) capability record. Any PureScript backend can plug in its own host adapter and dogfood itself end-to-end on its own target runtime.
+
+### Self-hosted DX & dogfooding
+
+- **Single static binary (zero GHC, zero Node.js, zero `purs`)**: compile `mu` + PBO + codegen into one standalone native binary, with no Haskell toolchain and no permanent `purs` fork to maintain (keep upstream `purs` untouched for IDE/LSP; see [`gopurs#quick-start`](https://github.com/0x000000000000000000001/gopurs#quick-start)).
+- **Virtuous dogfooding loop**: since `mu` and PBO are compiled by the backend (e.g. `gopurs` or `purust`), every codegen optimization directly speeds up the compiler itself, and every bottleneck becomes a concrete benchmark.
 - **One language for the whole stack**: frontend, optimizer, and backends are all PureScript, so any PureScript developer can hack across the entire compiler pipeline, embed `mu` as a library, or target other runtimes.
-- **End-to-end dogfooding for every backend**: `mu`'s core stays pure PureScript and isolates OS and parallelism primitives behind the small [`MuHost`](src/Mu/Host.purs) capability record rather than accumulating backend-specific FFI files inside `mu`. Any PureScript backend can plug in its own host adapter on its side and dogfood itself end-to-end (frontend, optimizer, and backend) on its own target runtime.
 
 ---
 
 ## Quick start
 
-Follow the two-step migration path below: test `mu` as a drop-in replacement for `purs` first, then embed it in-process for maximum compilation speed and single-binary distribution.
+Follow the two-step migration path below: test `mu` as a **drop-in replacement** for `purs` first, then **embed it in-process** for maximum compilation speed and single-binary distribution.
 
 ### Step 1: Drop-in replacement via standalone CLI (or non-PureScript backends)
 
-Prerequisites: [`gopurs`](https://github.com/0x000000000000000000001/gopurs#quick-start), Go 1.27+, and [Spago](https://github.com/purescript/spago) (once, to fetch PureScript library dependencies).
+**Prerequisites:** [`gopurs`](https://github.com/0x000000000000000000001/gopurs#quick-start), Go 1.27+, and [Spago](https://github.com/purescript/spago) (once, to fetch PureScript library dependencies).
 
-Build `bin/mu` from source (zero `purs`):
+Build `bin/mu` from source (**zero `purs`**):
 
 ```bash
 git clone https://github.com/0x000000000000000000001/mu.git && cd mu
@@ -132,13 +142,13 @@ spago fetch
 make build
 ```
 
-Emit serialized `corefn.json`, a typed superset of PureScript 0.15.x CoreFn (standard CoreFn parsers that ignore extra type annotations can consume it directly, while typed AOT backends get full `typeTable`, `dataDecls`, and `classDecls`):
+Emit serialized `corefn.json` (a typed superset of PureScript 0.15.x CoreFn). Standard CoreFn parsers that ignore extra type annotations can consume it directly, while typed AOT backends get full `typeTable`, `dataDecls`, and `classDecls`:
 
 ```bash
 ./bin/mu compile "src/**/*.purs" -o output
 ```
 
-For existing CoreFn-based toolchains that invoke `purs` directly (`purs --version` and `purs compile ... -g corefn`), symlink [`tools/mu-purs-shim`](tools/mu-purs-shim) as `purs` on your `PATH` to swap `purs` for `mu` with zero changes to your backend (note: `mu` only emits `corefn.json`, not JavaScript):
+For existing toolchains that invoke `purs` directly (`purs --version` and `purs compile ... -g corefn`), symlink [`tools/mu-purs-shim`](tools/mu-purs-shim) as `purs` on your `PATH` to swap `purs` for `mu` with **zero changes to your backend** (`mu` only emits `corefn.json`, not JavaScript):
 
 ```bash
 ln -sf "$(pwd)/tools/mu-purs-shim" /path/on/your/PATH/purs
@@ -164,17 +174,17 @@ workspace:
 
 Key entry points in [`Mu.Api`](src/Mu/Api.purs):
 
-- **`compileSourcesInMemory`**: 100% pure PureScript multi-module compilation from `(path, source)` pairs (zero disk I/O, zero JSON, zero FFI).
-- **`compileFilesWithHost` / `compileFilesStreamingWithHost`**: incremental, DAG-parallel compilation using an injected [`MuHost`](src/Mu/Host.purs) capability record (implement just 9 OS primitives via `Mu.Host.mkMuHost`, or use [`Mu.Host.Default.defaultHost`](src/Mu/Host/Default.purs) for Go/JS hosts).
-- Leave `emitCoreFnJson: false` (the default in `defaultCompileOptions`) to keep the typed IR entirely in memory and stream each compiled DAG level straight into `purescript-backend-optimizer` and your backend codegen.
+- **`compileSourcesInMemory`**: 100% pure PureScript multi-module compilation from `(path, source)` pairs (**zero disk I/O, zero JSON, zero FFI**).
+- **`compileFilesWithHost` / `compileFilesStreamingWithHost`**: incremental, DAG-parallel compilation using an injected [`MuHost`](src/Mu/Host.purs) capability record (implement **9 OS primitives** via `Mu.Host.mkMuHost`, or use [`Mu.Host.Default.defaultHost`](src/Mu/Host/Default.purs) for Go/JS hosts).
+- **`emitCoreFnJson: false`** (the default in `defaultCompileOptions`): keeps the typed IR entirely in memory and streams each compiled DAG level straight into `purescript-backend-optimizer` and your backend codegen.
 
-See [`gopurs`](https://github.com/0x000000000000000000001/gopurs) for a complete reference embedding `mu` + PBO + codegen into a single native binary (with zero-friction installation as shown in [`gopurs#quick-start`](https://github.com/0x000000000000000000001/gopurs#quick-start)).
+See [`gopurs`](https://github.com/0x000000000000000000001/gopurs) for a complete reference embedding `mu` + PBO + codegen into a single native binary (see [`gopurs#quick-start`](https://github.com/0x000000000000000000001/gopurs#quick-start) for the end-user install flow).
 
 ---
 
 ## Status and test coverage
 
-`mu` is currently in **public beta**, targeting PureScript 0.15.x frontend compatibility for IR/CoreFn generation (it does not emit JavaScript; keep upstream `purs` or `iris` untouched for IDE/LSP).
+`mu` is currently in **public beta**, targeting PureScript 0.15.x frontend compatibility for IR/CoreFn generation. It does not emit JavaScript; keep upstream `purs` or `iris` untouched for IDE/LSP.
 
 Run the core test suite and the 2-stage self-hosting fixed-point verification (`mu(mu) = mu`):
 
@@ -185,9 +195,9 @@ make bootstrap
 
 What is verified today:
 
-- **Self-hosting fixed point (`make bootstrap`)**: `mu` compiles all 55 of its own PureScript modules (27 compiler modules + 28 bootstrap stdlib modules) across two native stages with **0 bytes diff** across all emitted `corefn.json` files.
-- **Core regression suite (`make test`)**: 35 end-to-end and contract checks covering multi-module compilation, oracle parity against typed `purs`, negative typechecking and exhaustivity/pattern guards, TAST v1/v2/v3 JSON schema & early cutoff, pure zero-FFI `Mu.Api` isolation, and structured `--json-errors` / `--censor-codes` / `--strict` diagnostics.
-- **Real-world ecosystem validation**: compiles large multi-thousand-module workspaces (including [`b8x`](https://github.com/0x000000000000000000001/b8x.pub/tree/main), 2,711 modules, and 51 `gopurs` library projects), powers 6 autonomous PureScript backends (`gopurs`, `javapurs`, `phpurs`, `purust`, `sharpurs`, `purwgsl`), and has been validated in embedded POCs on `purescript-backend-erl` and `purescm`.
+- **Self-hosting fixed point (`make bootstrap`)**: `mu` compiles all **55** of its own PureScript modules (27 compiler + 28 bootstrap stdlib) across two native stages with **0 bytes diff** across all emitted `corefn.json` files.
+- **Core regression suite (`make test`)**: **35** end-to-end and contract checks covering multi-module compilation, oracle parity against typed `purs`, negative typechecking and exhaustivity/pattern guards, TAST v1/v2/v3 JSON schema & early cutoff, pure zero-FFI `Mu.Api` isolation, and structured `--json-errors` / `--censor-codes` / `--strict` diagnostics.
+- **Real-world ecosystem validation**: compiles multi-thousand-module workspaces (including [`b8x`](https://github.com/0x000000000000000000001/b8x.pub/tree/main) with **2,711 modules** and **51** `gopurs` library projects), powers **6 autonomous PureScript backends** (`gopurs`, `javapurs`, `phpurs`, `purust`, `sharpurs`, `purwgsl`), and has been validated in embedded POCs on `purescript-backend-erl` and `purescm`.
 
 ---
 
