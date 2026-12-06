@@ -319,13 +319,15 @@ collectSurfaceRefs surf =
     DoExpr _ e -> goExpr u e
 
   goExpr u = case _ of
-    ExprInt _ _ -> u
-    ExprNumber _ _ -> u
+    ExprInt _ n ->
+      if n < 0 then useVal Nothing "negate" (u { hasImplicitPrelude = true }) else u
+    ExprNumber _ x ->
+      if x < 0.0 then useVal Nothing "negate" (u { hasImplicitPrelude = true }) else u
     ExprString _ _ -> u
     ExprChar _ _ -> u
     ExprBool _ _ -> u
     ExprWildcard _ -> u
-    ExprNegate _ e -> goExpr (u { hasImplicitPrelude = true }) e
+    ExprNegate _ e -> goExpr (useVal Nothing "negate" (u { hasImplicitPrelude = true })) e
     ExprArray _ xs -> foldl goExpr u xs
     ExprRecord _ kvs -> foldl (\a (Tuple _ e) -> goExpr a e) u kvs
     ExprRecordUpdate _ e kvs -> foldl (\a (Tuple _ v) -> goExpr a v) (goExpr u e) kvs
@@ -352,15 +354,28 @@ collectSurfaceRefs surf =
         u1 = case mMod of
           Nothing -> u { hasImplicitPrelude = true }
           Just m -> u { qualMods = setInsert (modKeyFast m) u.qualMods }
+        goInit a = case _ of
+          DoBind _ b e -> goExpr (goBinder (useVal mMod "bind" a) b) e
+          DoLet _ bs -> foldl goLet a bs
+          DoExpr _ e -> goExpr (useVal mMod "discard" a) e
       in
-        foldl goDoStmt u1 stmts
+        case Array.unsnoc stmts of
+          Nothing -> u1
+          Just { init, last } -> goDoStmt (foldl goInit u1 init) last
     ExprAdo _ mMod stmts body ->
       let
         u1 = case mMod of
           Nothing -> u { hasImplicitPrelude = true }
           Just m -> u { qualMods = setInsert (modKeyFast m) u.qualMods }
+        nBinds = Array.length (Array.filter (\s -> case s of
+          DoLet _ _ -> false
+          _ -> true) stmts)
+        u2 =
+          if nBinds == 0 then useVal mMod "pure" u1
+          else if nBinds == 1 then useVal mMod "map" u1
+          else useVal mMod "apply" (useVal mMod "map" u1)
       in
-        goExpr (foldl goDoStmt u1 stmts) body
+        goExpr (foldl goDoStmt u2 stmts) body
     ExprIf _ c t f -> goExpr (goExpr (goExpr u c) t) f
     ExprCase _ scs brs -> foldl goBranch (foldl goExpr u scs) brs
     ExprTyped _ e ty -> goTy (goExpr u e) ty

@@ -4222,7 +4222,7 @@ zonkExpr zctx = go
   zAnn a = typedAnn a.span (tyConv a.ty) a.meta
 
   isPgFailIdent :: String -> Boolean
-  isPgFailIdent name = SCU.take 8 name == "$pgfail_"
+  isPgFailIdent name = SCU.take 8 name == "$pgfail_" || SCU.take 8 name == "$pgnext_"
 
   go expr cache = case expr of
     TVar ann q@(Qualified Nothing name) | isPgFailIdent name ->

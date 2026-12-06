@@ -374,6 +374,9 @@ checkExpr ctx hasPartial acc = case _ of
 isPgFailName :: String -> Boolean
 isPgFailName n = SCU.take 8 n == "$pgfail_"
 
+isSyntheticFallthroughName :: String -> Boolean
+isSyntheticFallthroughName n = SCU.take 8 n == "$pgfail_" || SCU.take 8 n == "$pgnext_"
+
 isPgFailCall :: Maybe String -> Expr -> Boolean
 isPgFailCall mTarget = case _ of
   App _ fn _ -> isPgFailVar mTarget fn
@@ -382,7 +385,7 @@ isPgFailCall mTarget = case _ of
   isPgFailVar mt = case _ of
     Var _ (Qualified Nothing name) -> case mt of
       Just t -> name == t
-      Nothing -> isPgFailName name
+      Nothing -> isSyntheticFallthroughName name
     TypeApp _ e _ -> isPgFailVar mt e
     _ -> false
 

@@ -1716,7 +1716,7 @@ desugarParsedCase sp scs branches =
       { span: br.span
       , binders: br.binders
       , guards: []
-      , body: Just (lowerGuards br.span br.guards Nothing)
+      , body: Just (lowerGuards 0 br.span br.guards Nothing)
       }
     else
       { span: br.span
@@ -1744,7 +1744,7 @@ desugarParsedCase sp scs branches =
           in
             if Array.null tailBrs then
               let
-                brBody = lowerGuards complexBr.span complexBr.guards Nothing
+                brBody = lowerGuards 0 complexBr.span complexBr.guards Nothing
                 brSimple = { span: complexBr.span, binders: complexBr.binders, guards: [], body: Just brBody }
               in
                 ExprCase sp scVars (Array.snoc prefixSimple brSimple)
@@ -1754,7 +1754,7 @@ desugarParsedCase sp scs branches =
                 failBody = lowerBranches (failIdx + 1) scVars tailBrs
                 failBind = LetVal { span: sp, name: failName, params: [ PatWildcard sp ], sig: Nothing, value: failBody }
                 failCall = ExprApp sp (ExprVar sp Nothing failName) (ExprInt sp 0)
-                brBody = lowerGuards complexBr.span complexBr.guards (Just failCall)
+                brBody = lowerGuards 0 complexBr.span complexBr.guards (Just failCall)
                 brSimple = { span: complexBr.span, binders: complexBr.binders, guards: [], body: Just brBody }
                 fallthroughBr =
                   { span: sp
@@ -1771,18 +1771,22 @@ desugarParsedCase sp scs branches =
       if branchNeedsSplit b then Tuple acc xs
       else splitAtComplex tail (Array.snoc acc b)
 
-  lowerGuards :: SourceSpan -> Array ParsedGuard -> Maybe SurfaceExpr -> SurfaceExpr
-  lowerGuards brSp gs mFail = case Array.uncons gs of
+  lowerGuards :: Int -> SourceSpan -> Array ParsedGuard -> Maybe SurfaceExpr -> SurfaceExpr
+  lowerGuards guardIdx brSp gs mFail = case Array.uncons gs of
     Nothing -> case mFail of
       Just f -> f
       Nothing -> ExprCase brSp [ ExprBool brSp true ] []
     Just { head: g, tail: restGs } ->
-      let
-        nextFail =
-          if Array.null restGs then mFail
-          else Just (lowerGuards brSp restGs mFail)
-      in
-        lowerConds brSp g.conds g.body nextFail
+      if Array.null restGs then
+        lowerConds brSp g.conds g.body mFail
+      else
+        let
+          nextName = "$pgnext_" <> show guardIdx
+          nextBody = lowerGuards (guardIdx + 1) brSp restGs mFail
+          nextBind = LetVal { span: brSp, name: nextName, params: [ PatWildcard brSp ], sig: Nothing, value: nextBody }
+          nextCall = ExprApp brSp (ExprVar brSp Nothing nextName) (ExprInt brSp 0)
+        in
+          ExprLet brSp [ nextBind ] (lowerConds brSp g.conds g.body (Just nextCall))
 
   lowerConds :: SourceSpan -> Array ParsedGuardCond -> SurfaceExpr -> Maybe SurfaceExpr -> SurfaceExpr
   lowerConds brSp conds body mFail = case Array.uncons conds of
