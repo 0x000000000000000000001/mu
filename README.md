@@ -10,32 +10,6 @@
 
 ---
 
-## How it fits into a backend pipeline
-
-`mu` produces the **post-inference typed IR** (a typed superset of PureScript 0.15.x `corefn.json`), while [`purescript-backend-optimizer`](https://github.com/aristanetworks/purescript-backend-optimizer) (PBO) turns it into the **optimized IR** consumed by codegen.
-
-If you maintain a PureScript backend, you can migrate progressively in two steps:
-
-```text
-Classic pipeline:
-  purs (Haskell) → post-inference IR (serialized files) → PBO (PureScript) → optimized IR (in-process) → [your backend] (PureScript)
-
-Step 1 (drop-in swap, zero backend changes):
-  mu (PureScript) → post-inference IR (serialized files) → PBO (PureScript) → optimized IR (in-process) → [your backend] (PureScript)
-
-Step 2 (short-circuit in-process, best performance, zero JSON I/O):
-  [your backend] (PureScript, importing mu and PBO directly)
-```
-
-For backends not written in PureScript, `mu` also works standalone as a direct drop-in frontend. Standard CoreFn parsers that ignore extra type annotations can consume its serialized `corefn.json` directly:
-
-```text
-Non-PureScript backend:
-  mu (PureScript) → post-inference IR (serialized files) → [your backend] (your language)
-```
-
----
-
 ## Performance
 
 Because `mu` is written in PureScript, any PureScript backend can **import it directly in-process** (dropping `purs`, `spago`, Node.js, and `corefn.json` disk I/O) and compile the whole toolchain (`mu` + PBO + backend) into a **single multi-core native binary** (e.g. with [`gopurs`](https://github.com/0x000000000000000000001/gopurs)). Lower is better in the charts below.
@@ -77,6 +51,32 @@ Single Go binary compiled via `gopurs`, compared to a more classic flow (i.e., `
 | [**`purescm`**](https://github.com/0x000000000000000000001/purescm) *(Chez Scheme, POC)* | **~5–6×** | `1.03 s` vs `5.70 s` *(384 modules)* |
 
 <sub>Full frontend & `gopurs` numbers in [`altbak.pub`](https://github.com/0x000000000000000000001/altbak.pub#compilation-times).</sub>
+
+---
+
+## How it fits into a backend pipeline
+
+`mu` produces the **post-inference typed IR** (a typed superset of PureScript 0.15.x `corefn.json`), while [`purescript-backend-optimizer`](https://github.com/aristanetworks/purescript-backend-optimizer) (PBO) turns it into the **optimized IR** consumed by codegen.
+
+If you maintain a PureScript backend, you can migrate progressively in two steps:
+
+```text
+Classic pipeline:
+  purs (Haskell) → post-inference IR (serialized files) → PBO (PureScript) → optimized IR (in-process) → [your backend] (PureScript)
+
+Step 1 (drop-in swap, zero backend changes):
+  mu (PureScript) → post-inference IR (serialized files) → PBO (PureScript) → optimized IR (in-process) → [your backend] (PureScript)
+
+Step 2 (short-circuit in-process, best performance, zero JSON I/O):
+  [your backend] (PureScript, importing mu and PBO directly)
+```
+
+For backends not written in PureScript, `mu` also works standalone as a direct drop-in frontend. Standard CoreFn parsers that ignore extra type annotations can consume its serialized `corefn.json` directly:
+
+```text
+Non-PureScript backend:
+  mu (PureScript) → post-inference IR (serialized files) → [your backend] (your language)
+```
 
 ---
 
