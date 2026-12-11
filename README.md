@@ -19,15 +19,15 @@ The whole toolchain (`mu` + PBO + backend) compiles into a **single multi-core n
 ### Frontend (`PureScript → IR`)
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-frontend-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/bench-frontend-light.svg">
-  <img alt="Frontend compilation time: mu vs iris TAST fork vs purs TAST fork vs purs official (lower is better)" src="docs/assets/bench-frontend-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-frontend-dark.svg?v=e01b3f4e">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/bench-frontend-light.svg?v=8f147237">
+  <img alt="Frontend compilation time: mu vs iris TAST fork vs purs TAST fork vs purs official (lower is better)" src="docs/assets/bench-frontend-light.svg?v=8f147237">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-frontend-ratio-purs-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/bench-frontend-ratio-purs-light.svg">
-  <img alt="Frontend compilation ratio vs purs official: mu vs iris TAST fork vs purs TAST fork vs purs official (lower is better)" src="docs/assets/bench-frontend-ratio-purs-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-frontend-ratio-purs-dark.svg?v=de5974ac">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/bench-frontend-ratio-purs-light.svg?v=c39d62c7">
+  <img alt="Frontend compilation ratio vs purs official: mu vs iris TAST fork vs purs TAST fork vs purs official (lower is better)" src="docs/assets/bench-frontend-ratio-purs-light.svg?v=c39d62c7">
 </picture>
 
 | Scenario | Speedup vs `purs` | Example ([`b8x`](https://github.com/0x000000000000000000001/b8x.pub/tree/main), 2,711 modules) |
@@ -41,9 +41,9 @@ The whole toolchain (`mu` + PBO + backend) compiles into a **single multi-core n
 Single Go binary compiled via `gopurs`, compared to a classic pipeline (`purs` → `purescript-backend-optimizer` → codegen).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-embedded-ratio-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/bench-embedded-ratio-light.svg">
-  <img alt="Embedded cold codegen compilation ratio vs baseline purs + Node flow: purescm, gopurs, and purescript-backend-erl (lower is better)" src="docs/assets/bench-embedded-ratio-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-embedded-ratio-dark.svg?v=b9d9be50">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/bench-embedded-ratio-light.svg?v=8d9e441c">
+  <img alt="Embedded cold codegen compilation ratio vs baseline purs + Node flow: purescm, gopurs, and purescript-backend-erl (lower is better)" src="docs/assets/bench-embedded-ratio-light.svg?v=8d9e441c">
 </picture>
 
 | Backend | Codegen *(cold)* | Measured *(embedded vs `purs` + Node)* |
