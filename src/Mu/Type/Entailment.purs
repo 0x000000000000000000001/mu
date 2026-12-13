@@ -1580,7 +1580,7 @@ improvePrimConstraint span w st = case w.classFqn of
                 || applySubst st'.subst uArg /= uArg
           Right (Tuple changed st')
         Tuple _ (Tuple (TRow fs2 Nothing) (TRow fsU mTl)) -> do
-          Tuple removed st1 <- subtractAndUnifyFields span fs2 fsU st
+          Tuple removed st1 <- subtractAndUnifyFieldsRight span fs2 fsU st
           st' <- unify span lArg (TRow removed mTl) st1
           let
             changed =
@@ -1744,6 +1744,27 @@ subtractAndUnifyFields span toRemove fields st0 =
     (Right (Tuple fields st0))
     toRemove
 
+-- | Subtract right-hand union fields from `fields` matching from the right,
+-- | preserving PureScript's left-biased duplicate-label order (`u = l <> r`).
+subtractAndUnifyFieldsRight
+  :: SourceSpan
+  -> Array (Tuple String Ty)
+  -> Array (Tuple String Ty)
+  -> UnifyState
+  -> Either String (Tuple (Array (Tuple String Ty)) UnifyState)
+subtractAndUnifyFieldsRight span toRemove fields st0 =
+  foldl
+    (\acc (Tuple k v) -> case acc of
+      Left err -> Left err
+      Right (Tuple rem st) -> case extractFieldLast k rem of
+        Just r -> do
+          st' <- unify span v r.val st
+          Right (Tuple r.rest st')
+        Nothing -> Right (Tuple rem st)
+    )
+    (Right (Tuple fields st0))
+    (Array.reverse toRemove)
+
 sortFieldsByName :: Array (Tuple String Ty) -> Array (Tuple String Ty)
 sortFieldsByName xs =
   let len = Array.length xs
@@ -1799,6 +1820,16 @@ extractField target fs = go fs []
     Just { head: pair@(Tuple k v), tail } ->
       if k == target then Just { val: v, rest: prefix <> tail }
       else go tail (Array.snoc prefix pair)
+
+extractFieldLast :: String -> Array (Tuple String Ty) -> Maybe { val :: Ty, rest :: Array (Tuple String Ty) }
+extractFieldLast target fs = go (Array.length fs - 1)
+  where
+  go i
+    | i < 0 = Nothing
+    | otherwise = case Array.index fs i of
+        Just (Tuple k v) | k == target ->
+          Just { val: v, rest: Array.slice 0 i fs <> Array.slice (i + 1) (Array.length fs) fs }
+        _ -> go (i - 1)
 
 improveFromGivens
   :: SourceSpan
