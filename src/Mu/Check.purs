@@ -343,6 +343,24 @@ checkModuleCore skipSourceUsage perf depIfaces globalEnv modulePath surf = do
         )
         rawLocalSyns0
         typeFixityDeclsRaw
+    localClassStubs =
+      foldl
+        (\m c ->
+          Map.insert c.name
+            { fqn: Array.snoc surf.name c.name
+            , modName: surf.name
+            , name: c.name
+            , dictCtorName: c.name <> "$Dict"
+            , typeVars: c.vars
+            , fundeps: lowerFunDeps c.vars c.fundeps
+            , superclasses: []
+            , methods: []
+            }
+            m
+        )
+        Map.empty
+        classDeclsRaw
+    classesWithStubs = Map.union localClassStubs imported.classes
     baseSynCtx =
       { modName: surf.name
       , types: typesMap
@@ -350,7 +368,7 @@ checkModuleCore skipSourceUsage perf depIfaces globalEnv modulePath surf = do
       , syns: imported.syns
       , qSyns: imported.qSyns
       , rawLocalSyns
-      , classes: imported.classes
+      , classes: classesWithStubs
       , qClasses: imported.qClasses
       }
 
@@ -388,7 +406,7 @@ checkModuleCore skipSourceUsage perf depIfaces globalEnv modulePath surf = do
       , syns: synsMap
       , qSyns: imported.qSyns
       , rawLocalSyns: Map.empty
-      , classes: imported.classes
+      , classes: classesWithStubs
       , qClasses: imported.qClasses
       }
 
@@ -444,27 +462,7 @@ checkModuleCore skipSourceUsage perf depIfaces globalEnv modulePath surf = do
     ctorsMap = Map.union localCtorMap imported.ctors
 
   -- Lower class declarations (two-step so local superclasses can reference local classes)
-  let
-    localClassStubs =
-      foldl
-        (\m c ->
-          Map.insert c.name
-            { fqn: Array.snoc surf.name c.name
-            , modName: surf.name
-            , name: c.name
-            , dictCtorName: c.name <> "$Dict"
-            , typeVars: c.vars
-            , fundeps: lowerFunDeps c.vars c.fundeps
-            , superclasses: []
-            , methods: []
-            }
-            m
-        )
-        Map.empty
-        classDeclsRaw
-    typeCtxWithStubs = typeCtx { classes = Map.union localClassStubs imported.classes }
-
-  classResults <- traverseEither (lowerClassDecl allNewtypesCF typeCtxWithStubs) classDeclsRaw
+  classResults <- traverseEither (lowerClassDecl allNewtypesCF typeCtx) classDeclsRaw
   let
     coreClassDecls :: Array ClassDecl
     coreClassDecls = map (\r -> r.classDecl) classResults

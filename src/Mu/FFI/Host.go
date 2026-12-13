@@ -1296,6 +1296,17 @@ func TtInternForAll[T comparable](tb *TypeTableBuf, v T, vars []string, bodyId i
 	return ttInternScratch(tb, v)
 }
 
+func TtInternTypeLam[T comparable](tb *TypeTableBuf, v T, vars []string, bodyId int64) int64 {
+	b := tb.scratch[:0]
+	b = append(b, `{"type":"TypeLam","vars":`...)
+	b = appendJsonStrArrBytes(b, vars)
+	b = append(b, `,"body":`...)
+	b = strconv.AppendInt(b, bodyId, 10)
+	b = append(b, '}')
+	tb.scratch = b
+	return ttInternScratch(tb, v)
+}
+
 func TtFormatConstraint(fqn []string, args []int64) string {
 	b := make([]byte, 0, 64)
 	b = append(b, `{"fqn":`...)

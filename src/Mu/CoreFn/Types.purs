@@ -23,6 +23,8 @@ module Mu.CoreFn.Types
   , emptyAnn
   , typedAnn
   , NewtypeCFInfo
+  , cfAvoidCapture
+  , cfAnyFreeIn
   , unwrapCoreFnType
   , unwrapNewtypesInModule
   , unwrapNewtypesInModuleWith
@@ -36,6 +38,8 @@ import Data.Foldable (foldl)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
+import Data.Set (Set)
+import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Mu.Pure (PtrMemo, ptrMemoApply, purePtrMemo)
 
@@ -75,6 +79,7 @@ data CoreFnType
   | CFRow (Array (Tuple String CoreFnType)) (Maybe CoreFnType)
   | CFRecord CoreFnType
   | CFForAll (Array String) CoreFnType
+  | CFTypeLam (Array String) CoreFnType
   | CFConstrainedType (Array (Tuple (Array String) (Array CoreFnType))) CoreFnType
 
 derive instance Eq CoreFnType
@@ -218,6 +223,85 @@ type NewtypeCFInfo =
   , body :: CoreFnType
   }
 
+cfAnyFreeIn :: Array String -> CoreFnType -> Boolean
+cfAnyFreeIn targets
+  | Array.null targets = \_ -> false
+  | otherwise = go
+  where
+  go = case _ of
+    CFTypeVar v -> Array.elem v targets
+    CFArray t -> go t
+    CFAdt _ args -> Array.any go args
+    CFTypeApp c args -> go c || Array.any go args
+    CFFunc args ret -> Array.any go args || go ret
+    CFRecord r -> go r
+    CFRow fs mTail ->
+      Array.any (\(Tuple _ v) -> go v) fs || case mTail of
+        Nothing -> false
+        Just t -> go t
+    CFForAll vs b ->
+      let rem = Array.filter (\v -> not (Array.elem v vs)) targets
+      in not (Array.null rem) && cfAnyFreeIn rem b
+    CFTypeLam vs b ->
+      let rem = Array.filter (\v -> not (Array.elem v vs)) targets
+      in not (Array.null rem) && cfAnyFreeIn rem b
+    CFConstrainedType cs b ->
+      Array.any (\(Tuple _ as) -> Array.any go as) cs || go b
+    _ -> false
+
+cfAllVars :: CoreFnType -> Set String
+cfAllVars = go Set.empty
+  where
+  go acc = case _ of
+    CFTypeVar v -> Set.insert v acc
+    CFArray t -> go acc t
+    CFAdt _ args -> foldl go acc args
+    CFTypeApp c args -> foldl go (go acc c) args
+    CFFunc args ret -> go (foldl go acc args) ret
+    CFRecord r -> go acc r
+    CFRow fs mTail ->
+      let acc1 = foldl (\s (Tuple _ v) -> go s v) acc fs
+      in case mTail of
+        Nothing -> acc1
+        Just t -> go acc1 t
+    CFForAll vs b -> go (foldl (\s v -> Set.insert v s) acc vs) b
+    CFTypeLam vs b -> go (foldl (\s v -> Set.insert v s) acc vs) b
+    CFConstrainedType cs b ->
+      go (foldl (\s (Tuple _ as) -> foldl go s as) acc cs) b
+    _ -> acc
+
+-- | Alpha-rename any binder in `vars` that appears free in `argVals` so
+-- | substituting `sub` into `body` under `vars` never captures free variables.
+cfAvoidCapture
+  :: Array String
+  -> Array CoreFnType
+  -> CoreFnType
+  -> Map String CoreFnType
+  -> { vars :: Array String, sub :: Map String CoreFnType }
+cfAvoidCapture vars argVals body sub
+  | Array.null vars || Array.null argVals = { vars, sub }
+  | not (Array.any (cfAnyFreeIn vars) argVals) = { vars, sub }
+  | otherwise =
+      let
+        used0 = foldl (\s t -> Set.union s (cfAllVars t)) (Set.union (Set.fromFoldable vars) (cfAllVars body)) argVals
+        step st v =
+          if Array.any (cfAnyFreeIn [ v ]) argVals then
+            let fresh = freshVar st.used v 0
+            in
+              { vars: Array.snoc st.vars fresh
+              , sub: Map.insert v (CFTypeVar fresh) st.sub
+              , used: Set.insert fresh st.used
+              }
+          else
+            st { vars = Array.snoc st.vars v }
+        res = foldl step { vars: [], sub, used: used0 } vars
+      in
+        { vars: res.vars, sub: res.sub }
+  where
+  freshVar used base idx =
+    let cand = base <> "$lam" <> show idx
+    in if Set.member cand used then freshVar used base (idx + 1) else cand
+
 -- | Unwrap newtypes inside a single `CoreFnType` using a pre-indexed `ntByLast` map.
 -- | Used to pre-expand newtype bodies once when registering them in `GlobalEnv`.
 unwrapCoreFnType :: Map String (Array NewtypeCFInfo) -> Array (Array String) -> CoreFnType -> CoreFnType
@@ -256,6 +340,7 @@ unwrapCoreFnType ntByLast initVisited ty =
             Just t -> typeSize' t
             Nothing -> 0
     CFForAll _ b -> 1 + typeSize' b
+    CFTypeLam _ b -> 1 + typeSize' b
     CFConstrainedType cs b ->
       1 + foldl (\acc (Tuple _ as) -> acc + foldl (\s a -> s + typeSize' a) 0 as) 0 cs + typeSize' b
     _ -> 1
@@ -287,6 +372,13 @@ unwrapCoreFnType ntByLast initVisited ty =
       CFForAll vs b ->
         let sub' = foldl (\acc v -> Map.delete v acc) sub vs
         in CFForAll vs (substRaw' sub' b)
+      CFTypeLam vs b ->
+        let sub' = foldl (\acc v -> Map.delete v acc) sub vs
+        in
+          if Map.size sub' == 0 then CFTypeLam vs b
+          else
+            let avoided = cfAvoidCapture vs (Array.fromFoldable (Map.values sub')) b sub'
+            in CFTypeLam avoided.vars (substRaw' avoided.sub b)
       CFConstrainedType cs b ->
         CFConstrainedType (map (\(Tuple q as) -> Tuple q (map goSub as)) cs) (goSub b)
       other -> other
@@ -299,25 +391,59 @@ unwrapCoreFnType ntByLast initVisited ty =
         CFAdt fqn (map (go visited) rawArgs)
       else case lookupNt fqn of
         Just nt ->
-          let visited' = Array.cons { fqn, argSize: sz } visited
+          let
+            visited' = Array.cons { fqn, argSize: sz } visited
+            nVars = Array.length nt.typeVars
+            nArgs = Array.length rawArgs
           in
-            if Array.null rawArgs then go visited' nt.body
+            if nArgs == 0 then
+              if nVars == 0 then go visited' nt.body
+              else CFTypeLam nt.typeVars (go visited' nt.body)
+            else if nVars == 0 then
+              go visited' (CFTypeApp nt.body rawArgs)
+            else if nArgs < nVars then
+              let
+                boundVars = Array.take nArgs nt.typeVars
+                remVars = Array.drop nArgs nt.typeVars
+                sub0 = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip boundVars rawArgs)
+                avoided = cfAvoidCapture remVars rawArgs nt.body sub0
+                substituted = substRaw' avoided.sub nt.body
+              in
+                CFTypeLam avoided.vars (go visited' substituted)
             else
               let
-                nVars = Array.length nt.typeVars
+                sub = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip nt.typeVars (Array.take nVars rawArgs))
+                remArgs = Array.drop nVars rawArgs
+                substituted = substRaw' sub nt.body
+                combined = if Array.null remArgs then substituted else CFTypeApp substituted remArgs
               in
-                if nVars == 0 then
-                  go visited' (CFTypeApp nt.body rawArgs)
-                else
-                  let
-                    sub = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip nt.typeVars (Array.take nVars rawArgs))
-                    remArgs = Array.drop nVars rawArgs
-                    substituted = substRaw' sub nt.body
-                    combined = if Array.null remArgs then substituted else CFTypeApp substituted remArgs
-                  in
-                    go visited' combined
+                go visited' combined
         Nothing ->
           CFAdt fqn (map (go visited) rawArgs)
+
+  applyLam' :: Array { fqn :: Array String, argSize :: Int } -> Array String -> CoreFnType -> Array CoreFnType -> CoreFnType
+  applyLam' visited vars body extra =
+    let
+      nVars = Array.length vars
+      nArgs = Array.length extra
+    in
+      if nArgs == 0 then CFTypeLam vars body
+      else if nArgs < nVars then
+        let
+          boundVars = Array.take nArgs vars
+          remVars = Array.drop nArgs vars
+          sub0 = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip boundVars extra)
+          avoided = cfAvoidCapture remVars extra body sub0
+        in
+          CFTypeLam avoided.vars (go visited (substRaw' avoided.sub body))
+      else
+        let
+          sub = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip vars (Array.take nVars extra))
+          remArgs = Array.drop nVars extra
+          substituted = substRaw' sub body
+          combined = if Array.null remArgs then substituted else CFTypeApp substituted remArgs
+        in
+          go visited combined
 
   flattenCFApp' :: CoreFnType -> Array CoreFnType -> Tuple CoreFnType (Array CoreFnType)
   flattenCFApp' c extra = case c of
@@ -351,6 +477,7 @@ unwrapCoreFnType ntByLast initVisited ty =
                 [ r ] -> CFRecord (go visited r)
                 xs -> CFAdt [ "Prim", "Record" ] (map (go visited) xs)
             CFAdt fqn' prev -> expand visited fqn' (prev <> allArgs)
+            CFTypeLam vars body -> applyLam' visited vars body (map (go visited) allArgs)
             CFTypeApp h2 prev -> CFTypeApp h2 (prev <> map (go visited) allArgs)
             _ -> CFTypeApp h' (map (go visited) allArgs)
     CFFunc args ret -> mkCFFunc' (map (go visited) args) (go visited ret)
@@ -361,6 +488,7 @@ unwrapCoreFnType ntByLast initVisited ty =
         Just (CFRow more deep) -> CFRow (fs' <> more) deep
         other -> CFRow fs' other
     CFForAll vs b -> CFForAll vs (go visited b)
+    CFTypeLam vs b -> CFTypeLam vs (go visited b)
     CFConstrainedType cs b ->
       CFConstrainedType (map (\(Tuple q as) -> Tuple q (map (go visited) as)) cs) (go visited b)
     other -> other
@@ -443,6 +571,7 @@ unwrapNewtypesInModuleWith mkMemo ntByLast mod =
         Just (CFRow more deep) -> CFRow (fs' <> more) deep
         other -> CFRow fs' other
     CFForAll vs b -> CFForAll vs (uTy b)
+    CFTypeLam vs b -> CFTypeLam vs (uTy b)
     CFConstrainedType cs b ->
       CFConstrainedType (map (\(Tuple q as) -> Tuple q (map uTy as)) cs) (uTy b)
     other -> other
@@ -521,6 +650,7 @@ unwrapNewtypesInModuleWith mkMemo ntByLast mod =
             Just t -> typeSize t
             Nothing -> 0
     CFForAll _ b -> 1 + typeSize b
+    CFTypeLam _ b -> 1 + typeSize b
     CFConstrainedType cs b ->
       1 + foldl (\acc (Tuple _ as) -> acc + foldl (\s a -> s + typeSize a) 0 as) 0 cs + typeSize b
     _ -> 1
@@ -582,6 +712,26 @@ unwrapNewtypesInModuleWith mkMemo ntByLast mod =
               _ -> CFAdt fqn (map (finalizeNtArg visited) allArgs)
           else
             expandAdt visited fqn allArgs
+      CFTypeLam vars body ->
+        let
+          nVars = Array.length vars
+          nExtra = Array.length extra
+        in
+          if nExtra < nVars then
+            let
+              boundVars = Array.take nExtra vars
+              remVars = Array.drop nExtra vars
+              sub0 = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip boundVars extra)
+              avoided = cfAvoidCapture remVars extra body sub0
+            in
+              CFTypeLam avoided.vars (substBody visited avoided.sub body)
+          else
+            let
+              sub = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip vars (Array.take nVars extra))
+              remExtra = Array.drop nVars extra
+              unwrapped = substBody visited sub body
+            in
+              applyExtraCF visited unwrapped remExtra
       CFTypeApp h args -> CFTypeApp h (args <> map (finalizeNtArg visited) extra)
       other -> CFTypeApp other (map (finalizeNtArg visited) extra)
 
@@ -591,21 +741,31 @@ unwrapNewtypesInModuleWith mkMemo ntByLast mod =
       CFAdt fqn (map (finalizeNtArg visited) args')
     else case lookupNt fqn of
       Just nt ->
-        let visited' = Array.cons { fqn, args: args' } visited
+        let
+          visited' = Array.cons { fqn, args: args' } visited
+          nVars = Array.length nt.typeVars
+          nArgs = Array.length args'
         in
-          if Array.null args' then nt.body
-          else
-            let nVars = Array.length nt.typeVars
+          if nArgs == 0 then
+            if nVars == 0 then nt.body
+            else CFTypeLam nt.typeVars nt.body
+          else if nVars == 0 then
+            applyExtraCF visited' nt.body args'
+          else if nArgs < nVars then
+            let
+              boundVars = Array.take nArgs nt.typeVars
+              remVars = Array.drop nArgs nt.typeVars
+              sub0 = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip boundVars args')
+              avoided = cfAvoidCapture remVars args' nt.body sub0
             in
-              if nVars == 0 then
-                applyExtraCF visited' nt.body args'
-              else
-                let
-                  sub = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip nt.typeVars (Array.take nVars args'))
-                  remArgs = Array.drop nVars args'
-                  unwrapped = substBody visited' sub nt.body
-                in
-                  applyExtraCF visited' unwrapped remArgs
+              CFTypeLam avoided.vars (substBody visited' avoided.sub nt.body)
+          else
+            let
+              sub = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip nt.typeVars (Array.take nVars args'))
+              remArgs = Array.drop nVars args'
+              unwrapped = substBody visited' sub nt.body
+            in
+              applyExtraCF visited' unwrapped remArgs
       Nothing ->
         CFAdt fqn (map (finalizeNtArg visited) args')
 
@@ -639,6 +799,13 @@ unwrapNewtypesInModuleWith mkMemo ntByLast mod =
       CFForAll vs b ->
         let sub' = foldl (\acc v -> Map.delete v acc) sub vs
         in CFForAll vs (substBody visited sub' b)
+      CFTypeLam vs b ->
+        let sub' = foldl (\acc v -> Map.delete v acc) sub vs
+        in
+          if Map.size sub' == 0 then CFTypeLam vs b
+          else
+            let avoided = cfAvoidCapture vs (Array.fromFoldable (Map.values sub')) b sub'
+            in CFTypeLam avoided.vars (substBody visited avoided.sub b)
       CFConstrainedType cs b ->
         CFConstrainedType (map (\(Tuple q as) -> Tuple q (map goSub as)) cs) (goSub b)
       other -> other

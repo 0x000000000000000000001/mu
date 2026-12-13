@@ -132,6 +132,9 @@ internTypeState tb0 ty = case ty of
   CFForAll vars body ->
     let Tuple bid tb1 = internTypeState tb0 body
     in ttInsertJson tb1 ("{\"type\":\"ForAll\",\"vars\":" <> jsonStrArrWith tb1.perf vars <> ",\"body\":" <> show bid <> "}")
+  CFTypeLam vars body ->
+    let Tuple bid tb1 = internTypeState tb0 body
+    in ttInsertJson tb1 ("{\"type\":\"TypeLam\",\"vars\":" <> jsonStrArrWith tb1.perf vars <> ",\"body\":" <> show bid <> "}")
   CFConstrainedType constraints body ->
     let
       cRes =
@@ -313,6 +316,8 @@ lookupTypeId tl = go
       lookupJson ("{\"type\":\"Record\",\"row\":" <> show (go row) <> "}")
     CFForAll vars body ->
       lookupJson ("{\"type\":\"ForAll\",\"vars\":" <> jsonStrArrWith perf vars <> ",\"body\":" <> show (go body) <> "}")
+    CFTypeLam vars body ->
+      lookupJson ("{\"type\":\"TypeLam\",\"vars\":" <> jsonStrArrWith perf vars <> ",\"body\":" <> show (go body) <> "}")
     CFConstrainedType constraints body ->
       let
         cs = map (\(Tuple fqn as) -> "{\"fqn\":" <> jsonStrArrWith perf fqn <> ",\"args\":" <> jsonIntArrWith perf (map go as) <> "}") constraints

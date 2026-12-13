@@ -761,5 +761,78 @@ else
   ko "M8.3 structured type error check failed: $type_json"
 fi
 
+echo "=== 8. Local class synonyms & CFTypeLam higher-kinded types ==="
+mkdir -p "$TMP/local-class-syn/src"
+cat << 'EOF' > "$TMP/local-class-syn/src/Main.purs"
+module Main where
+
+class Scale p where
+  scale :: forall a. Int -> p a a -> p a a
+
+type Transform s t a b = forall p. Scale p => p a b -> p s t
+
+newtype Wrap a b = Wrap (a -> b)
+
+instance scaleWrap :: Scale Wrap where
+  scale _ w = w
+
+applyWrap :: forall a b. Wrap a b -> a -> b
+applyWrap (Wrap f) = f
+
+idTransform :: forall a. Transform a a a a
+idTransform p = p
+
+newtype TagBox a b = TagBox (a -> b)
+
+runBox :: forall a b. TagBox a b -> a -> b
+runBox (TagBox f) = f
+
+result :: Int
+result = applyWrap (idTransform (Wrap (\x -> x))) 42
+EOF
+if "$MU_BIN" compile "$TMP/local-class-syn/src/Main.purs" -o "$TMP/local-class-syn/out" >/dev/null 2>&1; then
+  ok "local class constraining same-module type synonym compiles cleanly"
+else
+  ko "local class constraining same-module type synonym failed to compile"
+fi
+
+if python3 - "$TMP/local-class-syn/out/Main/corefn.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["moduleName"] == ["Main"]
+tt = doc["typeTable"]
+decls = {d["identifier"]: d for d in doc["decls"] if d.get("bindType") == "NonRec"}
+assert "idTransform" in decls
+def collect(tid, seen):
+    if tid is None or tid in seen or not isinstance(tid, int):
+        return []
+    seen.add(tid)
+    node = tt[tid]
+    out = [node]
+    for k in ("body", "ret", "row", "tail", "constructor", "elem"):
+        if isinstance(node.get(k), int):
+            out.extend(collect(node[k], seen))
+    for k in ("args",):
+        for a in node.get(k, []) or []:
+            if isinstance(a, int):
+                out.extend(collect(a, seen))
+    for c in node.get("constraints", []) or []:
+        for a in c.get("args", []) or []:
+            if isinstance(a, int):
+                out.extend(collect(a, seen))
+    for f in node.get("fields", []) or []:
+        if isinstance(f.get("type"), int):
+            out.extend(collect(f["type"], seen))
+    return out
+nodes = collect(decls["idTransform"]["annotation"]["type"], set())
+text = json.dumps(nodes)
+assert "Scale" in text, f"expected local class Scale in idTransform type, got {text}"
+PY
+then
+  ok "local class synonym preserves class constraint in corefn.json"
+else
+  ko "local class synonym corefn.json check failed"
+fi
+
 echo "=== Summary: $pass passed, $fail failed ==="
 [[ "$fail" -eq 0 ]]

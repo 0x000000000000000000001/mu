@@ -240,6 +240,9 @@ export const ttInternRow = (tb) => (v) => (labels) => (typeIds) => (tailId) => {
 export const ttInternForAll = (tb) => (v) => (vars) => (bodyId) =>
   ttIntern(tb)(v)('{"type":"ForAll","vars":' + JSON.stringify(vars) + ',"body":' + String(bodyId) + "}");
 
+export const ttInternTypeLam = (tb) => (v) => (vars) => (bodyId) =>
+  ttIntern(tb)(v)('{"type":"TypeLam","vars":' + JSON.stringify(vars) + ',"body":' + String(bodyId) + "}");
+
 export const ttFormatConstraint = (fqn) => (args) =>
   '{"fqn":' + JSON.stringify(fqn) + ',"args":[' + args.join(",") + "]}";
 

@@ -42,7 +42,7 @@ import Data.Maybe (Maybe(..))
 import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
-import Mu.CoreFn.Types (CoreFnType(..), NewtypeCFInfo)
+import Mu.CoreFn.Types (CoreFnType(..), NewtypeCFInfo, cfAvoidCapture)
 import Mu.Pure (PtrMemo, emptyBuf, finishBuf, ptrMemoApply, pushBuf)
 
 -- | Internal inference type representation.
@@ -774,6 +774,7 @@ cfTypeSizeMemo mSizeMemo = go
           Just t -> go t
           Nothing -> 0)
     CFForAll _ b -> clampSize (1 + go b)
+    CFTypeLam _ b -> clampSize (1 + go b)
     CFConstrainedType cs b -> clampSize (1 + goConstraints cs + go b)
     _ -> 1
 
@@ -916,6 +917,26 @@ tyToCoreFnMemoWithSize mSizeMemo mMemo ntByLast subst metaNames = go
               _ -> CFAdt fqn (map (finalizeNtArg visited) allArgs)
           else
             expandCF visited fqn allArgs
+      CFTypeLam vars body ->
+        let
+          nVars = Array.length vars
+          nExtra = Array.length extra
+        in
+          if nExtra < nVars then
+            let
+              boundVars = Array.take nExtra vars
+              remVars = Array.drop nExtra vars
+              sub0 = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip boundVars extra)
+              avoided = cfAvoidCapture remVars extra body sub0
+            in
+              CFTypeLam avoided.vars (substCF visited avoided.sub body)
+          else
+            let
+              sub = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip vars (Array.take nVars extra))
+              remExtra = Array.drop nVars extra
+              unwrapped = substCF visited sub body
+            in
+              applyExtraCF visited unwrapped remExtra
       CFTypeApp h args -> CFTypeApp h (args <> map (finalizeNtArg visited) extra)
       other -> CFTypeApp other (map (finalizeNtArg visited) extra)
 
@@ -934,8 +955,20 @@ tyToCoreFnMemoWithSize mSizeMemo mMemo ntByLast subst metaNames = go
       Just nt ->
         let
           visited' = Array.cons { fqn, args: args' } visited
+          nVars = Array.length nt.typeVars
+          nArgs = Array.length args'
         in
-          if Array.null args' then nt.body
+          if nArgs == 0 then
+            if nVars == 0 then nt.body
+            else CFTypeLam nt.typeVars nt.body
+          else if nArgs < nVars then
+            let
+              boundVars = Array.take nArgs nt.typeVars
+              remVars = Array.drop nArgs nt.typeVars
+              sub0 = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip boundVars args')
+              avoided = cfAvoidCapture remVars args' nt.body sub0
+            in
+              CFTypeLam avoided.vars (substCF visited' avoided.sub nt.body)
           else case nt.typeVars of
             [] ->
               applyExtraCF visited' nt.body args'
@@ -948,7 +981,6 @@ tyToCoreFnMemoWithSize mSizeMemo mMemo ntByLast subst metaNames = go
                   Nothing -> nt.body
             _ ->
               let
-                nVars = Array.length nt.typeVars
                 sub = foldl (\m (Tuple v t) -> Map.insert v t m) Map.empty (Array.zip nt.typeVars (Array.take nVars args'))
                 remArgs = Array.drop nVars args'
                 unwrapped = substCF visited' sub nt.body
@@ -980,6 +1012,13 @@ tyToCoreFnMemoWithSize mSizeMemo mMemo ntByLast subst metaNames = go
           other -> CFRow fs' other
       CFForAll vs b ->
         if Array.elem v0 vs then CFForAll vs b else CFForAll vs (go1 b)
+      CFTypeLam vs b ->
+        if Array.elem v0 vs then CFTypeLam vs b
+        else
+          let avoided = cfAvoidCapture vs [ t0 ] b (Map.insert v0 t0 Map.empty)
+          in
+            if avoided.vars == vs then CFTypeLam vs (go1 b)
+            else CFTypeLam avoided.vars (substCF visited avoided.sub b)
       CFConstrainedType cs b ->
         CFConstrainedType (map (\(Tuple q as) -> Tuple q (map go1 as)) cs) (go1 b)
       other -> other
@@ -1014,6 +1053,13 @@ tyToCoreFnMemoWithSize mSizeMemo mMemo ntByLast subst metaNames = go
       CFForAll vs b ->
         let sub' = foldl (\acc v -> Map.delete v acc) sub vs
         in CFForAll vs (substCF visited sub' b)
+      CFTypeLam vs b ->
+        let sub' = foldl (\acc v -> Map.delete v acc) sub vs
+        in
+          if Map.size sub' == 0 then CFTypeLam vs b
+          else
+            let avoided = cfAvoidCapture vs (Array.fromFoldable (Map.values sub')) b sub'
+            in CFTypeLam avoided.vars (substCF visited avoided.sub b)
       CFConstrainedType cs b ->
         CFConstrainedType (map (\(Tuple q as) -> Tuple q (map goSub as)) cs) (goSub b)
       other -> other

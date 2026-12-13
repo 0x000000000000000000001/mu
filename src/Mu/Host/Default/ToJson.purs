@@ -63,6 +63,8 @@ internCompound tb ty = case ty of
     Host.ttInternUnary tb ty "{\"type\":\"Record\",\"row\":" (internType tb row)
   CFForAll vars body ->
     Host.ttInternForAll tb ty vars (internType tb body)
+  CFTypeLam vars body ->
+    Host.ttInternTypeLam tb ty vars (internType tb body)
   CFConstrainedType constraints body ->
     let
       cs = map (\(Tuple fqn as) -> Host.ttFormatConstraint fqn (map (internType tb) as)) constraints

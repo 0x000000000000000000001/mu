@@ -35,6 +35,7 @@ module Mu.FFI.Host
   , ttInternFunc
   , ttInternRow
   , ttInternForAll
+  , ttInternTypeLam
   , ttFormatConstraint
   , ttInternConstrained
   , ttSeq
@@ -142,6 +143,7 @@ foreign import ttInternTypeApp :: forall a. TypeTableBuf -> a -> Int -> Array In
 foreign import ttInternFunc :: forall a. TypeTableBuf -> a -> Array Int -> Int -> Int
 foreign import ttInternRow :: forall a. TypeTableBuf -> a -> Array String -> Array Int -> Int -> Int
 foreign import ttInternForAll :: forall a. TypeTableBuf -> a -> Array String -> Int -> Int
+foreign import ttInternTypeLam :: forall a. TypeTableBuf -> a -> Array String -> Int -> Int
 foreign import ttFormatConstraint :: Array String -> Array Int -> String
 foreign import ttInternConstrained :: forall a. TypeTableBuf -> a -> Array String -> Int -> Int
 foreign import ttSeq :: TypeTableBuf -> Int -> TypeTableBuf

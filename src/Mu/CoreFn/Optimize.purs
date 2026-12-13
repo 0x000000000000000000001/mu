@@ -976,6 +976,7 @@ tyCseKey perf memo tyIntern = go
         internStr tyIntern ("R(" <> perf.joinStrings "," fKeys <> tStr <> ")")
     CFRecord r -> internStr tyIntern ("{" <> go r <> "}")
     CFForAll vs b -> internStr tyIntern ("Q(" <> perf.joinStrings "," vs <> "." <> go b <> ")")
+    CFTypeLam vs b -> internStr tyIntern ("L(" <> perf.joinStrings "," vs <> "." <> go b <> ")")
     CFConstrainedType cs b ->
       let
         cKeys = map (\(Tuple fqn args) -> perf.joinStrings "." fqn <> ":" <> perf.joinStrings "," (map go args)) cs
