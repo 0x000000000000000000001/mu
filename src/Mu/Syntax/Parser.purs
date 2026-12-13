@@ -1909,6 +1909,7 @@ pAtom st = case peekToken st of
   Nothing -> Left "unexpected EOF in expression"
   Just tok -> case (tokenKind tok) of
     TokInt n -> Right (Tuple (ExprInt (tokenSpan tok) n) (advance st))
+    TokBigInt s -> Left (spanErr (tokenSpan tok) ("integer literal out of 32-bit Int range: " <> s))
     TokNumber n -> Right (Tuple (ExprNumber (tokenSpan tok) n) (advance st))
     TokString s -> Right (Tuple (ExprString (tokenSpan tok) s) (advance st))
     TokChar c -> Right (Tuple (ExprChar (tokenSpan tok) c) (advance st))

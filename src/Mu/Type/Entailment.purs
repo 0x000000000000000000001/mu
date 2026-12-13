@@ -1640,7 +1640,9 @@ improvePrimConstraint span w st = case w.classFqn of
           TAdt [ "Prim", "Symbol", _ ] [] -> Just TString
           TAdt [ "Prim", "Boolean", b ] [] | b == "True" || b == "False" -> Just TBoolean
           TAdt [ "Prim", "Ordering", o ] [] | o == "LT" || o == "EQ" || o == "GT" -> Just (TAdt [ "Data", "Ordering", "Ordering" ] [])
-          TAdt [ "Prim", "Int", _ ] [] -> Just TInt
+          TAdt [ "Prim", "Int", digits ] [] -> case Int.fromString digits of
+            Just _ -> Just TInt
+            Nothing -> Nothing
           _ -> Nothing
       in case mTarget of
         Just targetTy | tArg /= targetTy -> do
