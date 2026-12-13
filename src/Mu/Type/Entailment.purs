@@ -1567,14 +1567,24 @@ improvePrimConstraint span w st = case w.classFqn of
           Right (Tuple true st')
         Tuple (TRigid _) (Tuple (TRow fs2 Nothing) (TRow _ _)) | not (Array.null fs2) ->
           unifyUnion (TRow fs2 (Just lArg))
-        Tuple (TRow fs1 Nothing) (Tuple (TMeta _) (TRow fsU mTl)) -> do
+        Tuple (TRow fs1 Nothing) (Tuple _ (TRow fsU mTl)) -> do
           Tuple removed st1 <- subtractAndUnifyFields span fs1 fsU st
           st' <- unify span rArg (TRow removed mTl) st1
-          Right (Tuple true st')
-        Tuple (TMeta _) (Tuple (TRow fs2 Nothing) (TRow fsU mTl)) -> do
+          let
+            changed =
+              applySubst st'.subst lArg /= lArg
+                || applySubst st'.subst rArg /= rArg
+                || applySubst st'.subst uArg /= uArg
+          Right (Tuple changed st')
+        Tuple _ (Tuple (TRow fs2 Nothing) (TRow fsU mTl)) -> do
           Tuple removed st1 <- subtractAndUnifyFields span fs2 fsU st
           st' <- unify span lArg (TRow removed mTl) st1
-          Right (Tuple true st')
+          let
+            changed =
+              applySubst st'.subst lArg /= lArg
+                || applySubst st'.subst rArg /= rArg
+                || applySubst st'.subst uArg /= uArg
+          Right (Tuple changed st')
         _ -> Right (Tuple false st)
     _ -> Right (Tuple false st)
   [ "Prim", "Symbol", "Cons" ] -> case w.args of

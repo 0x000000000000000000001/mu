@@ -406,6 +406,16 @@ func ParseHexIntImpl(s string) IntResult {
 	return IntResult{Ok: true, Value: v}
 }
 
+func writeWTF8CodePoint(b *strings.Builder, cp int64) {
+	if cp >= 0xD800 && cp <= 0xDFFF {
+		b.WriteByte(byte(0xE0 | (cp >> 12)))
+		b.WriteByte(byte(0x80 | ((cp >> 6) & 0x3F)))
+		b.WriteByte(byte(0x80 | (cp & 0x3F)))
+		return
+	}
+	b.WriteRune(rune(cp))
+}
+
 func CharFromCode(code int64) string {
 	if code >= 0xD800 && code <= 0xDFFF {
 		return string([]byte{
@@ -723,14 +733,17 @@ func SliceCodePoints(start int64, end int64, cps []int64) string {
 	}
 	var b strings.Builder
 	b.Grow(len(sub) * 2)
-	for _, cp := range sub {
-		if cp >= 0xD800 && cp <= 0xDFFF {
-			b.WriteByte(byte(0xE0 | (cp >> 12)))
-			b.WriteByte(byte(0x80 | ((cp >> 6) & 0x3F)))
-			b.WriteByte(byte(0x80 | (cp & 0x3F)))
-		} else {
-			b.WriteRune(rune(cp))
+	for i := 0; i < len(sub); i++ {
+		cp := sub[i]
+		if cp >= 0xD800 && cp <= 0xDBFF && i+1 < len(sub) {
+			next := sub[i+1]
+			if next >= 0xDC00 && next <= 0xDFFF {
+				b.WriteRune(rune(0x10000 + ((cp - 0xD800) << 10) + (next - 0xDC00)))
+				i++
+				continue
+			}
 		}
+		writeWTF8CodePoint(&b, cp)
 	}
 	return b.String()
 }
