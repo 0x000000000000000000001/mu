@@ -165,6 +165,7 @@ prevAllowsUnaryMinus acc = case acc.last of
     TokLower _ -> false
     TokUpper _ -> false
     TokInt _ -> false
+    TokBigInt _ -> false
     TokNumber _ -> false
     TokString _ -> false
     TokChar _ -> false
@@ -365,7 +366,7 @@ lexNumberOrInt perf file cps isNeg st0 =
           Just n -> Right { kind: TokNumber n, next: expRes.next }
       else
         case Int.fromString text of
-          Nothing -> Left (lexErr file st0 ("invalid integer literal: " <> text))
+          Nothing -> Right { kind: TokBigInt text, next: expRes.next }
           Just n -> Right { kind: TokInt n, next: expRes.next }
   where
   scanDigits st chars =

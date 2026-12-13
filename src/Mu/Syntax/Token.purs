@@ -40,6 +40,7 @@ data TokenKind
   | TokUpper String
   | TokOp String
   | TokInt Int
+  | TokBigInt String
   | TokNumber Number
   | TokString String
   | TokChar Char

@@ -114,7 +114,7 @@ data TypeExpr
   = TyCon SourceSpan (Maybe ModuleName) String
   | TyVar SourceSpan String
   | TyString SourceSpan String
-  | TyInt SourceSpan Int
+  | TyInt SourceSpan String
   | TyWildcard SourceSpan
   | TyApp SourceSpan TypeExpr TypeExpr
   | TyOp SourceSpan TypeExpr (Maybe ModuleName) String TypeExpr

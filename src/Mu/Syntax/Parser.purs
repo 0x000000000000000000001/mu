@@ -1014,7 +1014,9 @@ pTypeAtom st = case peekToken st of
     TokString s ->
       Right (Tuple (TyString (tokenSpan tok) s) (advance st))
     TokInt n ->
-      Right (Tuple (TyInt (tokenSpan tok) n) (advance st))
+      Right (Tuple (TyInt (tokenSpan tok) (show n)) (advance st))
+    TokBigInt s ->
+      Right (Tuple (TyInt (tokenSpan tok) s) (advance st))
     TokUnderscore ->
       Right (Tuple (TyWildcard (tokenSpan tok)) (advance st))
     TokLParen ->
@@ -1139,6 +1141,7 @@ isTypeAtomStart = case _ of
   TokLower _ -> true
   TokString _ -> true
   TokInt _ -> true
+  TokBigInt _ -> true
   TokUnderscore -> true
   TokLParen -> true
   TokLBrace -> true
@@ -1273,6 +1276,7 @@ isBinderAtomStart :: TokenKind -> Boolean
 isBinderAtomStart = case _ of
   TokUnderscore -> true
   TokInt _ -> true
+  TokBigInt _ -> true
   TokNumber _ -> true
   TokString _ -> true
   TokChar _ -> true
@@ -2047,6 +2051,7 @@ pQualifiedUpperOrLowerExpr st0 = do
 isExprAtomStart :: TokenKind -> Boolean
 isExprAtomStart = case _ of
   TokInt _ -> true
+  TokBigInt _ -> true
   TokNumber _ -> true
   TokString _ -> true
   TokChar _ -> true

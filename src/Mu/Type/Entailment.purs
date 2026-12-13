@@ -20,6 +20,7 @@ import Prelude
 import Data.Array as Array
 import Data.Either (Either(..))
 import Data.Foldable (foldl, foldr)
+import Data.Int as Int
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
@@ -729,7 +730,21 @@ solveRec depth span classMap givens instances forbidNames wanted cache0 =
             Right (Tuple (synthesizeIsSymbol span sym) cache0)
       [ TAdt [ "Prim", "Symbol", sym ] [], TString ]
         | wanted.classFqn == [ "Data", "Reflectable", "Reflectable" ] ->
-            Right (Tuple (synthesizeReflectableString span sym) cache0)
+            Right (Tuple (synthesizeReflectable span (CFTypeLevelString sym) CFString (Literal (typedAnn span CFString Nothing) (StringLiteral sym))) cache0)
+      [ TAdt [ "Prim", "Boolean", b ] [], TBoolean ]
+        | wanted.classFqn == [ "Data", "Reflectable", "Reflectable" ]
+        , b == "True" || b == "False" ->
+            Right (Tuple (synthesizeReflectable span (CFAdt [ "Prim", "Boolean", b ] []) CFBoolean (Literal (typedAnn span CFBoolean Nothing) (BooleanLiteral (b == "True")))) cache0)
+      [ TAdt [ "Prim", "Ordering", o ] [], TAdt [ "Data", "Ordering", "Ordering" ] [] ]
+        | wanted.classFqn == [ "Data", "Reflectable", "Reflectable" ]
+        , o == "LT" || o == "EQ" || o == "GT" ->
+            let ordCfTy = CFAdt [ "Data", "Ordering", "Ordering" ] []
+                ordExpr = Var (typedAnn span ordCfTy (Just (IsConstructor SumType []))) (Qualified (Just [ "Data", "Ordering" ]) o)
+            in Right (Tuple (synthesizeReflectable span (CFAdt [ "Prim", "Ordering", o ] []) ordCfTy ordExpr) cache0)
+      [ TAdt [ "Prim", "Int", digits ] [], TInt ]
+        | wanted.classFqn == [ "Data", "Reflectable", "Reflectable" ]
+        , Just n <- Int.fromString digits ->
+            Right (Tuple (synthesizeReflectable span (CFAdt [ "Prim", "Int", digits ] []) CFInt (Literal (typedAnn span CFInt Nothing) (IntLiteral n))) cache0)
       _ ->
         Left (SolveNoInstance wanted)
 
@@ -774,30 +789,29 @@ synthesizeIsSymbol span sym =
   in
     App (typedAnn span headCfTy Nothing) dictCtor (Literal (typedAnn span dictRecTy Nothing) (ObjectLiteral [ Tuple "reflectSymbol" fnExpr ]))
 
-synthesizeReflectableString :: SourceSpan -> String -> Expr
-synthesizeReflectableString span sym =
+synthesizeReflectable :: SourceSpan -> CoreFnType -> CoreFnType -> Expr -> Expr
+synthesizeReflectable span vCfTy tCfTy valExpr =
   let
-    symCfTy = CFTypeLevelString sym
-    proxyCfTy = CFAdt [ "Type", "Proxy", "Proxy" ] [ symCfTy ]
-    fnTy = CFFunc [ proxyCfTy ] CFString
+    proxyCfTy = CFAdt [ "Type", "Proxy", "Proxy" ] [ vCfTy ]
+    fnTy = CFFunc [ proxyCfTy ] tCfTy
     dictRecTy = CFRecord (CFRow [ Tuple "reflectType" fnTy ] Nothing)
-    headCfTy = CFAdt [ "Data", "Reflectable", "Reflectable" ] [ symCfTy, CFString ]
+    headCfTy = CFAdt [ "Data", "Reflectable", "Reflectable" ] [ vCfTy, tCfTy ]
     ctorBaseTy =
       CFForAll [ "v", "t" ]
         (CFFunc
           [ CFRecord (CFRow [ Tuple "reflectType" (CFFunc [ CFAdt [ "Type", "Proxy", "Proxy" ] [ CFTypeVar "v" ] ] (CFTypeVar "t")) ] Nothing) ]
           (CFAdt [ "Data", "Reflectable", "Reflectable" ] [ CFTypeVar "v", CFTypeVar "t" ])
         )
-    fnExpr = Abs (typedAnn span fnTy Nothing) "$proxy" (Literal (typedAnn span CFString Nothing) (StringLiteral sym))
+    fnExpr = Abs (typedAnn span fnTy Nothing) "$proxy" valExpr
     dictCtor =
       TypeApp
         (typedAnn span (CFFunc [ dictRecTy ] headCfTy) Nothing)
         (TypeApp
-          (typedAnn span (CFForAll [ "t" ] (CFFunc [ CFRecord (CFRow [ Tuple "reflectType" (CFFunc [ proxyCfTy ] (CFTypeVar "t")) ] Nothing) ] (CFAdt [ "Data", "Reflectable", "Reflectable" ] [ symCfTy, CFTypeVar "t" ]))) Nothing)
+          (typedAnn span (CFForAll [ "t" ] (CFFunc [ CFRecord (CFRow [ Tuple "reflectType" (CFFunc [ proxyCfTy ] (CFTypeVar "t")) ] Nothing) ] (CFAdt [ "Data", "Reflectable", "Reflectable" ] [ vCfTy, CFTypeVar "t" ]))) Nothing)
           (Var (typedAnn span ctorBaseTy (Just IsNewtype)) (Qualified (Just [ "Data", "Reflectable" ]) "Reflectable$Dict"))
-          symCfTy
+          vCfTy
         )
-        CFString
+        tCfTy
   in
     App (typedAnn span headCfTy Nothing) dictCtor (Literal (typedAnn span dictRecTy Nothing) (ObjectLiteral [ Tuple "reflectType" fnExpr ]))
 
@@ -1316,6 +1330,8 @@ isPrimImprovable = case _ of
   [ "Prim", "Symbol", "Cons" ] -> true
   [ "Prim", "Symbol", "Append" ] -> true
   [ "Prim", "Symbol", "Compare" ] -> true
+  [ "Prim", "Int", "ToString" ] -> true
+  [ "Data", "Reflectable", "Reflectable" ] -> true
   _ -> false
 
 improveConstraintsDepth
@@ -1524,28 +1540,40 @@ improvePrimConstraint span w st = case w.classFqn of
     _ -> Right (Tuple false st)
   [ "Prim", "Row", "Union" ] -> case w.args of
     [ lArg, rArg, uArg ] ->
-      case Tuple lArg (Tuple rArg uArg) of
+      let
+        unifyUnion expected =
+          if expected == uArg then Right (Tuple false st)
+          else do
+            st' <- unify span uArg expected st
+            let
+              changed =
+                applySubst st'.subst lArg /= lArg
+                  || applySubst st'.subst rArg /= rArg
+                  || applySubst st'.subst uArg /= uArg
+            Right (Tuple changed st')
+      in case Tuple lArg (Tuple rArg uArg) of
         Tuple (TRow fs1 Nothing) (Tuple (TRow fs2 mTl) (TMeta _)) -> do
           st' <- unify span uArg (TRow (fs1 <> fs2) mTl) st
           Right (Tuple true st')
         Tuple (TRow fs1 Nothing) (Tuple (TRow fs2 mTl) (TRow _ _)) ->
-          let expected = TRow (fs1 <> fs2) mTl
-          in if expected == uArg then Right (Tuple false st)
-            else do
-              st' <- unify span uArg expected st
-              let
-                changed =
-                  applySubst st'.subst lArg /= lArg
-                    || applySubst st'.subst rArg /= rArg
-                    || applySubst st'.subst uArg /= uArg
-              Right (Tuple changed st')
+          unifyUnion (TRow (fs1 <> fs2) mTl)
+        Tuple (TRow fs1 Nothing) (Tuple (TRigid _) (TMeta _)) | not (Array.null fs1) -> do
+          st' <- unify span uArg (TRow fs1 (Just rArg)) st
+          Right (Tuple true st')
+        Tuple (TRow fs1 Nothing) (Tuple (TRigid _) (TRow _ _)) | not (Array.null fs1) ->
+          unifyUnion (TRow fs1 (Just rArg))
+        Tuple (TRigid _) (Tuple (TRow fs2 Nothing) (TMeta _)) | not (Array.null fs2) -> do
+          st' <- unify span uArg (TRow fs2 (Just lArg)) st
+          Right (Tuple true st')
+        Tuple (TRigid _) (Tuple (TRow fs2 Nothing) (TRow _ _)) | not (Array.null fs2) ->
+          unifyUnion (TRow fs2 (Just lArg))
         Tuple (TRow fs1 Nothing) (Tuple (TMeta _) (TRow fsU mTl)) -> do
-          let removed = subtractFields fs1 fsU
-          st' <- unify span rArg (TRow removed mTl) st
+          Tuple removed st1 <- subtractAndUnifyFields span fs1 fsU st
+          st' <- unify span rArg (TRow removed mTl) st1
           Right (Tuple true st')
         Tuple (TMeta _) (Tuple (TRow fs2 Nothing) (TRow fsU mTl)) -> do
-          let removed = subtractFields fs2 fsU
-          st' <- unify span lArg (TRow removed mTl) st
+          Tuple removed st1 <- subtractAndUnifyFields span fs2 fsU st
+          st' <- unify span lArg (TRow removed mTl) st1
           Right (Tuple true st')
         _ -> Right (Tuple false st)
     _ -> Right (Tuple false st)
@@ -1596,16 +1624,49 @@ improvePrimConstraint span w st = case w.classFqn of
           st' <- unify span ordArg computed st
           Right (Tuple true st')
     _ -> Right (Tuple false st)
+  [ "Prim", "Int", "ToString" ] -> case w.args of
+    [ TAdt [ "Prim", "Int", digits ] [], symArg ] ->
+      let computed = TAdt [ "Prim", "Symbol", digits ] []
+      in
+        if symArg == computed then Right (Tuple false st)
+        else do
+          st' <- unify span symArg computed st
+          Right (Tuple true st')
+    _ -> Right (Tuple false st)
+  [ "Data", "Reflectable", "Reflectable" ] -> case w.args of
+    [ vArg, tArg ] ->
+      let
+        mTarget = case vArg of
+          TAdt [ "Prim", "Symbol", _ ] [] -> Just TString
+          TAdt [ "Prim", "Boolean", b ] [] | b == "True" || b == "False" -> Just TBoolean
+          TAdt [ "Prim", "Ordering", o ] [] | o == "LT" || o == "EQ" || o == "GT" -> Just (TAdt [ "Data", "Ordering", "Ordering" ] [])
+          TAdt [ "Prim", "Int", _ ] [] -> Just TInt
+          _ -> Nothing
+      in case mTarget of
+        Just targetTy | tArg /= targetTy -> do
+          st' <- unify span tArg targetTy st
+          Right (Tuple true st')
+        _ -> Right (Tuple false st)
+    _ -> Right (Tuple false st)
   _ -> Right (Tuple false st)
 
-subtractFields :: Array (Tuple String Ty) -> Array (Tuple String Ty) -> Array (Tuple String Ty)
-subtractFields toRemove fields =
+subtractAndUnifyFields
+  :: SourceSpan
+  -> Array (Tuple String Ty)
+  -> Array (Tuple String Ty)
+  -> UnifyState
+  -> Either String (Tuple (Array (Tuple String Ty)) UnifyState)
+subtractAndUnifyFields span toRemove fields st0 =
   foldl
-    (\rem (Tuple k _) -> case extractField k rem of
-      Just r -> r.rest
-      Nothing -> rem
+    (\acc (Tuple k v) -> case acc of
+      Left err -> Left err
+      Right (Tuple rem st) -> case extractField k rem of
+        Just r -> do
+          st' <- unify span v r.val st
+          Right (Tuple r.rest st')
+        Nothing -> Right (Tuple rem st)
     )
-    fields
+    (Right (Tuple fields st0))
     toRemove
 
 sortFieldsByName :: Array (Tuple String Ty) -> Array (Tuple String Ty)

@@ -3827,7 +3827,7 @@ checkOneLocalSCC ctx bindMap scc st0 = do
     Nothing -> Left ("internal error: missing local binding " <> n)
     Just lb -> Right lb) names
 
-  localSigs <- foldl
+  localSigsRaw <- foldl
     (\acc lb -> case acc of
       Left err -> Left err
       Right m -> case lb.sig of
@@ -3840,6 +3840,29 @@ checkOneLocalSCC ctx bindMap scc st0 = do
     lbs
 
   let
+    instantiateSchemeWildcards sc st =
+      let
+        Tuple ty' st1 = instantiateWildcards sc.ty st
+        Tuple cs' st2 =
+          foldl
+            (\(Tuple acc stA) c ->
+              let Tuple args' stB = instantiateWildcardsList c.args stA
+              in Tuple (Array.snoc acc (c { args = args' })) stB
+            )
+            (Tuple [] st1)
+            sc.constraints
+      in
+        Tuple (sc { ty = ty', constraints = cs' }) st2
+    Tuple localSigs st0w =
+      foldl
+        (\(Tuple m st) lb -> case Map.lookup lb.name localSigsRaw of
+          Nothing -> Tuple m st
+          Just sc ->
+            let Tuple sc' st' = instantiateSchemeWildcards sc st
+            in Tuple (Map.insert lb.name sc' m) st'
+        )
+        (Tuple Map.empty st0)
+        lbs
     allocLocal (Tuple { env, localEnv, metas } st) lb =
       case Map.lookup lb.name localSigs of
         Just sc ->
@@ -3857,7 +3880,7 @@ checkOneLocalSCC ctx bindMap scc st0 = do
                   }
                   st'
     Tuple { env: sccEnv, localEnv: sccLocalEnv, metas: sccMetas } st1 =
-      foldl allocLocal (Tuple { env: ctx.env, localEnv: ctx.localEnv, metas: Map.empty } st0) lbs
+      foldl allocLocal (Tuple { env: ctx.env, localEnv: ctx.localEnv, metas: Map.empty } st0w) lbs
     sccCtx = ctx { env = sccEnv, localEnv = sccLocalEnv }
 
   Tuple items st2 <- foldl
@@ -3891,13 +3914,18 @@ checkOneLocalSCC ctx bindMap scc st0 = do
           Nothing -> not (Array.null (freeMetas st2.subst it.ty))
         )
         items
+    applyExplicitSc sc =
+      sc
+        { ty = applySubst st2.subst sc.ty
+        , constraints = map (\c -> c { args = map (applySubst st2.subst) c.args }) sc.constraints
+        }
     genItems =
       if not itemsNeedGen then
         map
           (\item ->
             case Map.lookup item.lb.name localSigs of
               Just explicitSc ->
-                { item, scheme: explicitSc, metaNames: Map.empty }
+                { item, scheme: applyExplicitSc explicitSc, metaNames: Map.empty }
               Nothing ->
                 { item, scheme: monoScheme (applySubst st2.subst item.ty), metaNames: Map.empty }
           )
@@ -3912,7 +3940,7 @@ checkOneLocalSCC ctx bindMap scc st0 = do
             (\item ->
               case Map.lookup item.lb.name localSigs of
                 Just explicitSc ->
-                  { item, scheme: explicitSc, metaNames: Map.empty }
+                  { item, scheme: applyExplicitSc explicitSc, metaNames: Map.empty }
                 Nothing ->
                   let g = generalizeLocal noGenMetas st2.subst item.ty
                   in { item, scheme: g.scheme, metaNames: g.metaNames }
@@ -4517,8 +4545,8 @@ lowerTypeExpr tctx visited rigids = go
       Right (TRigid v)
     TyString _ s ->
       Right (TAdt [ "Prim", "Symbol", s ] [])
-    TyInt _ n ->
-      Right (TAdt [ "Prim", "Int", show n ] [])
+    TyInt _ digits ->
+      Right (TAdt [ "Prim", "Int", digits ] [])
     TyWildcard _ ->
       Right TAny
     TyKinded _ inner _ ->
