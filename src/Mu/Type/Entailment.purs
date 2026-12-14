@@ -1332,6 +1332,9 @@ isPrimImprovable = case _ of
   [ "Prim", "Symbol", "Compare" ] -> true
   [ "Prim", "Int", "ToString" ] -> true
   [ "Data", "Reflectable", "Reflectable" ] -> true
+  [ "Prim", "Int", "Add" ] -> true
+  [ "Prim", "Int", "Mul" ] -> true
+  [ "Prim", "Int", "Compare" ] -> true
   _ -> false
 
 improveConstraintsDepth
@@ -1659,6 +1662,66 @@ improvePrimConstraint span w st = case w.classFqn of
           st' <- unify span tArg targetTy st
           Right (Tuple true st')
         _ -> Right (Tuple false st)
+    _ -> Right (Tuple false st)
+  [ "Prim", "Int", "Add" ] -> case w.args of
+    [ aArg, bArg, cArg ] -> case aArg, bArg, cArg of
+      TAdt [ "Prim", "Int", aStr ] [], TAdt [ "Prim", "Int", bStr ] [], _ ->
+        case Int.fromString aStr, Int.fromString bStr of
+          Just a, Just b ->
+            let computed = TAdt [ "Prim", "Int", show (a + b) ] []
+            in
+              if cArg == computed then Right (Tuple false st)
+              else do
+                st' <- unify span cArg computed st
+                Right (Tuple true st')
+          _, _ -> Right (Tuple false st)
+      TAdt [ "Prim", "Int", aStr ] [], _, TAdt [ "Prim", "Int", cStr ] [] ->
+        case Int.fromString aStr, Int.fromString cStr of
+          Just a, Just c ->
+            let computed = TAdt [ "Prim", "Int", show (c - a) ] []
+            in
+              if bArg == computed then Right (Tuple false st)
+              else do
+                st' <- unify span bArg computed st
+                Right (Tuple true st')
+          _, _ -> Right (Tuple false st)
+      _, TAdt [ "Prim", "Int", bStr ] [], TAdt [ "Prim", "Int", cStr ] [] ->
+        case Int.fromString bStr, Int.fromString cStr of
+          Just b, Just c ->
+            let computed = TAdt [ "Prim", "Int", show (c - b) ] []
+            in
+              if aArg == computed then Right (Tuple false st)
+              else do
+                st' <- unify span aArg computed st
+                Right (Tuple true st')
+          _, _ -> Right (Tuple false st)
+      _, _, _ -> Right (Tuple false st)
+    _ -> Right (Tuple false st)
+  [ "Prim", "Int", "Mul" ] -> case w.args of
+    [ TAdt [ "Prim", "Int", aStr ] [], TAdt [ "Prim", "Int", bStr ] [], cArg ] ->
+      case Int.fromString aStr, Int.fromString bStr of
+        Just a, Just b ->
+          let computed = TAdt [ "Prim", "Int", show (a * b) ] []
+          in
+            if cArg == computed then Right (Tuple false st)
+            else do
+              st' <- unify span cArg computed st
+              Right (Tuple true st')
+        _, _ -> Right (Tuple false st)
+    _ -> Right (Tuple false st)
+  [ "Prim", "Int", "Compare" ] -> case w.args of
+    [ TAdt [ "Prim", "Int", aStr ] [], TAdt [ "Prim", "Int", bStr ] [], ordArg ] ->
+      case Int.fromString aStr, Int.fromString bStr of
+        Just a, Just b ->
+          let
+            ordCtor = if a < b then "LT" else if a > b then "GT" else "EQ"
+            computed = TAdt [ "Prim", "Ordering", ordCtor ] []
+          in
+            if ordArg == computed then Right (Tuple false st)
+            else do
+              st' <- unify span ordArg computed st
+              Right (Tuple true st')
+        _, _ -> Right (Tuple false st)
     _ -> Right (Tuple false st)
   _ -> Right (Tuple false st)
 
