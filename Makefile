@@ -7,11 +7,11 @@ all: build
 
 build:
 	mkdir -p bin
-	$(PURUST_BIN) --main Mu.Cli -o bin/mu
+	PURUST_BIN="$(PURUST_BIN)" bash scripts/build-rust.sh --output bin/mu
 
 dev:
 	mkdir -p bin
-	$(PURUST_BIN) --dev --main Mu.Cli -o bin/mu
+	PURUST_BIN="$(PURUST_BIN)" bash scripts/build-rust.sh --dev --output bin/mu
 
 build-go:
 	mkdir -p bin

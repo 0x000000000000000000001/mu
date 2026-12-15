@@ -371,7 +371,11 @@ unwrapCoreFnType ntByLast initVisited ty =
           other -> CFRow fs' other
       CFForAll vs b ->
         let sub' = foldl (\acc v -> Map.delete v acc) sub vs
-        in CFForAll vs (substRaw' sub' b)
+        in
+          if Map.size sub' == 0 then CFForAll vs b
+          else
+            let avoided = cfAvoidCapture vs (Array.fromFoldable (Map.values sub')) b sub'
+            in CFForAll avoided.vars (substRaw' avoided.sub b)
       CFTypeLam vs b ->
         let sub' = foldl (\acc v -> Map.delete v acc) sub vs
         in
@@ -798,7 +802,11 @@ unwrapNewtypesInModuleWith mkMemo ntByLast mod =
           other -> CFRow fs' other
       CFForAll vs b ->
         let sub' = foldl (\acc v -> Map.delete v acc) sub vs
-        in CFForAll vs (substBody visited sub' b)
+        in
+          if Map.size sub' == 0 then CFForAll vs b
+          else
+            let avoided = cfAvoidCapture vs (Array.fromFoldable (Map.values sub')) b sub'
+            in CFForAll avoided.vars (substBody visited avoided.sub b)
       CFTypeLam vs b ->
         let sub' = foldl (\acc v -> Map.delete v acc) sub vs
         in

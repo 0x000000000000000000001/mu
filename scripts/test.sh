@@ -834,5 +834,58 @@ else
   ko "local class synonym corefn.json check failed"
 fi
 
+echo "=== 16. Capture-avoiding intermediate TypeApp annotations (zonkInstVar) ==="
+mkdir -p "$TMP/capture-avoid/src"
+cat << 'EOF' > "$TMP/capture-avoid/src/Main.purs"
+module Main where
+
+data Box a = Box a
+
+flipFn :: forall a b c. (a -> b -> c) -> b -> a -> c
+flipFn f y x = f x y
+
+putBox :: forall a. a -> Box a -> Box a
+putBox x _ = Box x
+
+useFlip :: forall b. Box b -> b -> Box b
+useFlip = flipFn putBox
+EOF
+if "$MU_BIN" compile "$TMP/capture-avoid/src/Main.purs" -o "$TMP/capture-avoid/out" >/dev/null 2>&1; then
+  if python3 - "$TMP/capture-avoid/out/Main/corefn.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+tt = doc["typeTable"]
+decls = {d["identifier"]: d for d in doc["decls"] if d.get("bindType") == "NonRec"}
+expr = decls["useFlip"]["expression"]
+# Walk intermediate TypeApp nodes on flipFn and verify none binds "b" while
+# also referring to the free rigid "b" from useFlip's scope.
+def walk(e):
+    if not isinstance(e, dict):
+        return
+    if e.get("type") == "TypeApp":
+        tid = e.get("annotation", {}).get("type")
+        if isinstance(tid, int):
+            node = tt[tid]
+            if node.get("type") == "ForAll":
+                vars_list = node.get("vars", [])
+                body = tt[node["body"]]
+                if body.get("type") == "Func" and len(body.get("args", [])) == 3:
+                    # flipFn instantiated with a := b must not keep bound "b"
+                    assert "b" not in vars_list, f"captured rigid b in ForAll vars {vars_list}: {node}"
+        walk(e.get("expression"))
+    for k in ("abstraction", "argument", "body", "expression"):
+        if isinstance(e.get(k), dict):
+            walk(e[k])
+walk(expr)
+PY
+  then
+    ok "capture-avoiding TypeApp avoids capturing rigid vars in intermediate ForAll"
+  else
+    ko "capture-avoiding TypeApp failed corefn.json verification"
+  fi
+else
+  ko "capture-avoiding TypeApp fixture failed to compile"
+fi
+
 echo "=== Summary: $pass passed, $fail failed ==="
 [[ "$fail" -eq 0 ]]

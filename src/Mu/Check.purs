@@ -4421,17 +4421,48 @@ zonkInstVar tyConv subst ann q scheme typeArgs =
         resolvedArg = derefMeta subst argTy
         cfArg = tyConv resolvedArg
         subMap' = Map.insert varName resolvedArg state.subMap
+        rhsRigids' = Set.union state.rhsRigids (freeRigidVars resolvedArg)
         remVars = Array.drop (state.idx + 1) scheme.vars
-        stepTy =
-          schemeToCoreFnWithConv tyConv
+        stepScheme =
+          if Array.null remVars || not (Array.any (\v -> Set.member v rhsRigids') remVars) then
             { vars: remVars
             , constraints: map (substRigidConstraint subMap') scheme.constraints
             , ty: substRigid subMap' scheme.ty
             }
+          else
+            let
+              constraintRigids = foldl (\s c -> foldl (\s2 a -> Set.union s2 (freeRigidVars a)) s c.args) Set.empty scheme.constraints
+              avoid0 = Set.union rhsRigids' (Set.union (Set.union (freeRigidVars scheme.ty) constraintRigids) (Set.fromFoldable scheme.vars))
+              pickFresh base avoid = goN 1
+                where
+                goN n =
+                  let cand = base <> "$" <> show n
+                  in if Set.member cand avoid then goN (n + 1) else cand
+              renamed =
+                foldl
+                  (\acc v ->
+                    if Set.member v rhsRigids' then
+                      let v' = pickFresh v acc.avoid
+                      in
+                        { avoid: Set.insert v' acc.avoid
+                        , vs: Array.snoc acc.vs v'
+                        , sub: Map.insert v (TRigid v') acc.sub
+                        }
+                    else
+                      acc { vs = Array.snoc acc.vs v }
+                  )
+                  { avoid: avoid0, vs: [], sub: subMap' }
+                  remVars
+            in
+              { vars: renamed.vs
+              , constraints: map (substRigidConstraint renamed.sub) scheme.constraints
+              , ty: substRigid renamed.sub scheme.ty
+              }
+        stepTy = schemeToCoreFnWithConv tyConv stepScheme
         wrapped = TypeApp (typedAnn ann.span stepTy Nothing) state.expr cfArg
       in
-        { idx: state.idx + 1, subMap: subMap', expr: wrapped }
-    final = foldl step { idx: 0, subMap: Map.empty, expr: baseVar } pairs
+        { idx: state.idx + 1, subMap: subMap', rhsRigids: rhsRigids', expr: wrapped }
+    final = foldl step { idx: 0, subMap: Map.empty, rhsRigids: Set.empty, expr: baseVar } pairs
   in
     final.expr
 

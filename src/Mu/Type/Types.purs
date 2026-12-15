@@ -1011,7 +1011,12 @@ tyToCoreFnMemoWithSize mSizeMemo mMemo ntByLast subst metaNames = go
           Just (CFRow more deep) -> CFRow (fs' <> more) deep
           other -> CFRow fs' other
       CFForAll vs b ->
-        if Array.elem v0 vs then CFForAll vs b else CFForAll vs (go1 b)
+        if Array.elem v0 vs then CFForAll vs b
+        else
+          let avoided = cfAvoidCapture vs [ t0 ] b (Map.insert v0 t0 Map.empty)
+          in
+            if avoided.vars == vs then CFForAll vs (go1 b)
+            else CFForAll avoided.vars (substCF visited avoided.sub b)
       CFTypeLam vs b ->
         if Array.elem v0 vs then CFTypeLam vs b
         else
@@ -1052,7 +1057,11 @@ tyToCoreFnMemoWithSize mSizeMemo mMemo ntByLast subst metaNames = go
           other -> CFRow fs' other
       CFForAll vs b ->
         let sub' = foldl (\acc v -> Map.delete v acc) sub vs
-        in CFForAll vs (substCF visited sub' b)
+        in
+          if Map.size sub' == 0 then CFForAll vs b
+          else
+            let avoided = cfAvoidCapture vs (Array.fromFoldable (Map.values sub')) b sub'
+            in CFForAll avoided.vars (substCF visited avoided.sub b)
       CFTypeLam vs b ->
         let sub' = foldl (\acc v -> Map.delete v acc) sub vs
         in
