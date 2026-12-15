@@ -1,14 +1,23 @@
+PURUST_BIN ?= $(shell if [ -x ../purust/purust/bin/purust ]; then echo ../purust/purust/bin/purust; else command -v purust 2>/dev/null || echo purust; fi)
 GOPURS_BIN ?= $(shell if [ -x ../gopurs/gopurs/bin/gopurs ]; then echo ../gopurs/gopurs/bin/gopurs; else command -v gopurs 2>/dev/null || echo gopurs; fi)
 
-.PHONY: all build dev test bootstrap clean
+.PHONY: all build dev build-go dev-go test bootstrap clean
 
 all: build
 
 build:
 	mkdir -p bin
-	$(GOPURS_BIN) --spago --main Mu.Cli -o bin/mu
+	$(PURUST_BIN) --main Mu.Cli -o bin/mu
 
 dev:
+	mkdir -p bin
+	$(PURUST_BIN) --dev --main Mu.Cli -o bin/mu
+
+build-go:
+	mkdir -p bin
+	$(GOPURS_BIN) --spago --main Mu.Cli -o bin/mu
+
+dev-go:
 	mkdir -p bin
 	$(GOPURS_BIN) --dev --spago --main Mu.Cli -o bin/mu
 
