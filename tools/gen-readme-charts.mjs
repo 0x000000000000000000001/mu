@@ -69,10 +69,10 @@ const CHARTS = [
     maxVal: 100,
     ticks: [0, 20, 40, 60, 80, 100],
     rows: [
-      { label: "PS → IR, mu", value: 4.52, color: "green", bold: true },
-      { label: "PS → IR, iris TAST fork", value: 10.74, color: "lime", bold: false },
-      { label: "PS → IR, purs TAST fork", value: 57.72, color: "orange", bold: false },
-      { label: "PS → IR, purs official", value: 71.94, color: "red", bold: false },
+      { label: "PS → IR, mu", value: 4.52, bold: true },
+      { label: "PS → IR, iris TAST fork", value: 10.74, bold: false },
+      { label: "PS → IR, purs TAST fork", value: 57.72, bold: false },
+      { label: "PS → IR, purs official", value: 71.94, bold: false },
     ],
   },
   {
@@ -87,10 +87,10 @@ const CHARTS = [
     maxVal: 1.2,
     ticks: [0, 0.2, 0.4, 0.6, 0.8, 1, 1.2],
     rows: [
-      { label: "PS → IR, mu", value: 0.06, display: "0.06x", color: "green", bold: true },
-      { label: "PS → IR, iris TAST fork", value: 0.15, display: "0.15x", color: "lime", bold: false },
-      { label: "PS → IR, purs TAST fork", value: 0.8, display: "0.80x", color: "orange", bold: false },
-      { label: "PS → IR, purs official", value: 1.0, display: "1.00x", color: "red", bold: false },
+      { label: "PS → IR, mu", value: 0.06, display: "0.06x", bold: true },
+      { label: "PS → IR, iris TAST fork", value: 0.15, display: "0.15x", bold: false },
+      { label: "PS → IR, purs TAST fork", value: 0.8, display: "0.80x", bold: false },
+      { label: "PS → IR, purs official", value: 1.0, display: "1.00x", bold: false },
     ],
   },
   {
@@ -105,19 +105,38 @@ const CHARTS = [
     maxVal: 1.2,
     ticks: [0, 0.2, 0.4, 0.6, 0.8, 1, 1.2],
     rows: [
-      { label: "purescm (Chez Scheme)", value: 0.18, display: "0.18x", color: "green", bold: false },
-      { label: "gopurs (Go)", value: 0.2, display: "0.20x", color: "green", bold: false },
-      { label: "backend-erl (Erlang)", value: 0.27, display: "0.27x", color: "lime", bold: false },
-      { label: "Baseline (purs + Node)", value: 1.0, display: "1.00x", color: "red", bold: false },
+      { label: "purescm (Chez Scheme)", value: 0.18, display: "0.18x", bold: false },
+      { label: "gopurs (Go)", value: 0.2, display: "0.20x", bold: false },
+      { label: "backend-erl (Erlang)", value: 0.27, display: "0.27x", bold: false },
+      { label: "Baseline (purs + Node)", value: 1.0, display: "1.00x", bold: false },
     ],
   },
 ];
 
 const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
+function assignColor(v, minVal, maxVal, isLog = false) {
+  if (maxVal <= minVal) return "green";
+  const t =
+    isLog && minVal > 0 && v > 0
+      ? (Math.log10(v) - Math.log10(minVal)) / (Math.log10(maxVal) - Math.log10(minVal))
+      : (v - minVal) / (maxVal - minVal);
+  if (t < 0.2) return "green";
+  if (t < 0.4) return "lime";
+  if (t < 0.6) return "yellow";
+  if (t < 0.8) return "orange";
+  return "red";
+}
+
 function renderSvg(chart, mode) {
   const th = THEMES[mode];
   const isRatio = chart.unit === "x";
+  const minVal = Math.min(...chart.rows.map((r) => r.value));
+  const maxVal = Math.max(...chart.rows.map((r) => r.value));
+  const coloredRows = chart.rows.map((r) => ({
+    ...r,
+    color: assignColor(r.value, minVal, maxVal, Boolean(chart.isLog)),
+  }));
   const width = 860;
   const padTop = chart.title ? 36 : 22;
   const padBottom = 38;
@@ -125,7 +144,7 @@ function renderSvg(chart, mode) {
   const barHeight = 24;
   const plotLeft = 200;
   const plotWidth = 632;
-  const rowsHeight = chart.rows.length * rowPitch;
+  const rowsHeight = coloredRows.length * rowPitch;
   const height = padTop + rowsHeight + padBottom;
   const axisY = padTop + rowsHeight + 4;
 
@@ -133,7 +152,7 @@ function renderSvg(chart, mode) {
   const mono = `ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace`;
 
   const defs = [];
-  const usedColors = [...new Set(chart.rows.map((r) => r.color))];
+  const usedColors = [...new Set(coloredRows.map((r) => r.color))];
   for (const c of usedColors) {
     const [c0, c1] = PALETTE[c][mode];
     defs.push(
@@ -186,10 +205,10 @@ function renderSvg(chart, mode) {
     }
   }
 
-  const firstBoldIdx = chart.rows.findIndex((r) => r.bold);
+  const firstBoldIdx = coloredRows.findIndex((r) => r.bold);
   const bars = [];
   const rowTexts = [];
-  chart.rows.forEach((row, i) => {
+  coloredRows.forEach((row, i) => {
     const isBold = i === firstBoldIdx;
     const rowTop = padTop + i * rowPitch;
     const barY = rowTop + (rowPitch - barHeight) / 2;
