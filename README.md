@@ -60,6 +60,8 @@ Single Go binary compiled via `gopurs`, compared to a classic pipeline (`purs` �
 
 `mu` produces the **post-inference typed IR** (a typed superset of PureScript 0.15.x `corefn.json`), while [`purescript-backend-optimizer`](https://github.com/aristanetworks/purescript-backend-optimizer) (PBO) turns it into the **optimized IR** consumed by codegen.
 
+![Before vs after with mu: classic purs + corefn.json + Node.js pipeline compared with a single native in-memory binary (mu -> PBO -> backend)](docs/assets/mu-pipeline.png)
+
 If you maintain a PureScript backend, you can migrate progressively in two steps:
 
 ```text
@@ -85,6 +87,8 @@ Non-PureScript backend:
 ## Why `mu`?
 
 In type theory, **μ** denotes a **fixed point**. Writing a PureScript compiler in PureScript is our way of "tying the knot" (as we like to say in the Haskell community).
+
+![mu self-hosted fixed point: Stage 1 and Stage 2 compiling mu source in PureScript with 0 bytes diff (mu(mu) = mu)](docs/assets/mu-fixedpoint.png)
 
 **μ** also stands for ***micro***: a microcompiler that doesn't generate JavaScript (or any other language), only the **typed IR** that backends need.
 
