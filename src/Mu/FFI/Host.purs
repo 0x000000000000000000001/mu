@@ -91,6 +91,7 @@ module Mu.FFI.Host
   , topoSort
   , expandGlobs
   , finishProfile
+  , enableBatchMode
   ) where
 
 import Prelude
@@ -209,6 +210,7 @@ foreign import parMap :: forall a b. (a -> b) -> Array a -> Array b
 foreign import topoSort :: Array String -> Array Int -> Array String -> Array Int
 foreign import expandGlobs :: Array String -> Effect (Array String)
 foreign import finishProfile :: Effect Unit
+foreign import enableBatchMode :: Effect Unit
 
 parseNumber :: String -> Maybe Number
 parseNumber s =

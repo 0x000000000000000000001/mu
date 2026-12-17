@@ -35,7 +35,7 @@ func muLogTiming(label string, d time.Duration) {
 func init() {
 	if os.Getenv("GOGC") == "" && os.Getenv("GOMEMLIMIT") == "" {
 		debug.SetGCPercent(-1)
-		debug.SetMemoryLimit(4 << 30)
+		debug.SetMemoryLimit(6 << 30)
 	}
 	if p := os.Getenv("MU_CPUPROF"); p != "" {
 		if f, err := os.Create(p); err == nil {
@@ -47,6 +47,8 @@ func init() {
 		}
 	}
 }
+
+func EnableBatchMode() {}
 
 func FinishProfile() {
 	if cpuProfFile != nil {
@@ -145,9 +147,9 @@ func ReadTextFilesPar(paths []string) []ReadFileItem {
 		}
 		return out
 	}
-	workers := runtime.GOMAXPROCS(0) * 2
-	if workers > 32 {
-		workers = 32
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
 	}
 	if workers > n {
 		workers = n
@@ -210,9 +212,9 @@ func StatFilesPar(paths []string) []StatItem {
 		}
 		return out
 	}
-	workers := runtime.GOMAXPROCS(0) * 2
-	if workers > 32 {
-		workers = 32
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
 	}
 	if workers > n {
 		workers = n
@@ -263,9 +265,9 @@ func WriteFilesPar(items []WriteFileItem) WriteResult {
 		return WriteResult{Ok: true, Error: ""}
 	}
 	errs := make([]string, n)
-	workers := runtime.GOMAXPROCS(0) * 2
-	if workers > 32 {
-		workers = 32
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
 	}
 	if workers > n {
 		workers = n
@@ -306,9 +308,9 @@ func WriteOutputsPar(outputDir string, quiet bool, items []WriteOutputItem) Writ
 		return WriteResult{Ok: false, Error: "mu: failed to create " + outputDir + ": " + err.Error()}
 	}
 	errs := make([]string, n)
-	workers := runtime.GOMAXPROCS(0) * 2
-	if workers > 32 {
-		workers = 32
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
 	}
 	if workers > n {
 		workers = n
@@ -2043,19 +2045,21 @@ func RunDag[Env, Res any](
 		}
 	}
 
-	// Compute critical-path height priority (longest hop chain to sink first, tie-break by source size).
-	// Input nodes are topologically ordered (dep < node).
-	cpHeight := make([]int64, n)
+	// Size-weighted critical-path priority: schedule nodes blocking the heaviest
+	// downstream chains first. Input nodes are topologically ordered (dep < node).
 	cpWeight := make([]int64, n)
 	for i := n - 1; i >= 0; i-- {
-		maxH := int64(0)
+		maxW := int64(0)
 		for k := revOffsets[i]; k < revOffsets[i+1]; k++ {
-			if h := cpHeight[revFlat[k]]; h > maxH {
-				maxH = h
+			if w := cpWeight[revFlat[k]]; w > maxW {
+				maxW = w
 			}
 		}
-		cpHeight[i] = maxH + 1
-		cpWeight[i] = cpHeight[i]*10000000 + priorities[i]
+		selfW := priorities[i]
+		if selfW < 256 {
+			selfW = 256
+		}
+		cpWeight[i] = selfW + maxW
 	}
 
 	// Max-heap ordered by cpWeight[node] so critical-path & heavy modules start first.

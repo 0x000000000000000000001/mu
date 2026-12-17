@@ -170,6 +170,7 @@ stripPrefix pfx s =
 
 runCompile :: CompileCfg -> Effect Unit
 runCompile cfg = do
+  Host.enableBatchMode
   let
     opts =
       (defaultCompileOptions cfg.outputDir)
@@ -196,6 +197,7 @@ runCompile cfg = do
         else
           pure unit
         Host.finishProfile
+        Host.exitCode 0
 
 reportErrors :: Boolean -> Array Diagnostic -> Array Diagnostic -> Effect Unit
 reportErrors jsonErrors warnings diags = do
