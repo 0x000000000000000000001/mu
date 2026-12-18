@@ -41,8 +41,9 @@ optimizeCoreFnDeclsWithOpts skipUsage perf modName decls =
     applied = map optBindApply decls
     inlined = inlineSingleUseDicts modName applied
     csed = optimizeCSE perf modName inlined
+    renamed = renameShadowedLocals csed
   in
-    if skipUsage then csed else annotateUsageDecls csed
+    if skipUsage then renamed else annotateUsageDecls renamed
 
 --------------------------------------------------------------------------------
 -- 1. Data.Function.apply / applyFlipped elimination
@@ -1109,3 +1110,271 @@ flattenBindList root =
                 _ -> Array.snoc s1 l
             in
               go s2 chunks curr
+
+--------------------------------------------------------------------------------
+-- 4. Alpha-rename local binders that shadow top-level declarations
+--------------------------------------------------------------------------------
+
+-- | PureScript CoreFn guarantees that local binders never share the same name
+-- | as a top-level declaration in the same module (PBO resolves qualified
+-- | same-module references against the local binder table first, so an
+-- | unrenamed local `f` would capture `CurrentModule.f`).
+renameShadowedLocals :: Array Bind -> Array Bind
+renameShadowedLocals decls =
+  let
+    topNames = foldl addTopNames Set.empty decls
+  in
+    map (renameTopBind topNames) decls
+  where
+  addTopNames acc = case _ of
+    NonRec _ ident _ -> Set.insert ident acc
+    Rec bs -> foldl (\s b -> Set.insert b.ident s) acc bs
+
+  renameTopBind topNames = case _ of
+    NonRec ann ident expr ->
+      if exprHasTopShadow topNames expr then
+        let avoid0 = Set.union topNames (collectExprBinders expr)
+        in NonRec ann ident (renameExpr topNames avoid0 Map.empty expr).expr
+      else
+        NonRec ann ident expr
+    Rec bs ->
+      Rec (map (\b ->
+        if exprHasTopShadow topNames b.expr then
+          let avoid0 = Set.union topNames (collectExprBinders b.expr)
+          in b { expr = (renameExpr topNames avoid0 Map.empty b.expr).expr }
+        else
+          b
+      ) bs)
+
+exprHasTopShadow :: Set String -> Expr -> Boolean
+exprHasTopShadow topNames = go
+  where
+  go = case _ of
+    Var _ _ -> false
+    Constructor _ _ _ _ -> false
+    Literal _ lit -> goLit lit
+    Accessor _ _ e -> go e
+    ObjectUpdate _ e _ fs -> go e || Array.any (\(Tuple _ v) -> go v) fs
+    Abs _ arg body -> Set.member arg topNames || go body
+    App _ f x -> go f || go x
+    TypeApp _ e _ -> go e
+    Case _ scs alts -> Array.any go scs || Array.any goAlt alts
+    Let _ bs body -> Array.any goBind bs || go body
+  goLit = case _ of
+    ArrayLiteral xs -> Array.any go xs
+    ObjectLiteral fs -> Array.any (\(Tuple _ v) -> go v) fs
+    _ -> false
+  goBind = case _ of
+    NonRec _ ident e -> Set.member ident topNames || go e
+    Rec bs -> Array.any (\b -> Set.member b.ident topNames || go b.expr) bs
+  goAlt (CaseAlternative binders rhs) =
+    Array.any goBinder binders || case rhs of
+      Right e -> go e
+      Left gs -> Array.any (\(Tuple g e) -> go g || go e) gs
+  goBinder = case _ of
+    NullBinder _ -> false
+    VarBinder _ v -> Set.member v topNames
+    NamedBinder _ v inner -> Set.member v topNames || goBinder inner
+    ConstructorBinder _ _ _ bs -> Array.any goBinder bs
+    LiteralBinder _ lit -> case lit of
+      ArrayLiteral bs -> Array.any goBinder bs
+      ObjectLiteral fs -> Array.any (\(Tuple _ b) -> goBinder b) fs
+      _ -> false
+
+collectExprBinders :: Expr -> Set String
+collectExprBinders = go Set.empty
+  where
+  go acc = case _ of
+    Var _ _ -> acc
+    Constructor _ _ _ _ -> acc
+    Literal _ lit -> goLit acc lit
+    Accessor _ _ e -> go acc e
+    ObjectUpdate _ e _ fs -> foldl (\a (Tuple _ v) -> go a v) (go acc e) fs
+    Abs _ arg body -> go (Set.insert arg acc) body
+    App _ f x -> go (go acc f) x
+    TypeApp _ e _ -> go acc e
+    Case _ scs alts -> foldl goAlt (foldl go acc scs) alts
+    Let _ bs body -> go (foldl goBind acc bs) body
+  goLit acc = case _ of
+    ArrayLiteral xs -> foldl go acc xs
+    ObjectLiteral fs -> foldl (\a (Tuple _ v) -> go a v) acc fs
+    _ -> acc
+  goBind acc = case _ of
+    NonRec _ ident e -> go (Set.insert ident acc) e
+    Rec bs -> foldl (\a b -> go (Set.insert b.ident a) b.expr) acc bs
+  goAlt acc (CaseAlternative binders rhs) =
+    let acc1 = foldl goBinder acc binders
+    in case rhs of
+      Right e -> go acc1 e
+      Left gs -> foldl (\a (Tuple g e) -> go (go a g) e) acc1 gs
+  goBinder acc = case _ of
+    NullBinder _ -> acc
+    VarBinder _ v -> Set.insert v acc
+    NamedBinder _ v inner -> goBinder (Set.insert v acc) inner
+    ConstructorBinder _ _ _ bs -> foldl goBinder acc bs
+    LiteralBinder _ lit -> case lit of
+      ArrayLiteral bs -> foldl goBinder acc bs
+      ObjectLiteral fs -> foldl (\a (Tuple _ b) -> goBinder a b) acc fs
+      _ -> acc
+
+allocFreshShadow :: Set String -> String -> { name :: String, avoid :: Set String }
+allocFreshShadow avoid base = loop 1
+  where
+  loop n =
+    let cand = base <> "$" <> show n
+    in
+      if Set.member cand avoid then loop (n + 1)
+      else { name: cand, avoid: Set.insert cand avoid }
+
+renameExpr :: Set String -> Set String -> Map String String -> Expr -> { expr :: Expr, avoid :: Set String }
+renameExpr topNames avoid0 env0 = go avoid0 env0
+  where
+  go avoid env = case _ of
+    Var ann (Qualified Nothing name) ->
+      case Map.lookup name env of
+        Just name' -> { expr: Var ann (Qualified Nothing name'), avoid }
+        Nothing -> { expr: Var ann (Qualified Nothing name), avoid }
+    Var ann q -> { expr: Var ann q, avoid }
+    Constructor ann tn cn fields -> { expr: Constructor ann tn cn fields, avoid }
+    Literal ann lit ->
+      let r = goLit avoid env lit
+      in { expr: Literal ann r.lit, avoid: r.avoid }
+    Accessor ann field e ->
+      let r = go avoid env e
+      in { expr: Accessor ann field r.expr, avoid: r.avoid }
+    ObjectUpdate ann base copy fields ->
+      let
+        rb = go avoid env base
+        rf = foldl (\st (Tuple k v) ->
+          let rv = go st.avoid env v
+          in { fields: Array.snoc st.fields (Tuple k rv.expr), avoid: rv.avoid }
+        ) { fields: [], avoid: rb.avoid } fields
+      in { expr: ObjectUpdate ann rb.expr copy rf.fields, avoid: rf.avoid }
+    Abs ann arg body ->
+      if Set.member arg topNames then
+        let
+          fr = allocFreshShadow avoid arg
+          rb = go fr.avoid (Map.insert arg fr.name env) body
+        in { expr: Abs ann fr.name rb.expr, avoid: rb.avoid }
+      else
+        let rb = go avoid (Map.delete arg env) body
+        in { expr: Abs ann arg rb.expr, avoid: rb.avoid }
+    App ann f x ->
+      let
+        rf = go avoid env f
+        rx = go rf.avoid env x
+      in { expr: App ann rf.expr rx.expr, avoid: rx.avoid }
+    TypeApp ann e ty ->
+      let re = go avoid env e
+      in { expr: TypeApp ann re.expr ty, avoid: re.avoid }
+    Case ann scs alts ->
+      let
+        rs = foldl (\st s ->
+          let r = go st.avoid env s
+          in { scs: Array.snoc st.scs r.expr, avoid: r.avoid }
+        ) { scs: [], avoid } scs
+        ra = foldl (\st alt ->
+          let r = goAlt st.avoid env alt
+          in { alts: Array.snoc st.alts r.alt, avoid: r.avoid }
+        ) { alts: [], avoid: rs.avoid } alts
+      in { expr: Case ann rs.scs ra.alts, avoid: ra.avoid }
+    Let ann binds body ->
+      let
+        rb = foldl stepBind { binds: [], avoid, env } binds
+        rbody = go rb.avoid rb.env body
+      in { expr: Let ann rb.binds rbody.expr, avoid: rbody.avoid }
+
+  stepBind st = case _ of
+    NonRec bann ident rhs ->
+      let rrhs = go st.avoid st.env rhs
+      in
+        if Set.member ident topNames then
+          let fr = allocFreshShadow rrhs.avoid ident
+          in { binds: Array.snoc st.binds (NonRec bann fr.name rrhs.expr), avoid: fr.avoid, env: Map.insert ident fr.name st.env }
+        else
+          { binds: Array.snoc st.binds (NonRec bann ident rrhs.expr), avoid: rrhs.avoid, env: Map.delete ident st.env }
+    Rec bs ->
+      let
+        prep = foldl (\p b ->
+          if Set.member b.ident topNames then
+            let fr = allocFreshShadow p.avoid b.ident
+            in { items: Array.snoc p.items (b { ident = fr.name }), avoid: fr.avoid, env: Map.insert b.ident fr.name p.env }
+          else
+            { items: Array.snoc p.items b, avoid: p.avoid, env: Map.delete b.ident p.env }
+        ) { items: [], avoid: st.avoid, env: st.env } bs
+        done = foldl (\d b ->
+          let re = go d.avoid prep.env b.expr
+          in { items: Array.snoc d.items (b { expr = re.expr }), avoid: re.avoid }
+        ) { items: [], avoid: prep.avoid } prep.items
+      in { binds: Array.snoc st.binds (Rec done.items), avoid: done.avoid, env: prep.env }
+
+  goLit avoid env = case _ of
+    ArrayLiteral xs ->
+      let r = foldl (\st x -> let rx = go st.avoid env x in { xs: Array.snoc st.xs rx.expr, avoid: rx.avoid }) { xs: [], avoid } xs
+      in { lit: ArrayLiteral r.xs, avoid: r.avoid }
+    ObjectLiteral fs ->
+      let r = foldl (\st (Tuple k v) -> let rv = go st.avoid env v in { fs: Array.snoc st.fs (Tuple k rv.expr), avoid: rv.avoid }) { fs: [], avoid } fs
+      in { lit: ObjectLiteral r.fs, avoid: r.avoid }
+    other -> { lit: other, avoid }
+
+  goAlt avoid env (CaseAlternative binders rhs) =
+    let
+      rb = foldl (\st b ->
+        let r = goBinder st.avoid st.env b
+        in { binders: Array.snoc st.binders r.binder, avoid: r.avoid, env: r.env }
+      ) { binders: [], avoid, env } binders
+    in case rhs of
+      Right e ->
+        let re = go rb.avoid rb.env e
+        in { alt: CaseAlternative rb.binders (Right re.expr), avoid: re.avoid }
+      Left gs ->
+        let
+          rg = foldl (\st (Tuple g e) ->
+            let
+              r1 = go st.avoid rb.env g
+              r2 = go r1.avoid rb.env e
+            in { gs: Array.snoc st.gs (Tuple r1.expr r2.expr), avoid: r2.avoid }
+          ) { gs: [], avoid: rb.avoid } gs
+        in { alt: CaseAlternative rb.binders (Left rg.gs), avoid: rg.avoid }
+
+  goBinder avoid env = case _ of
+    NullBinder bann -> { binder: NullBinder bann, avoid, env }
+    VarBinder bann v ->
+      if Set.member v topNames then
+        let fr = allocFreshShadow avoid v
+        in { binder: VarBinder bann fr.name, avoid: fr.avoid, env: Map.insert v fr.name env }
+      else
+        { binder: VarBinder bann v, avoid, env: Map.delete v env }
+    NamedBinder bann v inner ->
+      let
+        Tuple v' (Tuple av1 env1) =
+          if Set.member v topNames then
+            let fr = allocFreshShadow avoid v
+            in Tuple fr.name (Tuple fr.avoid (Map.insert v fr.name env))
+          else
+            Tuple v (Tuple avoid (Map.delete v env))
+        ri = goBinder av1 env1 inner
+      in { binder: NamedBinder bann v' ri.binder, avoid: ri.avoid, env: ri.env }
+    ConstructorBinder bann tn cn bs ->
+      let
+        rb = foldl (\st b ->
+          let r = goBinder st.avoid st.env b
+          in { bs: Array.snoc st.bs r.binder, avoid: r.avoid, env: r.env }
+        ) { bs: [], avoid, env } bs
+      in { binder: ConstructorBinder bann tn cn rb.bs, avoid: rb.avoid, env: rb.env }
+    LiteralBinder bann lit -> case lit of
+      ArrayLiteral bs ->
+        let
+          rb = foldl (\st b ->
+            let r = goBinder st.avoid st.env b
+            in { bs: Array.snoc st.bs r.binder, avoid: r.avoid, env: r.env }
+          ) { bs: [], avoid, env } bs
+        in { binder: LiteralBinder bann (ArrayLiteral rb.bs), avoid: rb.avoid, env: rb.env }
+      ObjectLiteral fs ->
+        let
+          rf = foldl (\st (Tuple k b) ->
+            let r = goBinder st.avoid st.env b
+            in { fs: Array.snoc st.fs (Tuple k r.binder), avoid: r.avoid, env: r.env }
+          ) { fs: [], avoid, env } fs
+        in { binder: LiteralBinder bann (ObjectLiteral rf.fs), avoid: rf.avoid, env: rf.env }
+      other -> { binder: LiteralBinder bann other, avoid, env }

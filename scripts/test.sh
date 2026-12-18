@@ -1192,6 +1192,11 @@ negZero :: Number
 negZero = -0.0
 posZero :: Number
 posZero = 0.0
+topOp :: Int -> Int -> Int
+topOp a _ = a
+infixl 6 topOp as %
+useShadowedTop :: Int -> Int -> Int
+useShadowedTop a b = let topOp = 99 in a % b
 EOF
 if "$MU_BIN" compile "$TMP/comments-reexports/src/ModZ.purs" "$TMP/comments-reexports/src/ModA.purs" "$TMP/comments-reexports/src/Hub.purs" -o "$TMP/comments-reexports/out" >/dev/null 2>&1; then
   if python3 - "$TMP/comments-reexports/out/Hub/corefn.json" <<'PY'
@@ -1209,6 +1214,12 @@ nz = decls["negZero"]["value"]["value"]
 pz = decls["posZero"]["value"]["value"]
 assert nz == 0.0 and math.copysign(1.0, nz) == -1.0, f"expected -0.0, got {nz!r}"
 assert pz == 0.0 and math.copysign(1.0, pz) == 1.0, f"expected +0.0, got {pz!r}"
+# Verify local binder shadowing top-level `topOp` is renamed away from `topOp`
+let_node = decls["useShadowedTop"]["body"]["body"]
+assert let_node["type"] == "Let"
+local_id = let_node["binds"][0]["identifier"]
+assert local_id != "topOp", f"local binder still shadows top-level topOp: {local_id}"
+assert '"moduleName": ["Hub"]' in json.dumps(let_node["expression"]) or let_node["expression"]["abstraction"]["abstraction"]["value"] == {"moduleName": ["Hub"], "identifier": "topOp"}
 PY
   then
     ok "module header comments preserved and reExports emitted in canonical sorted order"
