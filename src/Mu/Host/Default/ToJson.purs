@@ -467,12 +467,17 @@ writeBinderField tb b0 (Tuple k v) =
   in
     Host.sbWrite b4 "]"
 
+formatJsonNumber :: Number -> String
+formatJsonNumber n =
+  if n == 0.0 && (1.0 / n) < 0.0 then "-0.0"
+  else show n
+
 writeExprLit :: Host.TypeTableBuf -> Host.StrBuf -> Literal Expr -> Host.StrBuf
 writeExprLit tb b0 = case _ of
   IntLiteral n ->
     Host.sbWrite (Host.sbWriteInt (Host.sbWrite b0 "{\"literalType\":\"IntLiteral\",\"value\":") n) "}"
   NumberLiteral n ->
-    Host.sbWrite (Host.sbWrite (Host.sbWrite b0 "{\"literalType\":\"NumberLiteral\",\"value\":") (show n)) "}"
+    Host.sbWrite (Host.sbWrite (Host.sbWrite b0 "{\"literalType\":\"NumberLiteral\",\"value\":") (formatJsonNumber n)) "}"
   StringLiteral s ->
     Host.sbWrite (Host.sbWriteJsonStr (Host.sbWrite b0 "{\"literalType\":\"StringLiteral\",\"value\":") s) "}"
   CharLiteral c ->
@@ -502,7 +507,7 @@ writeBinderLit tb b0 = case _ of
   IntLiteral n ->
     Host.sbWrite (Host.sbWriteInt (Host.sbWrite b0 "{\"literalType\":\"IntLiteral\",\"value\":") n) "}"
   NumberLiteral n ->
-    Host.sbWrite (Host.sbWrite (Host.sbWrite b0 "{\"literalType\":\"NumberLiteral\",\"value\":") (show n)) "}"
+    Host.sbWrite (Host.sbWrite (Host.sbWrite b0 "{\"literalType\":\"NumberLiteral\",\"value\":") (formatJsonNumber n)) "}"
   StringLiteral s ->
     Host.sbWrite (Host.sbWriteJsonStr (Host.sbWrite b0 "{\"literalType\":\"StringLiteral\",\"value\":") s) "}"
   CharLiteral c ->
