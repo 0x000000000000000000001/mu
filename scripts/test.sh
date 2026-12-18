@@ -1144,5 +1144,50 @@ else
   ko "general regressions fixture failed to compile"
 fi
 
+echo "=== 18. Module header comments (@inline directives) & canonical sorted reExports ==="
+mkdir -p "$TMP/comments-reexports/src"
+cat << 'EOF' > "$TMP/comments-reexports/src/ModZ.purs"
+module ModZ (zVal) where
+zVal :: Int
+zVal = 1
+EOF
+cat << 'EOF' > "$TMP/comments-reexports/src/ModA.purs"
+module ModA (aVal) where
+aVal :: Int
+aVal = 2
+EOF
+cat << 'EOF' > "$TMP/comments-reexports/src/Hub.purs"
+-- @inline export hubVal always
+{- block {- nested -} note -}
+
+-- trailing header comment
+module Hub (hubVal, module ModZ, module ModA) where
+import ModZ (zVal)
+import ModA (aVal)
+-- body comment (must not appear in module.comments)
+hubVal :: Int
+hubVal = 3
+EOF
+if "$MU_BIN" compile "$TMP/comments-reexports/src/ModZ.purs" "$TMP/comments-reexports/src/ModA.purs" "$TMP/comments-reexports/src/Hub.purs" -o "$TMP/comments-reexports/out" >/dev/null 2>&1; then
+  if python3 - "$TMP/comments-reexports/out/Hub/corefn.json" <<'PY'
+import json, sys
+raw = open(sys.argv[1]).read()
+doc = json.loads(raw)
+assert doc["comments"] == [
+    {"LineComment": " @inline export hubVal always"},
+    {"BlockComment": " block {- nested -} note "},
+    {"LineComment": " trailing header comment"},
+], f"unexpected comments: {doc['comments']}"
+assert list(doc["reExports"].keys()) == ["ModA", "ModZ"], f"reExports not sorted: {list(doc['reExports'].keys())}"
+PY
+  then
+    ok "module header comments preserved and reExports emitted in canonical sorted order"
+  else
+    ko "module header comments or sorted reExports mismatch in corefn.json"
+  fi
+else
+  ko "comments/reExports fixture failed to compile"
+fi
+
 echo "=== Summary: $pass passed, $fail failed ==="
 [[ "$fail" -eq 0 ]]

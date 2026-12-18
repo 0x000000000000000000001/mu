@@ -14,7 +14,7 @@ import Data.Map as Map
 import Data.Maybe (Maybe(..))
 import Data.String.CodeUnits as CU
 import Data.Tuple (Tuple(..))
-import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ClassDecl, ConstructorType(..), CoreFnType(..), DataConstructor, DataDecl, Expr(..), Literal(..), Meta(..), Module, Qualified(..), SourceSpan)
+import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ClassDecl, Comment(..), ConstructorType(..), CoreFnType(..), DataConstructor, DataDecl, Expr(..), Literal(..), Meta(..), Module, Qualified(..), SourceSpan)
 import Mu.Pure (ChunkBuf, MuPerfOps, PtrMemo, emptyBuf, finishBuf, ptrMemoApply, purePerfOps, pushBuf)
 import Mu.Pure as Pure
 
@@ -376,7 +376,11 @@ moduleToJsonWith perf mod =
     b4 = case Array.uncons mod.classDecls of
       Nothing -> b3
       Just { head, tail } -> foldl (\b c -> writeClassDecl tl (sbWrite b ",") c) (writeClassDecl tl b3 head) tail
-    b5 = sbWrite b4 "],\"comments\":[],\"dataDecls\":["
+    b4c = sbWrite b4 "],\"comments\":["
+    b4d = case Array.uncons mod.comments of
+      Nothing -> b4c
+      Just { head, tail } -> foldl (\b c -> writeComment (sbWrite b ",") c) (writeComment b4c head) tail
+    b5 = sbWrite b4d "],\"dataDecls\":["
     b6 = case Array.uncons mod.dataDecls of
       Nothing -> b5
       Just { head, tail } -> foldl (\b d -> writeDataDecl tl (sbWrite b ",") d) (writeDataDecl tl b5 head) tail
@@ -413,6 +417,11 @@ moduleToJsonWith perf mod =
     b27 = sbWrite b26 "}"
   in
     sbFinish b27
+
+writeComment :: JsonBuf -> Comment -> JsonBuf
+writeComment b0 = case _ of
+  LineComment s -> sbWrite (sbWriteJsonStr (sbWrite b0 "{\"LineComment\":") s) "}"
+  BlockComment s -> sbWrite (sbWriteJsonStr (sbWrite b0 "{\"BlockComment\":") s) "}"
 
 writeForeignAnn :: TypeLookup -> JsonBuf -> Tuple Ann String -> JsonBuf
 writeForeignAnn tl b0 (Tuple ann ident) =

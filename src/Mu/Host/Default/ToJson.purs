@@ -11,7 +11,7 @@ import Data.Foldable (foldl)
 import Data.Maybe (Maybe(..))
 import Data.String.CodeUnits as CU
 import Data.Tuple (Tuple(..))
-import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ClassDecl, ConstructorType(..), CoreFnType(..), DataConstructor, DataDecl, Expr(..), Literal(..), Meta(..), Module, Qualified(..), SourceSpan)
+import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ClassDecl, Comment(..), ConstructorType(..), CoreFnType(..), DataConstructor, DataDecl, Expr(..), Literal(..), Meta(..), Module, Qualified(..), SourceSpan)
 import Mu.FFI.Host as Host
 
 -- | Intern a CoreFnType bottom-up using Go-backed TypeTableBuf (zero intermediate string allocs).
@@ -184,7 +184,11 @@ moduleToJson mod =
     b4 = case Array.uncons mod.classDecls of
       Nothing -> b3
       Just { head, tail } -> foldl (\b c -> writeClassDecl tb (Host.sbWrite b ",") c) (writeClassDecl tb b3 head) tail
-    b5 = Host.sbWrite b4 "],\"comments\":[],\"dataDecls\":["
+    b4c = Host.sbWrite b4 "],\"comments\":["
+    b4d = case Array.uncons mod.comments of
+      Nothing -> b4c
+      Just { head, tail } -> foldl (\b c -> writeComment (Host.sbWrite b ",") c) (writeComment b4c head) tail
+    b5 = Host.sbWrite b4d "],\"dataDecls\":["
     b6 = case Array.uncons mod.dataDecls of
       Nothing -> b5
       Just { head, tail } -> foldl (\b d -> writeDataDecl tb (Host.sbWrite b ",") d) (writeDataDecl tb b5 head) tail
@@ -221,6 +225,11 @@ moduleToJson mod =
     b27 = Host.sbWrite b26 "}"
   in
     Host.sbFinish b27
+
+writeComment :: Host.StrBuf -> Comment -> Host.StrBuf
+writeComment b0 = case _ of
+  LineComment s -> Host.sbWrite (Host.sbWriteJsonStr (Host.sbWrite b0 "{\"LineComment\":") s) "}"
+  BlockComment s -> Host.sbWrite (Host.sbWriteJsonStr (Host.sbWrite b0 "{\"BlockComment\":") s) "}"
 
 writeForeignAnn :: Host.TypeTableBuf -> Host.StrBuf -> Tuple Ann String -> Host.StrBuf
 writeForeignAnn tb b0 (Tuple ann ident) =

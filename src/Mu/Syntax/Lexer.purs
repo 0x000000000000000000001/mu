@@ -1,6 +1,7 @@
 module Mu.Syntax.Lexer
   ( tokenize
   , tokenizeWith
+  , extractLeadingComments
   ) where
 
 import Prelude
@@ -9,9 +10,54 @@ import Data.Array as Array
 import Data.Either (Either(..))
 import Data.Int as Int
 import Data.Maybe (Maybe(..))
+import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
+import Mu.CoreFn.Types (Comment(..))
 import Mu.Pure (ChunkBuf, MuPerfOps, emptyBuf, finishBuf, purePerfOps, pushBuf)
 import Mu.Syntax.Token (Token(..), TokenKind(..))
+
+-- | Extract all leading line and block comments before the first token (`module`).
+-- | Matches PureScript CoreFn's `module.comments` field (used by PBO `-- @inline` directives).
+extractLeadingComments :: String -> Array Comment
+extractLeadingComments src = go 0 []
+  where
+  len = SCU.length src
+
+  go i acc
+    | i >= len = acc
+    | otherwise = case SCU.charAt i src of
+        Just ' ' -> go (i + 1) acc
+        Just '\t' -> go (i + 1) acc
+        Just '\r' -> go (i + 1) acc
+        Just '\n' -> go (i + 1) acc
+        Just '-' | SCU.charAt (i + 1) src == Just '-' ->
+          let
+            endIdx = scanLine (i + 2)
+            textEnd =
+              if endIdx > i + 2 && SCU.charAt (endIdx - 1) src == Just '\r' then endIdx - 1
+              else endIdx
+            nextIdx = if endIdx < len && SCU.charAt endIdx src == Just '\n' then endIdx + 1 else endIdx
+          in
+            go nextIdx (Array.snoc acc (LineComment (SCU.slice (i + 2) textEnd src)))
+        Just '{' | SCU.charAt (i + 1) src == Just '-' ->
+          case scanBlock (i + 2) 1 of
+            Nothing -> acc
+            Just closeIdx ->
+              go (closeIdx + 2) (Array.snoc acc (BlockComment (SCU.slice (i + 2) closeIdx src)))
+        _ -> acc
+
+  scanLine j
+    | j >= len = j
+    | SCU.charAt j src == Just '\n' = j
+    | otherwise = scanLine (j + 1)
+
+  scanBlock j depth
+    | j >= len = Nothing
+    | SCU.charAt j src == Just '{' && SCU.charAt (j + 1) src == Just '-' =
+        scanBlock (j + 2) (depth + 1)
+    | SCU.charAt j src == Just '-' && SCU.charAt (j + 1) src == Just '}' =
+        if depth == 1 then Just j else scanBlock (j + 2) (depth - 1)
+    | otherwise = scanBlock (j + 1) depth
 
 type LexPos =
   { idx :: Int
