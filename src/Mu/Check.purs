@@ -4125,7 +4125,7 @@ checkLamRun ctx span remParams body curTy0 absSteps scruts binders patBound st0 
           TFunc paramTy retTy ->
             case pat of
               PatVar _ name | not (Set.member name patBound) ->
-                let ctx' = insertLocal name { scheme: flattenTopScheme paramTy, qualified: Qualified Nothing name, meta: Nothing } ctx
+                let ctx' = insertLocal name { scheme: monoScheme paramTy, qualified: Qualified Nothing name, meta: Nothing } ctx
                 in checkLamRun ctx' span rest body retTy (Array.snoc absSteps { argName: name, fnTy: curTy }) scruts binders patBound st0
               PatWildcard _ ->
                 let Tuple argName st1 = freshName "_unused" st0
@@ -4307,7 +4307,7 @@ inferLamRun ctx span remParams body absSteps scruts binders patBound st0 =
           annTy0 <- lowerTypeExpr tctx Set.empty Set.empty tyExpr
           let
             Tuple paramTy st1 = instantiateWildcards annTy0 st0
-            ctx' = insertLocal name { scheme: flattenTopScheme paramTy, qualified: Qualified Nothing name, meta: Nothing } ctx
+            ctx' = insertLocal name { scheme: monoScheme paramTy, qualified: Qualified Nothing name, meta: Nothing } ctx
           inferLamRun ctx' span rest body (Array.snoc absSteps { argName: name, paramTy }) scruts binders patBound st1
         PatWildcard _ ->
           let
@@ -4776,7 +4776,7 @@ checkBinder ctx pat expectedTy env st0 = case pat of
     Right (Tuple3 (TNullBinder { span: sp, ty: expectedTy, meta: Nothing }) env st0)
   PatVar sp name ->
     let
-      env' = Map.insert name { scheme: flattenTopScheme expectedTy, qualified: Qualified Nothing name, meta: Nothing } env
+      env' = Map.insert name { scheme: monoScheme expectedTy, qualified: Qualified Nothing name, meta: Nothing } env
     in
       Right (Tuple3 (TVarBinder { span: sp, ty: expectedTy, meta: Nothing } name) env' st0)
   PatInt sp n -> do
@@ -4795,7 +4795,7 @@ checkBinder ctx pat expectedTy env st0 = case pat of
     st1 <- unify sp expectedTy TBoolean st0
     Right (Tuple3 (TLiteralBinder { span: sp, ty: TBoolean, meta: Nothing } (BooleanLiteral b)) env st1)
   PatNamed sp name inner -> do
-    let env1 = Map.insert name { scheme: flattenTopScheme expectedTy, qualified: Qualified Nothing name, meta: Nothing } env
+    let env1 = Map.insert name { scheme: monoScheme expectedTy, qualified: Qualified Nothing name, meta: Nothing } env
     Tuple3 innerCore env2 st1 <- checkBinder ctx inner expectedTy env1 st0
     Right (Tuple3 (TNamedBinder { span: sp, ty: expectedTy, meta: Nothing } name innerCore) env2 st1)
   PatArray sp elemPats -> do

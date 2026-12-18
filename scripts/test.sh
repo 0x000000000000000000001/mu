@@ -978,6 +978,22 @@ kindSym = showK (Proxy :: Proxy "hi")
 
 inferredRes :: Int
 inferredRes = inferredConstraint 0
+
+class Flag (b :: Boolean) where
+  flagInt :: Proxy b -> Int
+
+instance flagTrue :: Flag True where
+  flagInt _ = 1
+
+instance flagFalse :: Flag False where
+  flagInt _ = 0
+
+reifyFlag :: forall r. Boolean -> (forall b. Flag b => Proxy b -> r) -> r
+reifyFlag true k = k (Proxy :: Proxy True)
+reifyFlag false k = k (Proxy :: Proxy False)
+
+reifyRes :: Int
+reifyRes = reifyFlag true flagInt
 EOF
 if "$MU_BIN" compile "$TMP/gen-regress/src/Main.purs" -o "$TMP/gen-regress/out" >/dev/null 2>&1; then
   if python3 - "$TMP/gen-regress/out/Main/corefn.json" <<'PY'
