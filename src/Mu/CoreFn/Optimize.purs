@@ -1040,7 +1040,7 @@ exprCseKey perf tyMemo tyIntern exprMemo exprIntern = go
 
   goLit = case _ of
     IntLiteral i -> "i" <> show i
-    NumberLiteral n -> "n" <> show n
+    NumberLiteral n -> if n == 0.0 && (1.0 / n) < 0.0 then "n-0.0" else "n" <> show n
     StringLiteral s -> "s" <> show (SCU.length s) <> ":" <> s
     CharLiteral c -> "c" <> show (Char.toCharCode c)
     BooleanLiteral b -> if b then "bt" else "bf"
@@ -1064,7 +1064,7 @@ binderCseKey perf = case _ of
   ConstructorBinder _ tn cn args -> "k" <> qnameKey tn <> ":" <> qnameKey cn <> "(" <> perf.joinStrings "," (map (binderCseKey perf) args) <> ")"
   LiteralBinder _ lit -> case lit of
     IntLiteral i -> "i" <> show i
-    NumberLiteral n -> "n" <> show n
+    NumberLiteral n -> if n == 0.0 && (1.0 / n) < 0.0 then "n-0.0" else "n" <> show n
     StringLiteral s -> "s" <> show (SCU.length s) <> ":" <> s
     CharLiteral c -> "c" <> show (Char.toCharCode c)
     BooleanLiteral b -> if b then "bt" else "bf"

@@ -1167,10 +1167,14 @@ import ModA (aVal)
 -- body comment (must not appear in module.comments)
 hubVal :: Int
 hubVal = 3
+negZero :: Number
+negZero = -0.0
+posZero :: Number
+posZero = 0.0
 EOF
 if "$MU_BIN" compile "$TMP/comments-reexports/src/ModZ.purs" "$TMP/comments-reexports/src/ModA.purs" "$TMP/comments-reexports/src/Hub.purs" -o "$TMP/comments-reexports/out" >/dev/null 2>&1; then
   if python3 - "$TMP/comments-reexports/out/Hub/corefn.json" <<'PY'
-import json, sys
+import json, math, sys
 raw = open(sys.argv[1]).read()
 doc = json.loads(raw)
 assert doc["comments"] == [
@@ -1179,6 +1183,11 @@ assert doc["comments"] == [
     {"LineComment": " trailing header comment"},
 ], f"unexpected comments: {doc['comments']}"
 assert list(doc["reExports"].keys()) == ["ModA", "ModZ"], f"reExports not sorted: {list(doc['reExports'].keys())}"
+decls = {d["identifier"]: d["expression"] for d in doc["decls"] if d.get("bindType") == "NonRec"}
+nz = decls["negZero"]["value"]["value"]
+pz = decls["posZero"]["value"]["value"]
+assert nz == 0.0 and math.copysign(1.0, nz) == -1.0, f"expected -0.0, got {nz!r}"
+assert pz == 0.0 and math.copysign(1.0, pz) == 1.0, f"expected +0.0, got {pz!r}"
 PY
   then
     ok "module header comments preserved and reExports emitted in canonical sorted order"
