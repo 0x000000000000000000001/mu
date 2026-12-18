@@ -1011,6 +1011,50 @@ instance eqFieldInst :: (Cons l a tail r, Tag a) => EqField l r where
 
 eqFieldRes :: Int
 eqFieldRes = eqField (Proxy :: Proxy "k") { k: 1 } { k: 1 }
+
+foreign import unsafePartialLocal :: forall a. (Partial => a) -> a
+
+partialHead :: forall a. Partial => Array a -> a
+partialHead [ x ] = x
+
+useUnsafePartialWhere :: Array Int -> Int
+useUnsafePartialWhere xs = run xs
+  where
+    run = unsafePartialLocal partialHead
+
+instance tagStr :: Tag String where
+  tag _ = 8
+
+localAliasPoly :: Int
+localAliasPoly =
+  let t = tag
+      _ = t "hi"
+  in t 1
+
+localAliasUnused :: Int
+localAliasUnused =
+  let _unused = tag
+  in 42
+
+class MakeBox f where
+  makeBox :: Int -> f Int
+
+instance makeBoxArr :: MakeBox Array where
+  makeBox x = [ x ]
+
+class UseBox f where
+  useBox :: f Int -> Int
+
+instance useBoxArr :: UseBox Array where
+  useBox _ = 1
+
+asArrBox :: Array Int -> Int
+asArrBox _ = 2
+
+localMonoShared :: Boolean -> Int
+localMonoShared b =
+  let xs = makeBox 3
+  in if b then asArrBox xs else useBox xs
 EOF
 if "$MU_BIN" compile "$TMP/gen-regress/src/Main.purs" -o "$TMP/gen-regress/out" >/dev/null 2>&1; then
   if python3 - "$TMP/gen-regress/out/Main/corefn.json" <<'PY'

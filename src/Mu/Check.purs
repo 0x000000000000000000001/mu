@@ -4509,13 +4509,38 @@ checkOneLocalSCC ctx bindMap scc st0 = do
                 else TConstrained sc.constraints sc.ty
             Tuple ce' stU <- checkExpr sccCtx lb.span (wrapLetVal lb) expected st
             Right (Tuple3 ce' sc.ty stU)
-          Nothing -> do
-            Tuple3 ce' ty stA <- inferExpr sccCtx (wrapLetVal lb) st
-            stU <- case Map.lookup lb.name sccMetas of
-              Just m -> unify lb.span m ty stA
-              Nothing -> Right stA
-            Right (Tuple3 ce' ty stU)
-        Right (Tuple (Array.snoc xs { lb, expr: ce, ty: finalTy }) stB)
+          Nothing ->
+            case Tuple (not isRec && Array.null lb.params) lb.value of
+              Tuple true (ExprVar varSp mMod vName)
+                | Just info <- lookupVar sccCtx mMod vName
+                , not (Array.null info.scheme.vars) || not (Array.null info.scheme.constraints) ->
+                  let
+                    sc = info.scheme
+                    baseTy = if Array.null sc.constraints then sc.ty else TConstrained sc.constraints sc.ty
+                    ann = { span: varSp, ty: baseTy, meta: info.meta }
+                    baseNode =
+                      if Array.null sc.vars then TVar ann info.qualified
+                      else TInstVar ann info.qualified sc (map TRigid sc.vars)
+                    ce' = applyDictApps varSp sc.ty baseNode sc.constraints
+                  in
+                    Right (Tuple3 ce' sc.ty st)
+              _ -> do
+                Tuple3 ce' ty stA <- inferExpr sccCtx (wrapLetVal lb) st
+                stU <- case Map.lookup lb.name sccMetas of
+                  Just m -> unify lb.span m ty stA
+                  Nothing -> Right stA
+                Right (Tuple3 ce' ty stU)
+        let
+          aliasSc = case Map.lookup lb.name localSigs of
+            Just _ -> Nothing
+            Nothing ->
+              case Tuple (not isRec && Array.null lb.params) lb.value of
+                Tuple true (ExprVar _ mMod vName)
+                  | Just info <- lookupVar sccCtx mMod vName
+                  , not (Array.null info.scheme.vars) || not (Array.null info.scheme.constraints) ->
+                    Just info.scheme
+                _ -> Nothing
+        Right (Tuple (Array.snoc xs { lb, expr: ce, ty: finalTy, aliasSc }) stB)
     )
     (Right (Tuple [] st1))
     lbs
@@ -4551,7 +4576,9 @@ checkOneLocalSCC ctx bindMap scc st0 = do
                 let r = applyExplicitSc Set.empty explicitSc
                 in { item, scheme: r.scheme, metaNames: r.metaNames }
               Nothing ->
-                { item, scheme: monoScheme (applySubst st2.subst item.ty), metaNames: Map.empty }
+                case item.aliasSc of
+                  Just sc -> { item, scheme: sc, metaNames: Map.empty }
+                  Nothing -> { item, scheme: monoScheme (applySubst st2.subst item.ty), metaNames: Map.empty }
           )
           items
       else
@@ -4567,22 +4594,11 @@ checkOneLocalSCC ctx bindMap scc st0 = do
                   let r = applyExplicitSc envMetas explicitSc
                   in { item, scheme: r.scheme, metaNames: r.metaNames }
                 Nothing ->
-                  if not isRec then
-                    let
-                      rawCs = collectTExprConstraints st2.subst item.expr
-                      csSub = map (\c -> c { args = map (applySubst st2.subst) c.args }) rawCs
-                      g = generalizeLocalWithConstraints envMetas st2.subst item.ty csSub
-                      metaToRigid = metaNamesToRigid g.metaNames
-                      csRigid = map (\c -> c { args = map (applySubst metaToRigid) c.args }) csSub
-                      quantSet = Set.fromFoldable g.scheme.vars
-                      residual0 =
-                        selectResidualConstraints item.lb.span st2.subst g.metaNames ctx.allClassesByFqn ctx.instances Set.empty quantSet csRigid
-                      residual1 = simplifyConstraints item.lb.span ctx.allClassesByFqn residual0
-                    in
-                      { item, scheme: g.scheme { constraints = residual1 }, metaNames: g.metaNames }
-                  else
-                    let g = generalizeLocal noGenMetas st2.subst item.ty
-                    in { item, scheme: g.scheme, metaNames: g.metaNames }
+                  case item.aliasSc of
+                    Just sc -> { item, scheme: sc, metaNames: Map.empty }
+                    Nothing ->
+                      let g = generalizeLocal noGenMetas st2.subst item.ty
+                      in { item, scheme: g.scheme, metaNames: g.metaNames }
             )
             items
     outCtx =
@@ -4650,7 +4666,11 @@ collectTExprConstraints subst = go
     TVar _ _ -> []
     TInstVar _ _ _ _ -> []
     TDictApp _ inner c -> Array.cons c (go inner)
-    TAbsDicts _ _ inner -> go inner
+    TAbsDicts _ absCs inner ->
+      let
+        boundSet = Set.fromFoldable (map (showConstraint subst) absCs)
+      in
+        Array.filter (\c -> not (Set.member (showConstraint subst c) boundSet)) (go inner)
     TLiteral _ lit -> case lit of
       ArrayLiteral xs -> Array.concatMap go xs
       ObjectLiteral fs -> Array.concatMap (\(Tuple _ v) -> go v) fs
