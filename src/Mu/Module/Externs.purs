@@ -34,7 +34,7 @@ import Mu.Syntax.Ast (Associativity(..))
 import Mu.Type.Types (Scheme, Ty(..), TyConstraint)
 
 formatVersion :: String
-formatVersion = "mu-externs-v2"
+formatVersion = "mu-externs-v3"
 
 type CachedInsts =
   { localClasses :: Array ClassInfo
@@ -630,10 +630,11 @@ encInstanceInfo :: (String -> String) -> InstanceInfo -> Enc -> Enc
 encInstanceInfo esc ii e =
   encTyArray esc ii.args
     (encConstraintArray esc ii.constraints
-      (emitStrArray esc ii.typeVars
-        (emitStrArray esc ii.classFqn
-          (emitStr esc ii.name
-            (encModName esc ii.modName e)))))
+      (emitArray (\(Tuple k v) acc -> emitStr esc v (emitStr esc k acc)) ii.varKinds
+        (emitStrArray esc ii.typeVars
+          (emitStrArray esc ii.classFqn
+            (emitStr esc ii.name
+              (encModName esc ii.modName e))))))
 
 decInstanceInfo :: DecEnv -> Int -> DecRes InstanceInfo
 decInstanceInfo env i0 = do
@@ -641,9 +642,15 @@ decInstanceInfo env i0 = do
   Tuple name i2 <- decStr env i1
   Tuple classFqn i3 <- decStrArray env i2
   Tuple typeVars i4 <- decStrArray env i3
-  Tuple constraints i5 <- decArray decConstraint env i4
-  Tuple args i6 <- decArray decTy env i5
-  Right (Tuple { modName, name, classFqn, typeVars, constraints, args } i6)
+  Tuple varKinds i5 <- decArray decKindPair env i4
+  Tuple constraints i6 <- decArray decConstraint env i5
+  Tuple args i7 <- decArray decTy env i6
+  Right (Tuple { modName, name, classFqn, typeVars, varKinds, constraints, args } i7)
+  where
+  decKindPair e i = do
+    Tuple k i1 <- decStr e i
+    Tuple v i2 <- decStr e i1
+    Right (Tuple (Tuple k v) i2)
 
 encOpInfo :: (String -> String) -> OpInfo -> Enc -> Enc
 encOpInfo esc oi e =

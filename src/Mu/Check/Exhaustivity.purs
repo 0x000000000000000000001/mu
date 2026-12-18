@@ -1,6 +1,9 @@
 module Mu.Check.Exhaustivity
-  ( ExhaustivityResult
+  ( CtorEnv
+  , ExhaustivityResult
+  , buildCtorEnv
   , checkModuleExhaustivity
+  , exprHasPartialCase
   ) where
 
 import Prelude
@@ -69,6 +72,14 @@ checkModuleExhaustivity modName filePath importedMods localDataDecls localCtors 
         ctx = { modKey, filePath, ctorEnv }
       in
         foldl (checkBind ctx false) { errors: [], warnings: [] } decls
+
+exprHasPartialCase :: CtorEnv -> Expr -> Boolean
+exprHasPartialCase ctorEnv expr =
+  let
+    ctx = { modKey: "", filePath: "", ctorEnv }
+    res = checkExpr ctx false { errors: [], warnings: [] } expr
+  in
+    not (Array.null res.errors)
 
 modKeyFast :: ModuleName -> String
 modKeyFast = case _ of

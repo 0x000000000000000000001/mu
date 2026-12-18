@@ -209,10 +209,11 @@ pDecls st acc = case peekKind st of
     Tuple d st1 <- pClassDecl st
     pDecls st1 (Array.snoc acc (RawDecl d))
   TokInstance -> do
-    Tuple d st1 <- pInstanceDecl false st
+    Tuple d st1 <- pInstanceDecl false (peekCol st + 1) st
     pDecls st1 (Array.snoc acc (RawDecl d))
   TokElse -> do
-    Tuple d st1 <- pInstanceDecl true (advance st)
+    let contCol = peekCol st + 1
+    Tuple d st1 <- pInstanceDecl true contCol (advance st)
     pDecls st1 (Array.snoc acc (RawDecl d))
   TokDerive -> do
     Tuple d st1 <- pDeriveDecl st
@@ -467,10 +468,9 @@ pClassMembers memCol st acc = case peekToken st of
       pClassMembers memCol st3 (Array.snoc acc m)
 
 -- | `[else] instance [name ::] [Constraints =>] ClassName args... [where methods...]`
-pInstanceDecl :: Boolean -> P Decl
-pInstanceDecl isElse st0 = do
+pInstanceDecl :: Boolean -> Int -> P Decl
+pInstanceDecl isElse contCol st0 = do
   Tuple instTok st1 <- expect TokInstance st0
-  let contCol = (tokenSpan instTok).start.column + 1
   -- Optional explicit name `foo ::`
   Tuple instName st2 <- case peekKind st1 of
     TokLower n ->
@@ -1095,7 +1095,7 @@ pTypeAtom st = case peekToken st of
       let st1 = advance st
       in case peekToken st1 of
         Just nTok -> case tokenKind nTok of
-          TokInt n -> Right (Tuple (TyInt (mergeSpan (tokenSpan tok) (tokenSpan nTok)) (show (negate n))) (advance st1))
+          TokInt n -> Right (Tuple (TyInt (mergeSpan (tokenSpan tok) (tokenSpan nTok)) (if n == 0 then "0" else "-" <> show n)) (advance st1))
           TokBigInt s -> Right (Tuple (TyInt (mergeSpan (tokenSpan tok) (tokenSpan nTok)) ("-" <> s)) (advance st1))
           _ -> Left (spanErr (tokenSpan tok) "expected type")
         Nothing -> Left (spanErr (tokenSpan tok) "expected type")

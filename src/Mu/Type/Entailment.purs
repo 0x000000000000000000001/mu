@@ -13,6 +13,7 @@ module Mu.Type.Entailment
   , solveConstraintCached
   , expandGivens
   , improveConstraints
+  , sortFieldsByName
   ) where
 
 import Prelude
@@ -32,7 +33,7 @@ import Mu.CoreFn.Types (Bind(..), Binder(..), CaseAlternative(..), ConstructorTy
 import Mu.Pure (ChunkBuf, MuPerfOps, PtrMemo, StrInterner, emptyBuf, finishBuf, internStr, ptrMemoApply, purePerfOps, pushBuf)
 import Mu.Pure as Pure
 import Mu.Module.Interface (ClassInfo, InstanceInfo)
-import Mu.Type.Types (TyConstraint, Subst, Ty(..), applySubst, emptySubst, hasFreeMeta, hasOuterFreeMeta, mkAdtApp, showConstraint, substRigid, substRigidConstraint, tyToCoreFnMemoWithSize, tyToCoreFnWith)
+import Mu.Type.Types (TyConstraint, Subst, Ty(..), applySubst, emptySubst, hasFreeMeta, hasOuterFreeMeta, mkAdtApp, showConstraint, showTy, substRigid, substRigidConstraint, tyToCoreFnMemoWithSize, tyToCoreFnWith)
 import Mu.Type.Unify (UnifyState, emptyUnifyState, freshMeta, unify)
 
 type GivenDict =
@@ -661,6 +662,7 @@ solveRec depth span classMap givens instances forbidNames wanted cache0 =
           if inst.classFqn == wanted.classFqn && Array.length inst.args == Array.length wanted.args then
             case matchConstraintArgs (Set.fromFoldable inst.typeVars) inst.args wanted.args of
               Nothing -> goIdx (idx + 1)
+              Just varMap0 | not (varKindsMatch inst.varKinds varMap0) -> goIdx (idx + 1)
               Just varMap0 ->
                 let
                   hasUnbound = Array.any (\v -> not (Map.member v varMap0)) inst.typeVars
@@ -709,7 +711,10 @@ solveRec depth span classMap givens instances forbidNames wanted cache0 =
 
   tryRecordBuiltin =
     if isPrimMagicConstraint wanted.classFqn then
-      Right (Tuple (Var (typedAnn span CFUnit Nothing) (Qualified (Just [ "Prim" ]) "undefined")) cache0)
+      if validatePrimMagic givens wanted then
+        Right (Tuple (Var (typedAnn span CFUnit Nothing) (Qualified (Just [ "Prim" ]) "undefined")) cache0)
+      else
+        Left (SolveNoInstance wanted)
     else case wanted.args of
       [ recTy@(TRecord (TRow fields Nothing)) ]
         | wanted.classFqn == [ "Data", "Eq", "Eq" ] ->
@@ -1360,12 +1365,25 @@ improveConstraintsDepth depth span classMap expGivens instances wanteds st0 =
                 mCls = case Map.lookup (fqnKey c.classFqn) classMap of
                   Just cls | not (Array.null cls.fundeps) -> Just cls
                   _ -> Nothing
+                constraintCanImprove sc =
+                  isPrimImprovable sc.classFqn
+                    || case Map.lookup (fqnKey sc.classFqn) classMap of
+                      Just scCls -> not (Array.null scCls.fundeps)
+                      Nothing -> false
+                tryUniqueCtx =
+                  not isPrim
+                    && case mCls of
+                      Just _ -> false
+                      Nothing ->
+                        case Map.lookup (fqnKey c.classFqn) instances of
+                          Just b -> Array.any (\inst -> Array.any constraintCanImprove inst.constraints) (allBucketInsts b)
+                          Nothing -> false
               in
-                if not isPrim && case mCls of
+                if not isPrim && not tryUniqueCtx && case mCls of
                   Nothing -> true
                   Just _ -> false
                 then Nothing
-                else Just { c, isPrim, mCls, ranFast: false, lastFastArgs: [], ranInst: false, lastInstArgs: [] }
+                else Just { c, isPrim, mCls, tryUniqueCtx, ranFast: false, lastFastArgs: [], ranInst: false, lastInstArgs: [] }
           )
           wanteds
     in
@@ -1374,7 +1392,7 @@ improveConstraintsDepth depth span classMap expGivens instances wanteds st0 =
   where
   loop
     :: Int
-    -> Array { c :: TyConstraint, isPrim :: Boolean, mCls :: Maybe ClassInfo, ranFast :: Boolean, lastFastArgs :: Array Ty, ranInst :: Boolean, lastInstArgs :: Array Ty }
+    -> Array { c :: TyConstraint, isPrim :: Boolean, mCls :: Maybe ClassInfo, tryUniqueCtx :: Boolean, ranFast :: Boolean, lastFastArgs :: Array Ty, ranInst :: Boolean, lastInstArgs :: Array Ty }
     -> UnifyState
     -> Either String UnifyState
   loop fuel items st =
@@ -1429,8 +1447,8 @@ improveConstraintsDepth depth span classMap expGivens instances wanteds st0 =
                       , out: if isDone then out else pushBuf out (item { ranFast = true, lastFastArgs = afterArgs })
                       }
               in
-                -- 1. Built-in Prim.RowList.RowToList / Prim.Row.* / Prim.Symbol.* improvement
-                case (if item.isPrim then improvePrimConstraint span w st else Right (Tuple false st)) of
+                -- 1. Built-in Prim.RowList.RowToList / Prim.Row.* / Prim.Symbol.* / Prim.Int.* improvement
+                case (if item.isPrim then improvePrimConstraint span expGivens w st else Right (Tuple false st)) of
                   Left err -> Left err
                   Right (Tuple ch1 st1) ->
                     if ch1 && not (hasAnyMeta st1.subst w.args) then
@@ -1454,7 +1472,35 @@ improveConstraintsDepth depth span classMap expGivens instances wanteds st0 =
     Right { changed: ch0, st, out } ->
       case item.mCls of
         Nothing ->
-          Right { changed: ch0, st, out: pushBuf out item }
+          if not item.tryUniqueCtx then
+            Right { changed: ch0, st, out: pushBuf out item }
+          else
+            let rawW = item.c
+            in
+              if not (hasAnyMeta st.subst rawW.args) then
+                Right { changed: ch0, st, out }
+              else
+                let curArgs = map (applySubst st.subst) rawW.args
+                in
+                  if item.ranInst && curArgs == item.lastInstArgs then
+                    Right { changed: ch0, st, out: pushBuf out item }
+                  else
+                    let
+                      w = rawW { args = curArgs }
+                      finish chF stF =
+                        let
+                          afterArgs = if chF then map (applySubst stF.subst) rawW.args else curArgs
+                          isDone = chF && not (hasAnyMeta stF.subst afterArgs)
+                        in
+                          Right
+                            { changed: ch0 || chF
+                            , st: stF
+                            , out: if isDone then out else pushBuf out (item { ranInst = true, lastInstArgs = afterArgs })
+                            }
+                    in
+                      case improveFromUniqueInstanceContext depth span classMap expGivens instances w st of
+                        Left err -> Left err
+                        Right (Tuple ch3 st3) -> finish ch3 st3
         Just cls ->
           let
             rawW = item.c
@@ -1487,8 +1533,8 @@ improveConstraintsDepth depth span classMap expGivens instances wanteds st0 =
                         finish ch3 st3
 
 -- | Built-in Prim.* improvement. Precondition: `w.args` already has `st.subst` applied.
-improvePrimConstraint :: SourceSpan -> TyConstraint -> UnifyState -> Either String (Tuple Boolean UnifyState)
-improvePrimConstraint span w st = case w.classFqn of
+improvePrimConstraint :: SourceSpan -> Array GivenDict -> TyConstraint -> UnifyState -> Either String (Tuple Boolean UnifyState)
+improvePrimConstraint span expGivens w st = case w.classFqn of
   [ "Prim", "RowList", "RowToList" ] -> case w.args of
     [ TRow fields Nothing, listArg ] ->
       let
@@ -1625,6 +1671,32 @@ improvePrimConstraint span w st = case w.classFqn of
         else do
           st' <- unify span bothArg computed st
           Right (Tuple true st')
+    [ TAdt [ "Prim", "Symbol", s1 ] [], rightArg, TAdt [ "Prim", "Symbol", both ] [] ] ->
+      let n1 = SCU.length s1
+      in
+        if SCU.length both >= n1 && SCU.take n1 both == s1 then
+          let computed = TAdt [ "Prim", "Symbol", SCU.drop n1 both ] []
+          in
+            if rightArg == computed then Right (Tuple false st)
+            else do
+              st' <- unify span rightArg computed st
+              Right (Tuple true st')
+        else
+          Left ("type error: cannot solve Prim.Symbol.Append \"" <> s1 <> "\" _ \"" <> both <> "\"")
+    [ leftArg, TAdt [ "Prim", "Symbol", s2 ] [], TAdt [ "Prim", "Symbol", both ] [] ] ->
+      let
+        n2 = SCU.length s2
+        nb = SCU.length both
+      in
+        if nb >= n2 && SCU.drop (nb - n2) both == s2 then
+          let computed = TAdt [ "Prim", "Symbol", SCU.take (nb - n2) both ] []
+          in
+            if leftArg == computed then Right (Tuple false st)
+            else do
+              st' <- unify span leftArg computed st
+              Right (Tuple true st')
+        else
+          Left ("type error: cannot solve Prim.Symbol.Append _ \"" <> s2 <> "\" \"" <> both <> "\"")
     _ -> Right (Tuple false st)
   [ "Prim", "Symbol", "Compare" ] -> case w.args of
     [ TAdt [ "Prim", "Symbol", s1 ] [], TAdt [ "Prim", "Symbol", s2 ] [], ordArg ] ->
@@ -1710,18 +1782,16 @@ improvePrimConstraint span w st = case w.classFqn of
         _, _ -> Right (Tuple false st)
     _ -> Right (Tuple false st)
   [ "Prim", "Int", "Compare" ] -> case w.args of
-    [ TAdt [ "Prim", "Int", aStr ] [], TAdt [ "Prim", "Int", bStr ] [], ordArg ] ->
-      case Int.fromString aStr, Int.fromString bStr of
-        Just a, Just b ->
-          let
-            ordCtor = if a < b then "LT" else if a > b then "GT" else "EQ"
-            computed = TAdt [ "Prim", "Ordering", ordCtor ] []
+    [ aArg, bArg, ordArg ] ->
+      case solveIntCompare expGivens aArg bArg of
+        Just ordCtor ->
+          let computed = TAdt [ "Prim", "Ordering", ordCtor ] []
           in
             if ordArg == computed then Right (Tuple false st)
             else do
               st' <- unify span ordArg computed st
               Right (Tuple true st')
-        _, _ -> Right (Tuple false st)
+        Nothing -> Right (Tuple false st)
     _ -> Right (Tuple false st)
   _ -> Right (Tuple false st)
 
@@ -1918,6 +1988,7 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
           in
             case matchConstraintArgs instVars lhsPats lhsActuals of
             Nothing -> Nothing
+            Just varMap | not (varKindsMatch inst.varKinds varMap) -> Nothing
             Just varMap ->
               let
                 varMapSeeded =
@@ -2258,6 +2329,250 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
 spanPrefix :: SourceSpan -> String
 spanPrefix sp =
   sp.name <> ":" <> show sp.start.line <> ":" <> show sp.start.column <> ": type error: "
+
+inferTyKindTag :: Ty -> Maybe String
+inferTyKindTag = case _ of
+  TInt -> Just "Type"
+  TNumber -> Just "Type"
+  TString -> Just "Type"
+  TBoolean -> Just "Type"
+  TChar -> Just "Type"
+  TUnit -> Just "Type"
+  TArray _ -> Just "Type"
+  TFunc _ _ -> Just "Type"
+  TRecord _ -> Just "Type"
+  TRow _ _ -> Just "Row"
+  TAdt [ "Prim", "Symbol", _ ] [] -> Just "Symbol"
+  TAdt [ "Prim", "Int", _ ] [] -> Just "Int"
+  TAdt [ "Prim", "Boolean", _ ] [] -> Just "Boolean"
+  TAdt [ "Prim", "Ordering", _ ] [] -> Just "Ordering"
+  TAdt [ "Prim", "RowList", _ ] _ -> Just "RowList"
+  TAdt _ _ -> Just "Type"
+  _ -> Nothing
+
+varKindsMatch :: Array (Tuple String String) -> Map String Ty -> Boolean
+varKindsMatch varKinds varMap =
+  if Array.null varKinds then true
+  else
+    Array.all
+      (\(Tuple v expectedKind) ->
+        case Map.lookup v varMap of
+          Nothing -> true
+          Just ty -> case inferTyKindTag ty of
+            Nothing -> true
+            Just actualKind -> actualKind == expectedKind
+      )
+      varKinds
+
+validatePrimMagic :: Array GivenDict -> TyConstraint -> Boolean
+validatePrimMagic givens wanted = case wanted.classFqn of
+  [ "Prim", "Symbol", "Append" ] -> case wanted.args of
+    [ TAdt [ "Prim", "Symbol", s1 ] [], TAdt [ "Prim", "Symbol", s2 ] [], TAdt [ "Prim", "Symbol", both ] [] ] ->
+      s1 <> s2 == both
+    [ TAdt [ "Prim", "Symbol", s1 ] [], _, TAdt [ "Prim", "Symbol", both ] [] ] ->
+      let n1 = SCU.length s1
+      in SCU.length both >= n1 && SCU.take n1 both == s1
+    [ _, TAdt [ "Prim", "Symbol", s2 ] [], TAdt [ "Prim", "Symbol", both ] [] ] ->
+      let
+        n2 = SCU.length s2
+        nb = SCU.length both
+      in nb >= n2 && SCU.drop (nb - n2) both == s2
+    _ -> true
+  [ "Prim", "Int", "Compare" ] -> case wanted.args of
+    [ aArg, bArg, ordArg ] ->
+      case solveIntCompare givens aArg bArg of
+        Just computedOrd ->
+          case ordArg of
+            TAdt [ "Prim", "Ordering", o ] [] -> o == computedOrd
+            _ -> true
+        Nothing ->
+          case aArg, bArg of
+            TAdt [ "Prim", "Int", _ ] [], TAdt [ "Prim", "Int", _ ] [] -> false
+            _, _ -> true
+    _ -> true
+  _ -> true
+
+solveIntCompare :: Array GivenDict -> Ty -> Ty -> Maybe String
+solveIntCompare givens aArg bArg =
+  case aArg, bArg of
+    TAdt [ "Prim", "Int", aStr ] [], TAdt [ "Prim", "Int", bStr ] [] ->
+      case Int.fromString aStr, Int.fromString bStr of
+        Just a, Just b -> Just (if a < b then "LT" else if a > b then "GT" else "EQ")
+        _, _ -> Nothing
+    _, _ ->
+      if aArg == bArg && not (hasFreeMeta emptySubst aArg) then Just "EQ"
+      else if hasFreeMeta emptySubst aArg || hasFreeMeta emptySubst bArg then Nothing
+      else
+        let
+          kA = showTy emptySubst aArg
+          kB = showTy emptySubst bArg
+          addEdge k v m = case Map.lookup k m of
+            Nothing -> Map.insert k [ v ] m
+            Just xs -> if Array.elem v xs then m else Map.insert k (Array.snoc xs v) m
+          collectInt acc t = case t of
+            TAdt [ "Prim", "Int", s ] [] -> case Int.fromString s of
+              Just n -> Map.insert n (showTy emptySubst t) acc
+              Nothing -> acc
+            _ -> acc
+          initState =
+            { eqEdges: Map.empty :: Map String (Array String)
+            , ltEdges: Map.empty :: Map String (Array String)
+            , intTerms: collectInt (collectInt Map.empty aArg) bArg
+            }
+          st0 =
+            foldl
+              (\acc g ->
+                if g.constraint.classFqn /= [ "Prim", "Int", "Compare" ] then acc
+                else case g.constraint.args of
+                  [ x, y, TAdt [ "Prim", "Ordering", o ] [] ] ->
+                    let
+                      kx = showTy emptySubst x
+                      ky = showTy emptySubst y
+                      ints' = collectInt (collectInt acc.intTerms x) y
+                    in
+                      if o == "LT" then
+                        acc { ltEdges = addEdge kx ky acc.ltEdges, intTerms = ints' }
+                      else if o == "GT" then
+                        acc { ltEdges = addEdge ky kx acc.ltEdges, intTerms = ints' }
+                      else if o == "EQ" then
+                        acc { eqEdges = addEdge ky kx (addEdge kx ky acc.eqEdges), intTerms = ints' }
+                      else acc
+                  _ -> acc
+              )
+              initState
+              givens
+          sortedInts :: Array (Tuple Int String)
+          sortedInts = Map.toUnfoldable st0.intTerms
+          ltEdges =
+            let
+              goInts i m = case Tuple (Array.index sortedInts i) (Array.index sortedInts (i + 1)) of
+                Tuple (Just (Tuple _ k1)) (Just (Tuple _ k2)) -> goInts (i + 1) (addEdge k1 k2 m)
+                _ -> m
+            in goInts 0 st0.ltEdges
+          eqEdges = st0.eqEdges
+          neighbors m u = case Map.lookup u m of
+            Just xs -> xs
+            Nothing -> []
+          canReachEq start target = bfsEq (Set.singleton start) [ start ]
+            where
+            bfsEq visited queue = case Array.uncons queue of
+              Nothing -> false
+              Just { head: u, tail: rest } ->
+                if u == target then true
+                else
+                  let
+                    nexts = Array.filter (\v -> not (Set.member v visited)) (neighbors eqEdges u)
+                    visited' = foldl (\s v -> Set.insert v s) visited nexts
+                  in bfsEq visited' (rest <> nexts)
+          canReachLt start target = bfsLt (Set.singleton start) Set.empty [ Tuple start false ]
+            where
+            bfsLt vis0 vis1 queue = case Array.uncons queue of
+              Nothing -> false
+              Just { head: Tuple u usedLt, tail: rest } ->
+                if usedLt && u == target then true
+                else if usedLt then
+                  let
+                    cand = neighbors eqEdges u <> neighbors ltEdges u
+                    nexts = Array.filter (\v -> not (Set.member v vis1)) cand
+                    vis1' = foldl (\s v -> Set.insert v s) vis1 nexts
+                  in bfsLt vis0 vis1' (rest <> map (\v -> Tuple v true) nexts)
+                else
+                  let
+                    eqNexts = Array.filter (\v -> not (Set.member v vis0)) (neighbors eqEdges u)
+                    ltNexts = Array.filter (\v -> not (Set.member v vis1)) (neighbors ltEdges u)
+                    vis0' = foldl (\s v -> Set.insert v s) vis0 eqNexts
+                    vis1' = foldl (\s v -> Set.insert v s) vis1 ltNexts
+                  in bfsLt vis0' vis1' (rest <> map (\v -> Tuple v false) eqNexts <> map (\v -> Tuple v true) ltNexts)
+        in
+          if canReachEq kA kB then Just "EQ"
+          else if canReachLt kA kB then Just "LT"
+          else if canReachLt kB kA then Just "GT"
+          else Nothing
+
+improveFromUniqueInstanceContext
+  :: Int
+  -> SourceSpan
+  -> Map String ClassInfo
+  -> Array GivenDict
+  -> InstanceIndex
+  -> TyConstraint
+  -> UnifyState
+  -> Either String (Tuple Boolean UnifyState)
+improveFromUniqueInstanceContext depth span classMap expGivens instances w st0 =
+  if depth <= 1 || Array.any (\g -> g.constraint == w) expGivens then
+    Right (Tuple false st0)
+  else
+    let
+      matchCands = lookupMatchingInstances w.classFqn w.args instances
+      wLen = Array.length w.args
+      matched =
+        Array.mapMaybe
+          (\inst ->
+            if inst.classFqn /= w.classFqn || Array.length inst.args /= wLen then Nothing
+            else case matchConstraintArgs (Set.fromFoldable inst.typeVars) inst.args w.args of
+              Just varMap0 | varKindsMatch inst.varKinds varMap0 -> Just { inst, varMap0 }
+              _ -> Nothing
+          )
+          matchCands
+      allClassInsts = case Map.lookup (fqnKey w.classFqn) instances of
+        Just b -> allBucketInsts b
+        Nothing -> []
+      canUnifyWith inst =
+        if inst.classFqn /= w.classFqn || Array.length inst.args /= wLen then false
+        else
+          let
+            Tuple freshMap stF =
+              foldl
+                (\(Tuple m s) v -> case freshMeta s of
+                  Tuple fm s' -> Tuple (Map.insert v fm m) s'
+                )
+                (Tuple Map.empty st0)
+                inst.typeVars
+            res =
+              foldl
+                (\acc (Tuple ia wa) -> case acc of
+                  Left e -> Left e
+                  Right sCur -> unify span (applySubst sCur.subst wa) (substRigid freshMap ia) sCur
+                )
+                (Right stF)
+                (Array.zip inst.args w.args)
+          in case res of
+            Right _ -> true
+            Left _ -> false
+    in
+      case matched of
+        [ { inst, varMap0 } ] | not (Array.null inst.constraints) ->
+          let
+            hasOtherViable =
+              Array.any
+                (\other ->
+                  (other.name /= inst.name || other.modName /= inst.modName) && canUnifyWith other
+                )
+                allClassInsts
+          in
+            if hasOtherViable then
+              Right (Tuple false st0)
+            else
+              let
+                Tuple varMapMeta st1 =
+                  foldl
+                    (\(Tuple m s) v ->
+                      if Map.member v m then Tuple m s
+                      else case freshMeta s of
+                        Tuple fm s' -> Tuple (Map.insert v fm m) s'
+                    )
+                    (Tuple varMap0 st0)
+                    inst.typeVars
+                rawSubCs = map (substRigidConstraint varMapMeta) inst.constraints
+              in
+                case improveConstraintsDepth (depth - 1) span classMap expGivens instances rawSubCs st1 of
+                  Left err -> Left err
+                  Right st2 ->
+                    let afterArgs = map (applySubst st2.subst) w.args
+                    in
+                      if afterArgs /= w.args then Right (Tuple true st2)
+                      else Right (Tuple false st0)
+        _ -> Right (Tuple false st0)
 
 traverseStateEither :: forall e s a b. (a -> s -> Either e (Tuple b s)) -> Array a -> s -> Either e (Tuple (Array b) s)
 traverseStateEither f xs s0 =

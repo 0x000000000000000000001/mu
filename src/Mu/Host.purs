@@ -206,7 +206,7 @@ mkMuHost base =
           else
             let
               manContent =
-                "mu-externs-v2\n"
+                "mu-externs-v3\n"
                   <> show (Array.length manifestEntries)
                   <> (if Array.null manifestEntries then "" else "\n" <> joinStrings "\n" manifestEntries)
             in

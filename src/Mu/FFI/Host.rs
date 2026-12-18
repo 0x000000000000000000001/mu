@@ -894,7 +894,7 @@ pub fn writeColdCache(
         });
         s.spawn(move || {
             let mut sb = String::with_capacity(32 + manifest_entries.len() * 256);
-            sb.push_str("mu-externs-v2\n");
+            sb.push_str("mu-externs-v3\n");
             let _ = write!(sb, "{}", manifest_entries.len());
             for e in manifest_entries {
                 sb.push('\n');

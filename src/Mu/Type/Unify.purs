@@ -7,7 +7,9 @@ module Mu.Type.Unify
   , instantiateWithArgs
   , unify
   , generalize
+  , generalizeWithConstraints
   , generalizeLocal
+  , generalizeLocalWithConstraints
   ) where
 
 import Prelude
@@ -99,11 +101,31 @@ instantiateWithArgs scheme explicitArgs st0 =
 
 -- | Generalize all free metas in `ty` that are not free in the environment.
 generalize :: Set Int -> Subst -> Ty -> { scheme :: Scheme, metaNames :: Map Int String }
-generalize envMetas subst ty =
+generalize envMetas subst ty = generalizeWithConstraints envMetas subst ty []
+
+generalizeWithConstraints :: Set Int -> Subst -> Ty -> Array TyConstraint -> { scheme :: Scheme, metaNames :: Map Int String }
+generalizeWithConstraints envMetas subst ty constraints =
   let
     zTy = applySubst subst ty
-    metas = Array.filter (\m -> not (Set.member m envMetas)) (freeMetas subst zTy)
-    usedRigids = freeRigidVars zTy
+    zCs = map (\c -> c { args = map (applySubst subst) c.args }) constraints
+    allMetas =
+      foldl
+        (\acc c ->
+          foldl
+            (\a arg ->
+              foldl (\xs m -> if Array.elem m xs then xs else Array.snoc xs m) a (freeMetas subst arg)
+            )
+            acc
+            c.args
+        )
+        (freeMetas subst zTy)
+        zCs
+    metas = Array.filter (\m -> not (Set.member m envMetas)) allMetas
+    usedRigids =
+      foldl
+        (\acc c -> foldl (\a arg -> Set.union a (freeRigidVars arg)) acc c.args)
+        (freeRigidVars zTy)
+        zCs
     pickNames =
       foldl
         (\acc m ->
@@ -129,11 +151,31 @@ generalize envMetas subst ty =
 -- | can never shadow enclosing generalized or explicit `forall` variables during
 -- | zonking or AOT monomorphization.
 generalizeLocal :: Set Int -> Subst -> Ty -> { scheme :: Scheme, metaNames :: Map Int String }
-generalizeLocal envMetas subst ty =
+generalizeLocal envMetas subst ty = generalizeLocalWithConstraints envMetas subst ty []
+
+generalizeLocalWithConstraints :: Set Int -> Subst -> Ty -> Array TyConstraint -> { scheme :: Scheme, metaNames :: Map Int String }
+generalizeLocalWithConstraints envMetas subst ty constraints =
   let
     zTy = applySubst subst ty
-    metas = Array.filter (\m -> not (Set.member m envMetas)) (freeMetas subst zTy)
-    usedRigids = freeRigidVars zTy
+    zCs = map (\c -> c { args = map (applySubst subst) c.args }) constraints
+    allMetas =
+      foldl
+        (\acc c ->
+          foldl
+            (\a arg ->
+              foldl (\xs m -> if Array.elem m xs then xs else Array.snoc xs m) a (freeMetas subst arg)
+            )
+            acc
+            c.args
+        )
+        (freeMetas subst zTy)
+        zCs
+    metas = Array.filter (\m -> not (Set.member m envMetas)) allMetas
+    usedRigids =
+      foldl
+        (\acc c -> foldl (\a arg -> Set.union a (freeRigidVars arg)) acc c.args)
+        (freeRigidVars zTy)
+        zCs
     pickNames =
       foldl
         (\acc m ->

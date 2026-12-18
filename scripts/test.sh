@@ -259,10 +259,10 @@ expect_reject "unknown-op" "unknown operator" \
   $'module Bad where\nx = 1 +++ 2'
 
 expect_reject "non-exhaustive-adt" "PartialCase" \
-  $'module Bad where\ndata Color = Red | Green | Blue\nf c = case c of\n  Red -> 1\n  Green -> 2'
+  $'module Bad where\ndata Color = Red | Green | Blue\nf :: Color -> Int\nf c = case c of\n  Red -> 1\n  Green -> 2'
 
 expect_reject "non-exhaustive-bool" "PartialCase" \
-  $'module Bad where\nf b = case b of\n  true -> 1'
+  $'module Bad where\nf :: Boolean -> Int\nf b = case b of\n  true -> 1'
 
 # Partial constraint allows partial pattern matching, and redundant branch emits RedundantPattern warning in --json-errors
 cat << 'EOF' > "$TMP/ExhWarn.purs"

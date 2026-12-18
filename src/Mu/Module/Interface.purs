@@ -63,6 +63,7 @@ type InstanceInfo =
   , name :: String               -- e.g. "myEqBox"
   , classFqn :: Array String     -- e.g. ["Lib", "MyEq"]
   , typeVars :: Array String     -- universally quantified vars of the instance
+  , varKinds :: Array (Tuple String String) -- explicit kind annotations on head type vars
   , constraints :: Array TyConstraint
   , args :: Array Ty             -- head type arguments, using TRigid for typeVars
   }

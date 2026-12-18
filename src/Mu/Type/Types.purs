@@ -88,7 +88,15 @@ monoScheme ty = { vars: [], constraints: [], ty }
 
 mkAdtApp :: Array String -> Array Ty -> Ty
 mkAdtApp fqn allArgs =
-  if fqn == [ "Prim", "Array" ] then
+  if Array.null allArgs then
+    if fqn == [ "Prim", "Int" ] then TInt
+    else if fqn == [ "Prim", "Number" ] then TNumber
+    else if fqn == [ "Prim", "String" ] then TString
+    else if fqn == [ "Prim", "Boolean" ] then TBoolean
+    else if fqn == [ "Prim", "Char" ] then TChar
+    else if fqn == [ "Data", "Unit", "Unit" ] then TUnit
+    else TAdt fqn allArgs
+  else if fqn == [ "Prim", "Array" ] then
     case allArgs of
       [ e ] -> TArray e
       _ -> TAdt fqn allArgs
