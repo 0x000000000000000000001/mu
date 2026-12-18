@@ -18,6 +18,7 @@ module Mu.CoreFn.Types
   , DataConstructor
   , DataDecl
   , ClassDecl
+  , Comment(..)
   , Module
   , emptySpan
   , emptyAnn
@@ -180,6 +181,12 @@ type ClassDecl =
   , methods :: Array (Tuple String CoreFnType)
   }
 
+data Comment
+  = LineComment String
+  | BlockComment String
+
+derive instance eqComment :: Eq Comment
+
 type Module =
   { sourceSpan :: SourceSpan
   , moduleName :: ModuleName
@@ -191,6 +198,7 @@ type Module =
   , decls :: Array Bind
   , dataDecls :: Array DataDecl
   , classDecls :: Array ClassDecl
+  , comments :: Array Comment
   , builtWith :: String
   }
 

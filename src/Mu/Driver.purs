@@ -46,7 +46,7 @@ import Mu.Module.Interface (ClassInfo, InstanceInfo, ModuleInterface, NewtypeInf
 import Mu.Pure (ChunkBuf, MuPerfOps, emptyBuf, finishBuf, purePerfOps, pushBuf)
 import Mu.Pure as Pure
 import Mu.Syntax.Ast (SurfaceModule)
-import Mu.Syntax.Lexer (tokenizeWith)
+import Mu.Syntax.Lexer (extractLeadingComments, tokenizeWith)
 import Mu.Syntax.Parser (parseModule)
 
 type SourceInput =
@@ -1942,8 +1942,9 @@ parseOneWith perf inp =
 parseOneRawWith :: MuPerfOps -> SourceInput -> Either String ParsedInput
 parseOneRawWith perf inp = do
   tokens <- tokenizeWith perf inp.path inp.source
-  surf <- parseModule tokens
+  surf0 <- parseModule tokens
   let
+    surf = surf0 { comments = extractLeadingComments inp.source }
     deps = Set.fromFoldable (map (\imp -> perf.joinStrings "." imp.moduleName) surf.imports)
     depList = Array.fromFoldable deps
     depsCsv = perf.joinStrings "," depList

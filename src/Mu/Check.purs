@@ -747,6 +747,7 @@ checkModuleCore skipSourceUsage perf depIfaces globalEnv modulePath surf = do
       , decls: allDecls
       , dataDecls: coreDataDecls
       , classDecls: coreClassDecls
+      , comments: surf.comments
       , builtWith: "0.15.17"
       }
   Right
@@ -1163,7 +1164,14 @@ buildExports modName mExports modImports depIfaces vals ctors types typeCtors sy
               isPrim = Array.head realMod == Just "Prim"
               reExports' =
                 if isPrim || Array.null reExpNames then acc.reExports
-                else Array.snoc acc.reExports (Tuple realMod reExpNames)
+                else
+                  let
+                    key = modNameKey realMod
+                    merged = case Map.lookup key acc.reExports of
+                      Just (Tuple _ prev) -> Tuple realMod (nubStrings (prev <> reExpNames))
+                      Nothing -> Tuple realMod reExpNames
+                  in
+                    Map.insert key merged acc.reExports
             in
               acc
                 { values = Map.union iface.values acc.values
@@ -1269,11 +1277,11 @@ buildExports modName mExports modImports depIfaces vals ctors types typeCtors sy
                   ctorNames
           res =
             foldl step
-              { values: Map.empty, ctors: Map.empty, types: Map.empty, typeCtors, syns: Map.empty, classes: Map.empty, instances, operators: Map.empty, names: [], reExports: [] }
+              { values: Map.empty, ctors: Map.empty, types: Map.empty, typeCtors, syns: Map.empty, classes: Map.empty, instances, operators: Map.empty, names: [], reExports: Map.empty }
               items
         in
           { exportNames: nubStrings (res.names <> instNames)
-          , reExports: res.reExports
+          , reExports: Array.fromFoldable (Map.values res.reExports)
           , interface:
               { moduleName: modName
               , values: res.values

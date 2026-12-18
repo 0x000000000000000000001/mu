@@ -24,7 +24,7 @@ import Prelude
 
 import Data.Maybe (Maybe)
 import Data.Tuple (Tuple)
-import Mu.CoreFn.Types (ModuleName, SourceSpan)
+import Mu.CoreFn.Types (Comment, ModuleName, SourceSpan)
 
 type SurfaceModule =
   { span :: SourceSpan
@@ -32,6 +32,7 @@ type SurfaceModule =
   , exports :: Maybe (Array ExportItem)
   , imports :: Array ImportDecl
   , decls :: Array Decl
+  , comments :: Array Comment
   }
 
 data ExportItem

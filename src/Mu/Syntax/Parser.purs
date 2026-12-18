@@ -45,7 +45,7 @@ pModule st0 = do
   Tuple imports st5 <- pImports st4 []
   Tuple decls st6 <- pDecls st5 []
   Tuple endTok _ <- expect TokEOF st6
-  Right (Tuple { span: mergeSpan (tokenSpan startTok) (tokenSpan endTok), name, exports, imports, decls } st6)
+  Right (Tuple { span: mergeSpan (tokenSpan startTok) (tokenSpan endTok), name, exports, imports, decls, comments: [] } st6)
 
 pModuleName :: P ModuleName
 pModuleName st0 = do
