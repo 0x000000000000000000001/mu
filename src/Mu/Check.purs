@@ -3534,13 +3534,14 @@ checkOneTopSCC ctx sigSchemes valMap scc cache0 = do
               coreExpr = wrapConstraintLambdas ctx.newtypesCF item.span finalScheme.constraints bodyCfTy coreBody
               coreTy = schemeToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just mMemo) ctx.newtypesCF stImp.subst genWild.metaNames finalScheme
               ann = typedAnn item.span coreTy Nothing
-              env' = Map.insert item.name
+              binding =
                 { scheme: finalScheme
                 , qualified: Qualified (Just ctx.modName) item.name
                 , meta: Nothing
                 }
-                st.env
-            Right { env: env', coreItems: Array.snoc st.coreItems { ann, ident: item.name, expr: coreExpr }, cache: cache' }
+              env' = Map.insert item.name binding st.env
+              qEnv' = qInsert ctx.modName item.name binding st.qEnv
+            Right { env: env', qEnv: qEnv', coreItems: Array.snoc st.coreItems { ann, ident: item.name, expr: coreExpr }, cache: cache' }
           Nothing -> do
             let rawCs = collectTExprConstraints st2.subst item.expr
             stImp <- improveConstraints item.span ctx.allClassesByFqn [] ctx.instances rawCs st2
@@ -3601,15 +3602,16 @@ checkOneTopSCC ctx sigSchemes valMap scc cache0 = do
               coreExpr = wrapConstraintLambdas ctx.newtypesCF item.span finalConstraints bodyCfTy coreBody
               coreTy = schemeToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just mMemo) ctx.newtypesCF stImp.subst gen.metaNames finalScheme
               ann = typedAnn item.span coreTy Nothing
-              env' = Map.insert item.name
+              binding =
                 { scheme: finalScheme
                 , qualified: Qualified (Just ctx.modName) item.name
                 , meta: Nothing
                 }
-                st.env
-            Right { env: env', coreItems: Array.snoc st.coreItems { ann, ident: item.name, expr: coreExpr }, cache: cache' }
+              env' = Map.insert item.name binding st.env
+              qEnv' = qInsert ctx.modName item.name binding st.qEnv
+            Right { env: env', qEnv: qEnv', coreItems: Array.snoc st.coreItems { ann, ident: item.name, expr: coreExpr }, cache: cache' }
     )
-    (Right { env: ctx.env, coreItems: [], cache: cache0 })
+    (Right { env: ctx.env, qEnv: ctx.qEnv, coreItems: [], cache: cache0 })
     checkedItems
 
   let
@@ -3621,7 +3623,7 @@ checkOneTopSCC ctx sigSchemes valMap scc cache0 = do
           Just b -> NonRec b.ann b.ident b.expr
           Nothing -> Rec []
 
-  Right (Tuple3 finalBind (ctx { env = finalRes.env, localEnv = Map.empty }) finalRes.cache)
+  Right (Tuple3 finalBind (ctx { env = finalRes.env, qEnv = finalRes.qEnv, localEnv = Map.empty }) finalRes.cache)
 
 checkDeclGroup
   :: CheckCtx
@@ -4229,7 +4231,7 @@ lookupVar ctx mMod name = case mMod of
     case qLookup mn name ctx.qEnv of
       Just b -> Just b
       Nothing ->
-        if mn == ctx.modName then Map.lookup name ctx.env
+        if mn == ctx.modName && not (Map.member name ctx.localEnv) then Map.lookup name ctx.env
         else Nothing
 
 lookupCtor :: CheckCtx -> Maybe ModuleName -> String -> Maybe CtorInfo
