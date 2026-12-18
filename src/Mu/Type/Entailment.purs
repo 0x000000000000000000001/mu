@@ -13,6 +13,7 @@ module Mu.Type.Entailment
   , solveConstraintCached
   , expandGivens
   , improveConstraints
+  , isPrimMagicConstraint
   , sortFieldsByName
   ) where
 

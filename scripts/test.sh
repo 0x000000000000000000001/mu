@@ -894,6 +894,7 @@ module Main where
 
 import Prim.Int (class Compare)
 import Prim.Ordering (EQ, GT, LT)
+import Prim.Row (class Cons)
 import Prim.Symbol (class Append)
 
 data Proxy :: forall k. k -> Type
@@ -994,6 +995,22 @@ reifyFlag false k = k (Proxy :: Proxy False)
 
 reifyRes :: Int
 reifyRes = reifyFlag true flagInt
+
+foreign import unsafeGetField :: forall a r. String -> Record r -> a
+
+getRec :: forall l a r1 r2. Cons l a r1 r2 => Proxy l -> Record r2 -> a
+getRec _ r = unsafeGetField "" r
+
+class EqField (l :: Symbol) (r :: Row Type) where
+  eqField :: Proxy l -> Record r -> Record r -> Int
+
+instance eqFieldInst :: (Cons l a tail r, Tag a) => EqField l r where
+  eqField p x _ = tag (getter x)
+    where
+      getter = getRec p
+
+eqFieldRes :: Int
+eqFieldRes = eqField (Proxy :: Proxy "k") { k: 1 } { k: 1 }
 EOF
 if "$MU_BIN" compile "$TMP/gen-regress/src/Main.purs" -o "$TMP/gen-regress/out" >/dev/null 2>&1; then
   if python3 - "$TMP/gen-regress/out/Main/corefn.json" <<'PY'

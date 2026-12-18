@@ -30,7 +30,7 @@ import Mu.Pure (MuPerfOps, PtrMemo, emptyBuf, finishBuf, joinStrings, purePerfOp
 import Mu.Module.Interface (ClassFunDep, ClassInfo, CtorInfo, InstanceInfo, ModuleInterface, NewtypeInfo, OpInfo, TypeSynInfo, VarBinding)
 import Mu.Syntax.Ast (Associativity(..), CaseBranch, ClassMemberDecl, ConstraintExpr, DataCtorDecl, Decl(..), ExportItem(..), FunDep, ImportDecl, ImportItem(..), InstanceMethodDecl, LetBinding(..), SurfaceBinder(..), SurfaceExpr(..), SurfaceModule, TypeExpr(..))
 import Mu.Syntax.Desugar (desugarBinder, desugarExpr, desugarLetBinding)
-import Mu.Type.Entailment (DictCache, GivenDict, InstanceIndex, appendInstances, emptyDictCacheWith, finishDictCache, improveConstraints, indexInstances, prependInstances, solveConstraintCached, sortFieldsByName)
+import Mu.Type.Entailment (DictCache, GivenDict, InstanceIndex, appendInstances, emptyDictCacheWith, finishDictCache, improveConstraints, indexInstances, isPrimMagicConstraint, prependInstances, solveConstraintCached, sortFieldsByName)
 import Mu.Type.Types (TyConstraint, Scheme, Subst, Ty(..), applySubst, derefMeta, emptySubst, freeMetas, freeRigidVars, mkAdtApp, monoScheme, schemeToCoreFnMemoWithSize, schemeToCoreFnWith, showConstraint, substRigid, substRigidConstraint, tyToCoreFn, tyToCoreFnMemoWithSize, tyToCoreFnWith)
 import Mu.Type.Unify (UnifyState, emptyUnifyState, freshMeta, freshName, generalizeLocal, generalizeLocalWithConstraints, generalizeWithConstraints, instantiate, instantiateWithArgs, unify)
 
@@ -3082,9 +3082,11 @@ selectResidualConstraints span subst metaNames classMap instances forbidNames qu
       c.classFqn == [ "Prim", "Partial" ]
         || Array.any (\arg -> Array.any (\v -> Set.member v quantSet) (Array.fromFoldable (freeRigidVars arg))) c.args
     isSolved c =
-      case solveConstraintCached span subst metaNames classMap [] instances forbidNames c probeCache of
-        Right _ -> true
-        Left _ -> false
+      if isPrimMagicConstraint c.classFqn then false
+      else
+        case solveConstraintCached span subst metaNames classMap [] instances forbidNames c probeCache of
+          Right _ -> true
+          Left _ -> false
   in
     Array.filter (\c -> mentionsQuant c && not (isSolved c)) cs
 
@@ -3102,15 +3104,17 @@ simplifyConstraints span classMap cs0 =
     emptyInsts = indexInstances []
     probeCache = emptyDictCacheWith purePerfOps [] Map.empty
     entailedBy others c =
-      let
-        gs =
-          Array.mapWithIndex
-            (\i oc -> { constraint: oc, expr: Var (emptyAnn span) (Qualified Nothing ("p_" <> show i)) })
-            others
-      in
-        case solveConstraintCached span emptySubst Map.empty classMap gs emptyInsts Set.empty c probeCache of
-          Right _ -> true
-          Left _ -> false
+      if isPrimMagicConstraint c.classFqn then false
+      else
+        let
+          gs =
+            Array.mapWithIndex
+              (\i oc -> { constraint: oc, expr: Var (emptyAnn span) (Qualified Nothing ("p_" <> show i)) })
+              others
+        in
+          case solveConstraintCached span emptySubst Map.empty classMap gs emptyInsts Set.empty c probeCache of
+            Right _ -> true
+            Left _ -> false
     prune kept idx = case Array.index deduped idx of
       Nothing -> kept
       Just c ->
