@@ -1197,6 +1197,12 @@ topOp a _ = a
 infixl 6 topOp as %
 useShadowedTop :: Int -> Int -> Int
 useShadowedTop a b = let topOp = 99 in a % b
+shadowTyVar :: forall a. a -> Int
+shadowTyVar _ = inner 1
+  where
+  inner :: forall a. a -> Int
+  inner z = case (z :: a) of
+    _ -> 7
 EOF
 if "$MU_BIN" compile "$TMP/comments-reexports/src/ModZ.purs" "$TMP/comments-reexports/src/ModA.purs" "$TMP/comments-reexports/src/Hub.purs" -o "$TMP/comments-reexports/out" >/dev/null 2>&1; then
   if python3 - "$TMP/comments-reexports/out/Hub/corefn.json" <<'PY'
@@ -1220,6 +1226,10 @@ assert let_node["type"] == "Let"
 local_id = let_node["binds"][0]["identifier"]
 assert local_id != "topOp", f"local binder still shadows top-level topOp: {local_id}"
 assert '"moduleName": ["Hub"]' in json.dumps(let_node["expression"]) or let_node["expression"]["abstraction"]["abstraction"]["value"] == {"moduleName": ["Hub"], "identifier": "topOp"}
+# Verify local shadowed forall `a` in `shadowTyVar.inner` is freshened away from outer `a`
+inner_bind = decls["shadowTyVar"]["body"]["binds"][0]
+inner_ty = doc["typeTable"][inner_bind["annotation"]["type"]]
+assert inner_ty["type"] == "ForAll" and inner_ty["vars"] != ["a"], f"expected freshened local forall var, got {inner_ty}"
 PY
   then
     ok "module header comments preserved and reExports emitted in canonical sorted order"

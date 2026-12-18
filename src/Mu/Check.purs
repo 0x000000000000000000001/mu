@@ -4491,15 +4491,43 @@ checkOneLocalSCC ctx bindMap scc st0 = do
             sc.constraints
       in
         Tuple (sc { ty = ty', constraints = cs' }) st2
-    Tuple localSigs st0w =
+    freshenLocalScheme sc st =
+      if Array.null sc.vars then
+        Tuple { scheme: sc, sub: Map.empty } st
+      else
+        let
+          step (Tuple acc stA) v =
+            case freshName (v <> "$l") stA of
+              Tuple v' stB ->
+                Tuple
+                  { vars: Array.snoc acc.vars v'
+                  , sub: Map.insert v (TRigid v') acc.sub
+                  }
+                  stB
+          Tuple { vars, sub } st1 = foldl step (Tuple { vars: [], sub: Map.empty } st) sc.vars
+          sc' =
+            { vars
+            , constraints: map (substRigidConstraint sub) sc.constraints
+            , ty: substRigid sub sc.ty
+            }
+        in
+          Tuple { scheme: sc', sub } st1
+    Tuple { localSigs, localSigSubs } st0w =
       foldl
-        (\(Tuple m st) lb -> case Map.lookup lb.name localSigsRaw of
-          Nothing -> Tuple m st
+        (\(Tuple acc st) lb -> case Map.lookup lb.name localSigsRaw of
+          Nothing -> Tuple acc st
           Just sc ->
-            let Tuple sc' st' = instantiateSchemeWildcards sc st
-            in Tuple (Map.insert lb.name sc' m) st'
+            let
+              Tuple sc1 st1 = instantiateSchemeWildcards sc st
+              Tuple { scheme: sc2, sub } st2 = freshenLocalScheme sc1 st1
+            in
+              Tuple
+                { localSigs: Map.insert lb.name sc2 acc.localSigs
+                , localSigSubs: Map.insert lb.name sub acc.localSigSubs
+                }
+                st2
         )
-        (Tuple Map.empty st0)
+        (Tuple { localSigs: Map.empty, localSigSubs: Map.empty } st0)
         lbs
     allocLocal (Tuple { env, localEnv, metas } st) lb =
       case Map.lookup lb.name localSigs of
@@ -4531,7 +4559,10 @@ checkOneLocalSCC ctx bindMap scc st0 = do
               expected =
                 if Array.null sc.constraints then sc.ty
                 else TConstrained sc.constraints sc.ty
-            Tuple ce' stU <- checkExpr sccCtx lb.span (wrapLetVal lb) expected st
+              lbCtx = case Map.lookup lb.name localSigSubs of
+                Just sub | Map.size sub > 0 -> sccCtx { scopedTyVars = Map.union sub sccCtx.scopedTyVars }
+                _ -> sccCtx
+            Tuple ce' stU <- checkExpr lbCtx lb.span (wrapLetVal lb) expected st
             Right (Tuple3 ce' sc.ty stU)
           Nothing ->
             case Tuple (not isRec && Array.null lb.params) lb.value of
