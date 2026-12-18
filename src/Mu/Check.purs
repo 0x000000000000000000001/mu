@@ -4170,9 +4170,23 @@ checkLet
   -> Ty
   -> UnifyState
   -> Either String (Tuple TExpr UnifyState)
-checkLet ctx span binds body expectedTy st0 =
-  let chunks = groupLetChunks binds
-  in checkLetChunks ctx span chunks body expectedTy st0
+checkLet ctx span binds body expectedTy0 st0 =
+  let
+    expectedTy = applySubst st0.subst expectedTy0
+  in
+    case expectedTy of
+      TForall vs innerTy ->
+        let
+          Tuple3 sub skInner st1 = skolemizeWithMap vs innerTy st0
+          ctx' = ctx { scopedTyVars = Map.union sub ctx.scopedTyVars }
+        in
+          checkLet ctx' span binds body skInner st1
+      TConstrained cs innerTy -> do
+        Tuple innerCore st1 <- checkLet ctx span binds body innerTy st0
+        Right (Tuple (TAbsDicts { span, ty: expectedTy, meta: Nothing } cs innerCore) st1)
+      _ ->
+        let chunks = groupLetChunks binds
+        in checkLetChunks ctx span chunks body expectedTy st0
 
 checkLetChunks
   :: CheckCtx
@@ -4521,7 +4535,10 @@ checkOneLocalSCC ctx bindMap scc st0 = do
                     baseNode =
                       if Array.null sc.vars then TVar ann info.qualified
                       else TInstVar ann info.qualified sc (map TRigid sc.vars)
-                    ce' = applyDictApps varSp sc.ty baseNode sc.constraints
+                    applied = applyDictApps varSp sc.ty baseNode sc.constraints
+                    ce' =
+                      if Array.null sc.constraints then applied
+                      else TAbsDicts { span: varSp, ty: baseTy, meta: Nothing } sc.constraints applied
                   in
                     Right (Tuple3 ce' sc.ty st)
               _ -> do
@@ -4982,39 +4999,6 @@ zonkExpr zctx = go
         hasLocal = Map.size localMetas > 0
         merged = if hasLocal then Map.union localMetas zctx.metaNames else zctx.metaNames
         nextMemo = if hasLocal then zctx.newPtrMemo 8 else zctx.tyMemo
-        localCs = case mScheme of
-          Just sc -> sc.constraints
-          Nothing -> []
-        eAlreadyAbstractsCs = case e of
-          TAbsDicts _ _ _ -> true
-          _ ->
-            let
-              eAnnTy = applySubst zctx.subst (case e of
-                TVar a _ -> a.ty
-                TInstVar a _ _ _ -> a.ty
-                TDictApp a _ _ -> a.ty
-                TAbsDicts a _ _ -> a.ty
-                TLiteral a _ -> a.ty
-                TAccessor a _ _ -> a.ty
-                TObjectUpdate a _ _ -> a.ty
-                TAbs a _ _ -> a.ty
-                TAppExpr a _ _ -> a.ty
-                TCase a _ _ -> a.ty
-                TLet a _ _ -> a.ty
-              )
-            in
-              not (Array.null (flattenTopScheme eAnnTy).constraints)
-        hasLocalCs = not eAlreadyAbstractsCs && not (Array.null localCs)
-        localGivens =
-          if hasLocalCs then
-            Array.mapWithIndex
-              (\i c ->
-                let dTy = CFAdt c.classFqn (map (tyToCoreFnWith zctx.newtypesCF zctx.subst merged) c.args)
-                in { constraint: c, expr: Var (typedAnn ann.span dTy Nothing) (Qualified Nothing ("ldict_" <> ident <> "_" <> show i)) }
-              )
-              localCs
-          else
-            []
         bindAnn =
           if isPgFailIdent ident then
             emptyAnn ann.span
@@ -5026,20 +5010,11 @@ zonkExpr zctx = go
             case mScheme of
               Just sc -> typedAnn ann.span (schemeToCoreFnWithConv tyConv sc) ann.meta
               Nothing -> typedAnn ann.span (tyConv ann.ty) ann.meta
-      Tuple e0 cache1 <-
-        if hasLocal || hasLocalCs then
-          zonkExpr (zctx { metaNames = merged, tyMemo = nextMemo, givens = localGivens <> zctx.givens }) e cache
+      Tuple e' cache1 <-
+        if hasLocal then
+          zonkExpr (zctx { metaNames = merged, tyMemo = nextMemo }) e cache
         else
           go e cache
-      let
-        e' =
-          if hasLocalCs then
-            let
-              bodyCfTy = tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF zctx.subst merged ann.ty
-            in
-              wrapConstraintLambdasNamed zctx.newtypesCF ("ldict_" <> ident <> "_") ann.span localCs bodyCfTy e0
-          else
-            e0
       Right (Tuple (NonRec bindAnn ident e') cache1)
     TRec bs -> do
       Tuple bs' cache1 <- traverseStateEither

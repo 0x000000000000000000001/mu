@@ -1057,10 +1057,33 @@ localMonoShared b =
   in if b then asArrBox xs else useBox xs
 
 localExplicitConstrained :: Int
-localExplicitConstrained = helper 1 + helper "ok"
+localExplicitConstrained =
+  case helper "ok" of
+    _ -> helper 1
   where
     helper :: forall a. Tag a => a -> Int
     helper x = tag x
+
+localConstrainedSig :: Int
+localConstrainedSig = helper (\_ -> 1) 42
+  where
+  helper :: forall a. Tag a => (a -> Int) -> a -> Int
+  helper f x = case f x of
+    _ -> tag x
+
+localConstrainedLetRhs :: Int
+localConstrainedLetRhs = helper 42
+  where
+  helper :: forall a. Tag a => a -> Int
+  helper = inner
+    where
+    inner y = tag y
+
+localRecConstrained :: Boolean -> Int
+localRecConstrained b = go b 42
+  where
+  go :: forall a. Tag a => Boolean -> a -> Int
+  go flag x = if flag then go false x else tag x
 EOF
 if "$MU_BIN" compile "$TMP/gen-regress/src/Main.purs" -o "$TMP/gen-regress/out" >/dev/null 2>&1; then
   if python3 - "$TMP/gen-regress/out/Main/corefn.json" <<'PY'
@@ -1085,6 +1108,53 @@ helper_binds = [b for b in lec["binds"] if b.get("identifier") == "helper"]
 assert len(helper_binds) == 1, f"expected 1 helper bind: {helper_binds}"
 # helper :: forall a. Tag a => a -> Int takes 1 dict + 1 value arg = 2 nested Abs, not 3!
 assert count_lams(helper_binds[0]["expression"]) == 2, f"double dict wrap on helper: {helper_binds[0]['expression']}"
+
+def abs_args(e):
+    args = []
+    while isinstance(e, dict) and e.get("type") == "Abs":
+        args.append(e["argument"])
+        e = e["body"]
+    return args, e
+
+def find_local_bind(e, name):
+    if isinstance(e, dict):
+        if e.get("identifier") == name and "expression" in e:
+            return e["expression"]
+        for v in e.values():
+            r = find_local_bind(v, name)
+            if r is not None:
+                return r
+    elif isinstance(e, list):
+        for v in e:
+            r = find_local_bind(v, name)
+            if r is not None:
+                return r
+    return None
+
+# Verify local constrained bindings emit exactly one dict lambda (never double-wrapped)
+h_sig = find_local_bind(decls["localConstrainedSig"]["expression"], "helper")
+assert h_sig is not None, "missing localConstrainedSig.helper"
+args_sig, body_sig = abs_args(h_sig)
+assert len(args_sig) == 3, f"expected 1 dict + 2 params for localConstrainedSig.helper, got {args_sig}"
+assert args_sig[0] in json.dumps(body_sig), f"dict param {args_sig[0]} unused in localConstrainedSig.helper"
+
+h_let = find_local_bind(decls["localConstrainedLetRhs"]["expression"], "helper")
+assert h_let is not None, "missing localConstrainedLetRhs.helper"
+args_let, body_let = abs_args(h_let)
+assert len(args_let) == 1 and body_let.get("type") == "Let", f"expected 1 dict wrapping Let for localConstrainedLetRhs.helper, got {args_let} / {body_let.get('type')}"
+assert args_let[0] in json.dumps(body_let), f"dict param {args_let[0]} unused in localConstrainedLetRhs.helper"
+
+t_alias = find_local_bind(decls["localAliasPoly"]["expression"], "t")
+assert t_alias is not None, "missing localAliasPoly.t"
+args_alias, body_alias = abs_args(t_alias)
+assert len(args_alias) == 1, f"expected 1 dict param for localAliasPoly.t, got {args_alias}"
+assert args_alias[0] in json.dumps(body_alias), f"dict param {args_alias[0]} unused in localAliasPoly.t"
+
+go_rec = find_local_bind(decls["localRecConstrained"]["expression"], "go")
+assert go_rec is not None, "missing localRecConstrained.go"
+args_rec, body_rec = abs_args(go_rec)
+assert len(args_rec) == 3, f"expected 1 dict + 2 params for localRecConstrained.go, got {args_rec}"
+assert args_rec[0] in json.dumps(body_rec), f"dict param {args_rec[0]} unused in localRecConstrained.go"
 PY
   then
     ok "general regressions (reverse Append, Int.Compare transitivity, polykind dispatch, unique-instance ctx, higher-rank lambda, scoped vars, wildcards, constraint inference)"
