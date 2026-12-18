@@ -377,17 +377,22 @@ checkModuleCore skipSourceUsage perf depIfaces globalEnv modulePath surf = do
       foldl (\m tf -> Map.insert tf.op { assoc: tf.assoc, prec: tf.prec } m) Map.empty typeFixityDeclsRaw
     typeOpFixities = Map.union localTypeOpFixities importedTypeOpFixities
     qTypeOpFixities =
-      map
-        (\inner ->
-          foldl
-            (\m (Tuple k o) ->
-              if SCU.take 5 k == "type:" then Map.insert (SCU.drop 5 k) { assoc: o.assoc, prec: o.prec } m
-              else m
-            )
-            Map.empty
-            (Map.toUnfoldable inner :: Array (Tuple String OpInfo))
+      foldl
+        (\qm (Tuple mk inner) ->
+          let
+            sub =
+              foldl
+                (\m (Tuple k o) ->
+                  if SCU.take 5 k == "type:" then Map.insert (SCU.drop 5 k) { assoc: o.assoc, prec: o.prec } m
+                  else m
+                )
+                Map.empty
+                (Map.toUnfoldable inner :: Array (Tuple String OpInfo))
+          in
+            if Map.size sub == 0 then qm else Map.insert mk sub qm
         )
-        imported.qOps
+        Map.empty
+        (Map.toUnfoldable imported.qOps :: Array (Tuple String (Map String OpInfo)))
     baseSynCtx =
       { modName: surf.name
       , types: typesMap
@@ -3538,7 +3543,7 @@ checkOneTopSCC ctx sigSchemes valMap scc cache0 = do
             let
               csSub = map (\c -> c { args = map (applySubst stImp.subst) c.args }) rawCs
               gen = generalizeWithConstraints Set.empty stImp.subst item.ty csSub
-              metaToRigid = map TRigid gen.metaNames
+              metaToRigid = metaNamesToRigid gen.metaNames
               csRigid = map (\c -> c { args = map (applySubst metaToRigid) c.args }) csSub
               quantSet = Set.fromFoldable gen.scheme.vars
               residual0 =
@@ -4034,7 +4039,7 @@ checkExpr ctx span expr expectedTy0 st0 =
                       }
                       st'
               ctxSk =
-                if Map.isEmpty skSub then ctx
+                if Map.size skSub == 0 then ctx
                 else ctx { scopedTyVars = Map.union skSub ctx.scopedTyVars }
             Tuple3 e0 t0 st1 <- inferExpr ctxSk expr st0b
             let
@@ -4571,7 +4576,7 @@ checkOneLocalSCC ctx bindMap scc st0 = do
                       rawCs = collectTExprConstraints st2.subst item.expr
                       csSub = map (\c -> c { args = map (applySubst st2.subst) c.args }) rawCs
                       g = generalizeLocalWithConstraints envMetas st2.subst item.ty csSub
-                      metaToRigid = map TRigid g.metaNames
+                      metaToRigid = metaNamesToRigid g.metaNames
                       csRigid = map (\c -> c { args = map (applySubst metaToRigid) c.args }) csSub
                       quantSet = Set.fromFoldable g.scheme.vars
                       residual0 =
@@ -4638,6 +4643,10 @@ collectEnvMetas subst env =
     Set.empty
     (Map.toUnfoldable env :: Array (Tuple String VarBinding))
 
+metaNamesToRigid :: Map Int String -> Map Int Ty
+metaNamesToRigid ns =
+  foldl (\m (Tuple k v) -> Map.insert k (TRigid v) m) Map.empty (Map.toUnfoldable ns :: Array (Tuple Int String))
+
 collectTExprConstraints :: Subst -> TExpr -> Array TyConstraint
 collectTExprConstraints subst = go
   where
@@ -4675,7 +4684,7 @@ collectTExprConstraints subst = go
       localCs = case mScheme of
         Just sc -> Set.fromFoldable (map (showConstraint emptySubst) sc.constraints)
         Nothing -> Set.empty
-      metaToRigid = map TRigid localMetas
+      metaToRigid = metaNamesToRigid localMetas
       isCaptured c =
         let
           subArgs = map (applySubst subst) c.args

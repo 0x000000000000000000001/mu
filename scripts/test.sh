@@ -887,5 +887,117 @@ else
   ko "capture-avoiding TypeApp fixture failed to compile"
 fi
 
+echo "=== 17. General typechecker regressions (constraints, reverse Append, Int.Compare, polykind, scoped vars, wildcards) ==="
+mkdir -p "$TMP/gen-regress/src"
+cat << 'EOF' > "$TMP/gen-regress/src/Main.purs"
+module Main where
+
+import Prim.Int (class Compare)
+import Prim.Ordering (EQ, GT, LT)
+import Prim.Symbol (class Append)
+
+data Proxy :: forall k. k -> Type
+data Proxy a = Proxy
+
+class ShowK a where
+  showK :: a -> String
+
+instance showKType :: ShowK (Proxy (a :: Type)) where
+  showK _ = "Type"
+
+instance showKSym :: ShowK (Proxy (a :: Symbol)) where
+  showK _ = "Symbol"
+
+class Balanced (s :: Symbol)
+instance balEmpty :: Balanced ""
+else instance balWrap :: (Append "(" s1 s, Append s2 ")" s1, Balanced s2) => Balanced s
+
+checkBal :: forall s. Balanced s => Proxy s -> Int
+checkBal _ = 1
+
+class IsGT o where
+  isGT :: Proxy o -> Int
+
+instance isGTInst :: IsGT GT where
+  isGT _ = 1
+
+inferGT :: forall l r o. Compare l r o => IsGT o => Proxy l -> Proxy r -> Int
+inferGT _ _ = isGT (Proxy :: Proxy o)
+
+transGT :: forall m n p. Compare m n GT => Compare n p GT => Proxy m -> Proxy n -> Proxy p -> Int
+transGT m _ p = inferGT m p
+
+class TypeEq a b | a -> b, b -> a where
+  fromB :: b -> a
+
+instance typeEqRefl :: TypeEq a a where
+  fromB x = x
+
+newtype Wrap = Wrap { x :: Int }
+
+class Unwrap t a where
+  unw :: t -> a
+
+instance unwWrap :: TypeEq inner { x :: Int } => Unwrap Wrap inner where
+  unw (Wrap r) = fromB r
+
+hrf = \(g :: (forall a. a -> a) -> Int) -> g (\x -> x)
+hrUse = hrf \idFn -> if idFn true then idFn 1 else idFn 2
+
+scopedId :: Int
+scopedId = ((\b -> (b :: b)) :: forall b. b -> b) 42
+
+wildApply :: (_ -> _) -> _
+wildApply g = g 1
+
+wildConst :: _ -> _
+wildConst _ = "ok"
+
+wildUse :: String
+wildUse = wildApply wildConst
+
+class Tag a where
+  tag :: a -> Int
+
+instance tagInt :: Tag Int where
+  tag _ = 7
+
+inferredConstraint x = tag x
+
+unwRes :: Int
+unwRes = (unw (Wrap { x: 9 })).x
+
+balRes :: Int
+balRes = checkBal (Proxy :: Proxy "(())")
+
+kindType :: String
+kindType = showK (Proxy :: Proxy Int)
+
+kindSym :: String
+kindSym = showK (Proxy :: Proxy "hi")
+
+inferredRes :: Int
+inferredRes = inferredConstraint 0
+EOF
+if "$MU_BIN" compile "$TMP/gen-regress/src/Main.purs" -o "$TMP/gen-regress/out" >/dev/null 2>&1; then
+  if python3 - "$TMP/gen-regress/out/Main/corefn.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+decls = {d["identifier"]: d for d in doc["decls"] if d.get("bindType") == "NonRec"}
+# Verify polykind dispatch selected showKType vs showKSym distinctly
+s_type = json.dumps(decls["kindType"]["expression"])
+s_sym = json.dumps(decls["kindSym"]["expression"])
+assert "showKType" in s_type and "showKSym" not in s_type, f"kindType dispatched wrong: {s_type}"
+assert "showKSym" in s_sym and "showKType" not in s_sym, f"kindSym dispatched wrong: {s_sym}"
+PY
+  then
+    ok "general regressions (reverse Append, Int.Compare transitivity, polykind dispatch, unique-instance ctx, higher-rank lambda, scoped vars, wildcards, constraint inference)"
+  else
+    ko "polykind dispatch selected wrong instance in corefn.json"
+  fi
+else
+  ko "general regressions fixture failed to compile"
+fi
+
 echo "=== Summary: $pass passed, $fail failed ==="
 [[ "$fail" -eq 0 ]]
