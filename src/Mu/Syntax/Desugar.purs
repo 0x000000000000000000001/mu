@@ -105,35 +105,57 @@ desugarExpr ops qOps hasDiscard = go
         Right (ExprLam sp (Pure.finishBuf params) recE)
     ExprRecordUpdate sp base fs -> do
       let
+        hasNestedWildcard = case _ of
+          ExprWildcard _ -> true
+          ExprRecordUpdate _ innerBase innerFs ->
+            hasNestedWildcard innerBase || Array.any (\(Tuple _ v) -> hasNestedWildcard v) innerFs
+          _ -> false
         baseIsWildcard = case base of
           ExprWildcard _ -> true
           _ -> false
-        fieldsHaveWildcard = Array.any (\(Tuple _ v) -> case v of
-          ExprWildcard _ -> true
-          _ -> false) fs
+        fieldsHaveWildcard = Array.any (\(Tuple _ v) -> hasNestedWildcard v) fs
       if not baseIsWildcard && not fieldsHaveWildcard then do
         base' <- go base
         fs' <- traverseEither (\(Tuple k v) -> map (Tuple k) (go v)) fs
         Right (ExprRecordUpdate sp base' fs')
       else do
         let
-          Tuple { params: p0, baseE } idx0 = case base of
-            ExprWildcard wsp -> Tuple { params: Pure.pushBuf Pure.emptyBuf (PatVar wsp "$w0"), baseE: ExprVar wsp Nothing "$w0" } 1
-            _ -> Tuple { params: Pure.emptyBuf, baseE: base } 0
-          Tuple { params, fields } _ =
-            foldl
-              (\(Tuple acc idx) (Tuple k v) -> case v of
-                ExprWildcard wsp ->
-                  let w = "$w" <> show idx
-                  in Tuple { params: Pure.pushBuf acc.params (PatVar wsp w), fields: Pure.pushBuf acc.fields (Tuple k (ExprVar wsp Nothing w)) } (idx + 1)
-                _ -> Tuple { params: acc.params, fields: Pure.pushBuf acc.fields (Tuple k v) } idx
-              )
-              (Tuple { params: p0, fields: Pure.emptyBuf } idx0)
-              fs
-        base' <- go baseE
-        fs' <- traverseEither (\(Tuple k v) -> map (Tuple k) (go v)) (Pure.finishBuf fields)
+          collectField acc0 (Tuple k v) = case v of
+            ExprWildcard wsp ->
+              let w = "$w" <> show acc0.idx
+              in
+                { params: Pure.pushBuf acc0.params (PatVar wsp w)
+                , fields: Pure.pushBuf acc0.fields (Tuple k (ExprVar wsp Nothing w))
+                , idx: acc0.idx + 1
+                }
+            ExprRecordUpdate innerSp innerBase innerFs | Array.any (\(Tuple _ iv) -> hasNestedWildcard iv) innerFs ->
+              let
+                sub = foldl collectField { params: acc0.params, fields: Pure.emptyBuf, idx: acc0.idx } innerFs
+                subUpd = ExprRecordUpdate innerSp innerBase (Pure.finishBuf sub.fields)
+              in
+                { params: sub.params, fields: Pure.pushBuf acc0.fields (Tuple k subUpd), idx: sub.idx }
+            _ ->
+              { params: acc0.params, fields: Pure.pushBuf acc0.fields (Tuple k v), idx: acc0.idx }
+
+          initAcc = case base of
+            ExprWildcard wsp ->
+              { params: Pure.pushBuf Pure.emptyBuf (PatVar wsp "$w0")
+              , baseE: ExprVar wsp Nothing "$w0"
+              , idx: 1
+              }
+            _ ->
+              { params: Pure.emptyBuf, baseE: base, idx: 0 }
+          collected = foldl collectField { params: initAcc.params, fields: Pure.emptyBuf, idx: initAcc.idx } fs
+          desugarNestedUpd = case _ of
+            ExprRecordUpdate innerSp innerBase innerFs -> do
+              ib' <- go innerBase
+              ifs' <- traverseEither (\(Tuple ik iv) -> map (Tuple ik) (desugarNestedUpd iv)) innerFs
+              Right (ExprRecordUpdate innerSp ib' ifs')
+            other -> go other
+        base' <- go initAcc.baseE
+        fs' <- traverseEither (\(Tuple k v) -> map (Tuple k) (desugarNestedUpd v)) (Pure.finishBuf collected.fields)
         let updE = ExprRecordUpdate sp base' fs'
-        Right (ExprLam sp (Pure.finishBuf params) updE)
+        Right (ExprLam sp (Pure.finishBuf collected.params) updE)
     ExprAccess sp e f ->
       case unwindWildcardAccess (ExprAccess sp e f) [] of
         Just { wsp, fields } ->

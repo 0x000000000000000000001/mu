@@ -197,11 +197,11 @@ pDecls st acc = case peekKind st of
     Tuple d st1 <- pForeignDecl st
     pDecls st1 (Array.snoc acc (RawDecl d))
   TokData -> do
-    Tuple d st1 <- pDataDecl st
-    pDecls st1 (Array.snoc acc (RawDecl d))
+    Tuple ds st1 <- pDataDecl st
+    pDecls st1 (acc <> map RawDecl ds)
   TokNewtype -> do
-    Tuple d st1 <- pNewtypeDecl st
-    pDecls st1 (Array.snoc acc (RawDecl d))
+    Tuple ds st1 <- pNewtypeDecl st
+    pDecls st1 (acc <> map RawDecl ds)
   TokType -> do
     Tuple d st1 <- pTypeSynonym st
     pDecls st1 (Array.snoc acc (RawDecl d))
@@ -234,39 +234,43 @@ pDecls st acc = case peekKind st of
 pForeignDecl :: P Decl
 pForeignDecl st0 = do
   Tuple fTok st1 <- expect TokForeign st0
+  let contCol = (tokenSpan fTok).start.column + 1
   Tuple _ st2 <- expect TokImport st1
   case peekKind st2 of
     TokData -> do
       Tuple nameTok st3 <- expectUpper (advance st2)
       Tuple _ st4 <- expect TokDoubleColon st3
-      Tuple kindTy st5 <- pType 2 st4
+      Tuple kindTy st5 <- pType contCol st4
       Right (Tuple (DeclForeignData (mergeSpan (tokenSpan fTok) (typeSpan kindTy)) nameTok.name kindTy) st5)
     _ -> do
       Tuple nameTok st3 <- expectLower st2
       Tuple _ st4 <- expect TokDoubleColon st3
-      Tuple ty st5 <- pType 2 st4
+      Tuple ty st5 <- pType contCol st4
       Right (Tuple (DeclForeignImport (mergeSpan (tokenSpan fTok) (typeSpan ty)) nameTok.name ty) st5)
 
-pDataDecl :: P Decl
+pDataDecl :: P (Array Decl)
 pDataDecl st0 = do
   Tuple dataTok st1 <- expect TokData st0
+  let contCol = (tokenSpan dataTok).start.column + 1
   Tuple nameTok st2 <- expectUpper st1
   case peekKind st2 of
     TokDoubleColon -> do
-      Tuple kindTy st3 <- pType 2 (advance st2)
-      Right (Tuple (DeclKindSig (mergeSpan (tokenSpan dataTok) (typeSpan kindTy)) nameTok.name kindTy) st3)
+      Tuple kindTy st3 <- pType contCol (advance st2)
+      Right (Tuple [ DeclKindSig (mergeSpan (tokenSpan dataTok) (typeSpan kindTy)) nameTok.name kindTy ] st3)
     _ -> do
-      Tuple vars st3 <- pTypeVarBinders 2 st2 []
-      case peekKind st3 of
+      Tuple vars st3 <- pTypeVarBinders contCol st2 []
+      Tuple decl st5 <- case peekKind st3 of
         TokEquals -> do
           Tuple _ st4 <- expect TokEquals st3
-          Tuple ctors st5 <- pDataCtors 2 st4 []
+          Tuple ctors st5 <- pDataCtors contCol st4 []
           let endSp = case Array.last ctors of
                 Just lastCtor -> lastCtor.span
                 Nothing -> nameTok.span
           Right (Tuple (DeclData (mergeSpan (tokenSpan dataTok) endSp) nameTok.name vars ctors) st5)
         _ ->
           Right (Tuple (DeclData (mergeSpan (tokenSpan dataTok) nameTok.span) nameTok.name vars []) st3)
+      Tuple derived st6 <- pOptionalDerivingClause contCol false nameTok.name vars st5
+      Right (Tuple (Array.cons decl derived) st6)
 
 pDataCtors :: Int -> ParseState -> Array DataCtorDecl -> Either String (Tuple (Array DataCtorDecl) ParseState)
 pDataCtors minCol st0 acc = do
@@ -294,45 +298,107 @@ pCtorFields minCol st acc =
   else
     Right (Tuple acc st)
 
-pNewtypeDecl :: P Decl
+pNewtypeDecl :: P (Array Decl)
 pNewtypeDecl st0 = do
   Tuple ntTok st1 <- expect TokNewtype st0
+  let contCol = (tokenSpan ntTok).start.column + 1
   Tuple nameTok st2 <- expectUpper st1
   case peekKind st2 of
     TokDoubleColon -> do
-      Tuple kindTy st3 <- pType 2 (advance st2)
-      Right (Tuple (DeclKindSig (mergeSpan (tokenSpan ntTok) (typeSpan kindTy)) nameTok.name kindTy) st3)
+      Tuple kindTy st3 <- pType contCol (advance st2)
+      Right (Tuple [ DeclKindSig (mergeSpan (tokenSpan ntTok) (typeSpan kindTy)) nameTok.name kindTy ] st3)
     _ -> do
-      Tuple vars st3 <- pTypeVarBinders 2 st2 []
+      Tuple vars st3 <- pTypeVarBinders contCol st2 []
       Tuple _ st4 <- expect TokEquals st3
       Tuple ctorTok st5 <- expectUpper st4
       Tuple fieldTy st6 <- pTypeAtom st5
-      Right (Tuple (DeclNewtype (mergeSpan (tokenSpan ntTok) (typeSpan fieldTy)) nameTok.name vars ctorTok.name fieldTy) st6)
+      let decl = DeclNewtype (mergeSpan (tokenSpan ntTok) (typeSpan fieldTy)) nameTok.name vars ctorTok.name fieldTy
+      Tuple derived st7 <- pOptionalDerivingClause contCol true nameTok.name vars st6
+      Right (Tuple (Array.cons decl derived) st7)
+
+pOptionalDerivingClause :: Int -> Boolean -> String -> Array String -> P (Array Decl)
+pOptionalDerivingClause minCol isNewtypeData typeName vars st0 =
+  if peekCol st0 >= minCol && peekKind st0 == TokDerive then do
+    Tuple dTok st1 <- expect TokDerive st0
+    let
+      Tuple isExplicitNewtype st1b = case peekKind st1 of
+        TokNewtype -> Tuple true (advance st1)
+        _ -> Tuple false st1
+    Tuple items st2 <- case peekKind st1b of
+      TokLParen -> pParenCommaList pDeriveClauseItem (advance st1b)
+      _ -> do
+        Tuple one st2 <- pDeriveClauseItem st1b
+        Right (Tuple [ one ] st2)
+    let
+      sp = tokenSpan dTok
+      mkDecl item =
+        let
+          isNt = isExplicitNewtype || item.isNewtype
+          cn = item.className
+          dropCount =
+            if cn == "Bifunctor" || cn == "Profunctor" || cn == "Bifoldable" || cn == "Bitraversable" then 2
+            else if cn == "Functor" || cn == "Foldable" || cn == "Traversable" || cn == "Contravariant" then 1
+            else 0
+          keptVars =
+            if dropCount > 0 && Array.length vars >= dropCount then
+              Array.slice 0 (Array.length vars - dropCount) vars
+            else
+              vars
+          headTy =
+            Array.foldl (\acc v -> TyApp item.span acc (TyVar item.span v)) (TyCon item.span Nothing typeName) keptVars
+          args =
+            if cn == "Generic" || cn == "Newtype" then
+              [ headTy, TyWildcard item.span ]
+            else
+              [ headTy ]
+          constraints =
+            if cn == "Eq" || cn == "Ord" then
+              map (\v -> { span: item.span, classMod: item.classMod, className: cn, args: [ TyVar item.span v ] }) keptVars
+            else
+              []
+          useNewtype = isNt || (isNewtypeData && cn /= "Generic" && cn /= "Newtype" && cn /= "Eq" && cn /= "Ord" && cn /= "Functor" && cn /= "Foldable" && cn /= "Traversable" && cn /= "Bifunctor" && cn /= "Contravariant" && cn /= "Profunctor")
+          instName = "derived_" <> cn <> "_" <> typeName <> "_" <> show sp.start.line
+        in
+          DeclDerive (mergeSpan sp item.span) useNewtype instName constraints item.classMod cn args
+    Tuple more st3 <- pOptionalDerivingClause minCol isNewtypeData typeName vars st2
+    Right (Tuple (map mkDecl items <> more) st3)
+  else
+    Right (Tuple [] st0)
+  where
+  pDeriveClauseItem st = do
+    let
+      Tuple isNt st1 = case peekKind st of
+        TokNewtype -> Tuple true (advance st)
+        _ -> Tuple false st
+    Tuple q st2 <- pQualifiedUpper st1
+    Right (Tuple { isNewtype: isNt, classMod: q.modName, className: q.name, span: q.span } st2)
 
 pTypeSynonym :: P Decl
 pTypeSynonym st0 = do
   Tuple typeTok st1 <- expect TokType st0
+  let contCol = (tokenSpan typeTok).start.column + 1
   case peekKind st1 of
     TokLower "role" -> do
       Tuple nameTok st2 <- expectUpper (advance st1)
-      Tuple _ st3 <- pLowerNames 2 st2 []
+      Tuple _ st3 <- pLowerNames contCol st2 []
       Right (Tuple (DeclKindSig (mergeSpan (tokenSpan typeTok) nameTok.span) nameTok.name (TyCon nameTok.span Nothing "Type")) st3)
     _ -> do
       Tuple nameTok st2 <- expectUpper st1
       case peekKind st2 of
         TokDoubleColon -> do
-          Tuple kindTy st3 <- pType 2 (advance st2)
+          Tuple kindTy st3 <- pType contCol (advance st2)
           Right (Tuple (DeclKindSig (mergeSpan (tokenSpan typeTok) (typeSpan kindTy)) nameTok.name kindTy) st3)
         _ -> do
-          Tuple vars st3 <- pTypeVarBinders 2 st2 []
+          Tuple vars st3 <- pTypeVarBinders contCol st2 []
           Tuple _ st4 <- expect TokEquals st3
-          Tuple rhs st5 <- pType 2 st4
+          Tuple rhs st5 <- pType contCol st4
           Right (Tuple (DeclTypeSynonym (mergeSpan (tokenSpan typeTok) (typeSpan rhs)) nameTok.name vars rhs) st5)
 
 -- | `class Name :: Kind` OR `class [Super <=] ClassName vars [| fundeps] [where members...]`
 pClassDecl :: P Decl
 pClassDecl st0 = do
   Tuple clsTok st1 <- expect TokClass st0
+  let contCol = (tokenSpan clsTok).start.column + 1
   -- Check for standalone kind signature: `class Name :: Kind`
   let isKindSig = case peekKind st1 of
         TokUpper _ -> case peekTokenAt st1 1 of
@@ -341,23 +407,23 @@ pClassDecl st0 = do
         _ -> false
   if isKindSig then do
     Tuple nameTok st2 <- expectUpper st1
-    Tuple kindTy st3 <- pType 2 (advance st2)
+    Tuple kindTy st3 <- pType contCol (advance st2)
     Right (Tuple (DeclKindSig (mergeSpan (tokenSpan clsTok) (typeSpan kindTy)) nameTok.name kindTy) st3)
   else do
     -- Speculatively check for superclass constraint(s) followed by `<=`
     Tuple supers st2 <-
-      case pSuperConstraints st1 of
+      case pSuperConstraints contCol st1 of
         Right (Tuple cs stAfterArrow) -> Right (Tuple cs stAfterArrow)
         Left _ -> Right (Tuple [] st1)
     Tuple nameTok st3 <- expectUpper st2
-    Tuple vars st4 <- pTypeVarBinders 2 st3 []
+    Tuple vars st4 <- pTypeVarBinders contCol st3 []
     Tuple fundeps st4b <-
-      if peekCol st4 >= 2 && peekKind st4 == TokPipe then
+      if peekCol st4 >= contCol && peekKind st4 == TokPipe then
         pFunDeps (advance st4) []
       else
         Right (Tuple [] st4)
     Tuple members st5 <-
-      if peekCol st4b >= 2 && peekKind st4b == TokWhere then
+      if peekCol st4b >= contCol && peekKind st4b == TokWhere then
         let stW = advance st4b
         in case peekToken stW of
           Just firstM | (tokenKind firstM) /= TokEOF && (tokenSpan firstM).start.column >= 2 ->
@@ -381,9 +447,9 @@ pFunDeps st0 acc = do
     TokComma -> pFunDeps (advance st3) acc'
     _ -> Right (Tuple acc' st3)
 
-pSuperConstraints :: P (Array ConstraintExpr)
-pSuperConstraints st0 = do
-  Tuple cs st1 <- pConstraintGroup 2 st0
+pSuperConstraints :: Int -> P (Array ConstraintExpr)
+pSuperConstraints minCol st0 = do
+  Tuple cs st1 <- pConstraintGroup minCol st0
   Tuple _ st2 <- expect TokLeftFatArrow st1
   Right (Tuple cs st2)
 
@@ -404,6 +470,7 @@ pClassMembers memCol st acc = case peekToken st of
 pInstanceDecl :: Boolean -> P Decl
 pInstanceDecl isElse st0 = do
   Tuple instTok st1 <- expect TokInstance st0
+  let contCol = (tokenSpan instTok).start.column + 1
   -- Optional explicit name `foo ::`
   Tuple instName st2 <- case peekKind st1 of
     TokLower n ->
@@ -413,17 +480,17 @@ pInstanceDecl isElse st0 = do
         _ -> Right (Tuple "" st1)
     _ -> Right (Tuple "" st1)
   -- Optional chain of `Constraint =>` (supports both `(C1 a, C2 b) =>` and `C1 a => C2 b =>`)
-  Tuple constraints st3 <- pInstanceConstraints st2 []
-  Tuple headC st4 <- pSingleConstraint 2 st3
+  Tuple constraints st3 <- pInstanceConstraints contCol st2 []
+  Tuple headC st4 <- pSingleConstraint contCol st3
   let
     finalName =
       if instName /= "" then instName
       else "inst_" <> headC.className <> "_" <> show (tokenSpan instTok).start.line
   Tuple methods st5 <-
-    if peekCol st4 >= 2 && peekKind st4 == TokWhere then
+    if peekCol st4 >= contCol && peekKind st4 == TokWhere then
       let stW = advance st4
       in case peekToken stW of
-        Just firstM | (tokenKind firstM) /= TokEOF && (tokenSpan firstM).start.column >= 2 ->
+        Just firstM | (tokenKind firstM) /= TokEOF && (tokenSpan firstM).start.column >= contCol ->
           pInstanceMethods (tokenSpan firstM).start.column stW []
         _ -> Right (Tuple [] stW)
     else
@@ -437,6 +504,7 @@ pInstanceDecl isElse st0 = do
 pDeriveDecl :: P Decl
 pDeriveDecl st0 = do
   Tuple dTok st1 <- expect TokDerive st0
+  let contCol = (tokenSpan dTok).start.column + 1
   let
     Tuple isNewtype st1b = case peekKind st1 of
       TokNewtype -> Tuple true (advance st1)
@@ -449,18 +517,18 @@ pDeriveDecl st0 = do
           Right (Tuple n (advance (advance st2)))
         _ -> Right (Tuple "" st2)
     _ -> Right (Tuple "" st2)
-  Tuple constraints st4 <- pInstanceConstraints st3 []
-  Tuple headC st5 <- pSingleConstraint 2 st4
+  Tuple constraints st4 <- pInstanceConstraints contCol st3 []
+  Tuple headC st5 <- pSingleConstraint contCol st4
   let
     finalName =
       if instName /= "" then instName
       else "derived_" <> headC.className <> "_" <> show (tokenSpan dTok).start.line
   Right (Tuple (DeclDerive (mergeSpan (tokenSpan dTok) headC.span) isNewtype finalName constraints headC.classMod headC.className headC.args) st5)
 
-pInstanceConstraints :: ParseState -> Array ConstraintExpr -> Either String (Tuple (Array ConstraintExpr) ParseState)
-pInstanceConstraints st acc =
-  case pConstraintFatArrow 2 st of
-    Right (Tuple cs st1) -> pInstanceConstraints st1 (acc <> cs)
+pInstanceConstraints :: Int -> ParseState -> Array ConstraintExpr -> Either String (Tuple (Array ConstraintExpr) ParseState)
+pInstanceConstraints minCol st acc =
+  case pConstraintFatArrow minCol st of
+    Right (Tuple cs st1) -> pInstanceConstraints minCol st1 (acc <> cs)
     Left _ -> Right (Tuple acc st)
 
 pConstraintFatArrow :: Int -> P (Array ConstraintExpr)
@@ -530,7 +598,7 @@ pFixityTarget :: P { modName :: Maybe ModuleName, name :: String }
 pFixityTarget st = case peekKind st of
   TokLower n -> Right (Tuple { modName: Nothing, name: n } (advance st))
   TokUpper _ -> do
-    Tuple expr st1 <- pQualifiedUpperOrLowerExpr st
+    Tuple expr st1 <- pQualifiedUpperOrLowerExpr 1 st
     case expr of
       ExprVar _ m n -> Right (Tuple { modName: m, name: n } st1)
       ExprCtor _ m n -> Right (Tuple { modName: m, name: n } st1)
@@ -622,15 +690,16 @@ data RawLocalBind
 pValueOrSig :: P RawDecl
 pValueOrSig st0 = do
   Tuple nameTok st1 <- expectLower st0
+  let contCol = nameTok.span.start.column + 1
   case peekKind st1 of
     TokDoubleColon -> do
       Tuple _ st2 <- expect TokDoubleColon st1
-      Tuple ty st3 <- pType 2 st2
+      Tuple ty st3 <- pType contCol st2
       Right (Tuple (RawDecl (DeclTypeSig (mergeSpan nameTok.span (typeSpan ty)) nameTok.name ty)) st3)
     _ -> do
-      Tuple params st2 <- pBinderAtoms 2 st1 []
-      Tuple rhs st4 <- pEqualsOrGuardedRhs 2 st2
-      Tuple whereBinds st5 <- pOptionalWhere 2 st4
+      Tuple params st2 <- pBinderAtoms contCol st1 []
+      Tuple rhs st4 <- pEqualsOrGuardedRhs contCol st2
+      Tuple whereBinds st5 <- pOptionalWhere contCol st4
       let
         endSp = case Array.last whereBinds of
           Just b -> letBindingSpan b
@@ -954,7 +1023,7 @@ pType minCol st0 = case peekKind st0 of
       else
         Right (Tuple ty1 st2)
 
--- | Right-associative chain of type operators (`f ~> g`, `a + b`, `M.(+)`).
+-- | Chain of type operators (`f ~> g`, `a + b`, `M.(+)`), later re-associated by fixity in Check.
 pTypeOp :: Int -> P TypeExpr
 pTypeOp minCol st0 = do
   Tuple lhs st1 <- pTypeApp minCol st0
@@ -963,7 +1032,12 @@ pTypeOp minCol st0 = do
       TokOp op -> do
         Tuple rhs st2 <- pTypeOp minCol (advance st1)
         Right (Tuple (TyOp (mergeSpan (typeSpan lhs) (typeSpan rhs)) lhs Nothing op rhs) st2)
-      _ -> Right (Tuple lhs st1)
+      _ ->
+        case tryQualOp st1 of
+          Just (Tuple qop stQ) -> do
+            Tuple rhs st2 <- pTypeOp minCol stQ
+            Right (Tuple (TyOp (mergeSpan (typeSpan lhs) (typeSpan rhs)) lhs (Just qop.modName) qop.op rhs) st2)
+          Nothing -> Right (Tuple lhs st1)
   else
     Right (Tuple lhs st1)
 
@@ -1017,6 +1091,14 @@ pTypeAtom st = case peekToken st of
       Right (Tuple (TyInt (tokenSpan tok) (show n)) (advance st))
     TokBigInt s ->
       Right (Tuple (TyInt (tokenSpan tok) s) (advance st))
+    TokOp "-" ->
+      let st1 = advance st
+      in case peekToken st1 of
+        Just nTok -> case tokenKind nTok of
+          TokInt n -> Right (Tuple (TyInt (mergeSpan (tokenSpan tok) (tokenSpan nTok)) (show (negate n))) (advance st1))
+          TokBigInt s -> Right (Tuple (TyInt (mergeSpan (tokenSpan tok) (tokenSpan nTok)) ("-" <> s)) (advance st1))
+          _ -> Left (spanErr (tokenSpan tok) "expected type")
+        Nothing -> Left (spanErr (tokenSpan tok) "expected type")
     TokUnderscore ->
       Right (Tuple (TyWildcard (tokenSpan tok)) (advance st))
     TokLParen ->
@@ -1043,7 +1125,13 @@ pParenType startSpan st0 = case peekKind st0 of
     case peekTokenAt st0 1 of
       Just endTok | (tokenKind endTok) == TokRParen ->
         Right (Tuple (TyCon (mergeSpan startSpan (tokenSpan endTok)) Nothing op) (advance (advance st0)))
-      _ -> Left (unexpectedErr st0 "type")
+      _ ->
+        if op == "-" then do
+          Tuple inner st1 <- pType 1 st0
+          Tuple endTok st2 <- expect TokRParen st1
+          Right (Tuple (setTypeSpan (mergeSpan startSpan (tokenSpan endTok)) inner) st2)
+        else
+          Left (unexpectedErr st0 "type")
   _ ->
     if isRowFieldAhead st0 then
       pParenRowOrKinded startSpan st0
@@ -1325,7 +1413,7 @@ pOpChain minCol st0 = do
       case peekKind st of
         TokBacktick -> do
           Tuple btTok st1 <- expect TokBacktick st
-          Tuple fnExpr st2 <- pAccess st1
+          Tuple fnExpr st2 <- pApp 1 st1
           Tuple endBt st3 <- expect TokBacktick st2
           Tuple rhs st4 <- pOpRhs minCol st3
           let
@@ -1825,7 +1913,7 @@ pBranchBinders minCol st0 acc = do
 
 pApp :: Int -> P SurfaceExpr
 pApp minCol st0 = do
-  Tuple fn st1 <- pAccess st0
+  Tuple fn st1 <- pAccess minCol st0
   loop fn st1
   where
   loop acc st =
@@ -1834,7 +1922,7 @@ pApp minCol st0 = do
         Tuple tyArg st1 <- pTypeAtom (advance st)
         loop (ExprTypeApp (mergeSpan (exprSpan acc) (typeSpan tyArg)) acc tyArg) st1
       else if isExprAtomStart (peekKind st) && not (isQualOpAhead st) then do
-        Tuple arg st1 <- pAccess st
+        Tuple arg st1 <- pAccess minCol st
         loop (ExprApp (mergeSpan (exprSpan acc) (exprSpan arg)) acc arg) st1
       else if isBlockArgStart (peekKind st) then do
         Tuple arg st1 <- pExpr minCol st
@@ -1855,9 +1943,9 @@ isBlockArgStart = case _ of
   _ -> false
 
 -- | Postfix field access `r.x.y` and record update `r { x = 1, y = 2 }`.
-pAccess :: P SurfaceExpr
-pAccess st0 = do
-  Tuple base st1 <- pAtom st0
+pAccess :: Int -> P SurfaceExpr
+pAccess minCol st0 = do
+  Tuple base st1 <- pAtom minCol st0
   loop base st1
   where
   loop acc st = case peekKind st of
@@ -1881,31 +1969,31 @@ isRecordUpdateAhead st =
 
 pRecordUpdate :: SurfaceExpr -> P SurfaceExpr
 pRecordUpdate base0 st0 = case base0 of
-  ExprWildcard wsp -> do
-    Tuple upd st1 <- pRecordUpdateInner (ExprVar wsp Nothing "$rec") st0
-    Right (Tuple (ExprLam (exprSpan upd) [ PatVar wsp "$rec" ] upd) st1)
-  _ -> pRecordUpdateInner base0 st0
+  ExprWildcard wsp ->
+    pRecordUpdateInner (ExprWildcard wsp) (ExprVar wsp Nothing "$w0") st0
+  _ -> pRecordUpdateInner base0 base0 st0
 
-pRecordUpdateInner :: SurfaceExpr -> P SurfaceExpr
-pRecordUpdateInner base st0 = loop [] st0
+pRecordUpdateInner :: SurfaceExpr -> SurfaceExpr -> P SurfaceExpr
+pRecordUpdateInner outerBase accessBase st0 = loop [] st0
   where
   loop acc st = do
     Tuple labelTok st1 <- expectRecordLabel st
     Tuple val st3 <- case peekKind st1 of
       TokEquals -> pExpr 1 (advance st1)
       TokLBrace ->
-        pRecordUpdateInner (ExprAccess labelTok.span base labelTok.name) (advance st1)
+        let nestedBase = ExprAccess labelTok.span accessBase labelTok.name
+        in pRecordUpdateInner nestedBase nestedBase (advance st1)
       _ -> Left (unexpectedErr st1 "`=` or `{` in record update")
     let acc' = Array.snoc acc (Tuple labelTok.name val)
     case peekKind st3 of
       TokComma -> loop acc' (advance st3)
       TokRBrace -> do
         Tuple endTok st4 <- expect TokRBrace st3
-        Right (Tuple (ExprRecordUpdate (mergeSpan (exprSpan base) (tokenSpan endTok)) base acc') st4)
+        Right (Tuple (ExprRecordUpdate (mergeSpan (exprSpan outerBase) (tokenSpan endTok)) outerBase acc') st4)
       _ -> Left (unexpectedErr st3 "`,` or `}` in record update")
 
-pAtom :: P SurfaceExpr
-pAtom st = case peekToken st of
+pAtom :: Int -> P SurfaceExpr
+pAtom minCol st = case peekToken st of
   Nothing -> Left "unexpected EOF in expression"
   Just tok -> case (tokenKind tok) of
     TokInt n -> Right (Tuple (ExprInt (tokenSpan tok) n) (advance st))
@@ -1917,10 +2005,10 @@ pAtom st = case peekToken st of
     TokFalse -> Right (Tuple (ExprBool (tokenSpan tok) false) (advance st))
     TokUnderscore -> Right (Tuple (ExprWildcard (tokenSpan tok)) (advance st))
     TokOp "-" -> do
-      Tuple inner st1 <- pAccess (advance st)
+      Tuple inner st1 <- pAccess minCol (advance st)
       Right (Tuple (ExprNegate (mergeSpan (tokenSpan tok) (exprSpan inner)) inner) st1)
     TokLower name -> Right (Tuple (ExprVar (tokenSpan tok) Nothing name) (advance st))
-    TokUpper _ -> pQualifiedUpperOrLowerExpr st
+    TokUpper _ -> pQualifiedUpperOrLowerExpr minCol st
     TokLParen ->
       -- Parenthesized operator `(+)`, `(M.+)`, vs parenthesized expression `(e)`
       let st1 = advance st
@@ -2008,8 +2096,8 @@ pQualifiedUpper st0 = do
     let mMod = if Array.null mods then Nothing else Just mods
     in Right (Tuple { span: sp, modName: mMod, name } st)
 
-pQualifiedUpperOrLowerExpr :: P SurfaceExpr
-pQualifiedUpperOrLowerExpr st0 = do
+pQualifiedUpperOrLowerExpr :: Int -> P SurfaceExpr
+pQualifiedUpperOrLowerExpr minCol st0 = do
   Tuple first st1 <- expectUpper st0
   loop first.span [] first.name st1
   where
@@ -2026,9 +2114,9 @@ pQualifiedUpperOrLowerExpr st0 = do
             in
               Right (Tuple (ExprVar fullSp (Just fullMod) ident) (advance (advance st)))
           TokDo ->
-            pDoQual (Just (Array.snoc mods cur)) 1 (advance st)
+            pDoQual (Just (Array.snoc mods cur)) minCol (advance st)
           TokAdo ->
-            pAdoQual (Just (Array.snoc mods cur)) 1 (advance st)
+            pAdoQual (Just (Array.snoc mods cur)) minCol (advance st)
           TokLParen ->
             let stOp = advance (advance st)
             in case peekOpToken stOp of

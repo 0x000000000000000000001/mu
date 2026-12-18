@@ -209,12 +209,20 @@ lexTripleString file sliceFn cps st startIdx =
   in
     if c < 0 then Left (lexErr file st "unterminated triple-quoted string literal")
     else if c == 34 && cpAt (st.idx + 1) cps == 34 && cpAt (st.idx + 2) cps == 34 then
-      if cpAt (st.idx + 3) cps == 34 then
-        lexTripleString file sliceFn cps (advance st) startIdx
-      else
+      let
+        extra =
+          if cpAt (st.idx + 3) cps == 34 then
+            if cpAt (st.idx + 4) cps == 34 then 2 else 1
+          else 0
+        endIdx = st.idx + extra
+        nextSt =
+          if extra == 2 then advance (advance (advance (advance (advance st))))
+          else if extra == 1 then advance (advance (advance (advance st)))
+          else advance (advance (advance st))
+      in
         Right
-          { value: sliceFn startIdx st.idx
-          , next: advance (advance (advance st))
+          { value: sliceFn startIdx endIdx
+          , next: nextSt
           }
     else if c == 10 then
       lexTripleString file sliceFn cps (advanceNewline st) startIdx

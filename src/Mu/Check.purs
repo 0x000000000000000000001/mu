@@ -1475,7 +1475,11 @@ deriveGenericMethods sp ctors =
       { span: sp
       , name: "from"
       , params: [ PatVar sp "$x" ]
-      , body: ExprCase sp [ ExprVar sp Nothing "$x" ] (Array.mapWithIndex mkFromBranch ctors)
+      , body:
+          if total == 0 then
+            ExprApp sp (ExprVar sp repMod "from") (ExprVar sp Nothing "$x")
+          else
+            ExprCase sp [ ExprVar sp Nothing "$x" ] (Array.mapWithIndex mkFromBranch ctors)
       , whereBinds: []
       }
 
@@ -1483,7 +1487,11 @@ deriveGenericMethods sp ctors =
       { span: sp
       , name: "to"
       , params: [ PatVar sp "$x" ]
-      , body: ExprCase sp [ ExprVar sp Nothing "$x" ] (Array.mapWithIndex mkToBranch ctors)
+      , body:
+          if total == 0 then
+            ExprApp sp (ExprVar sp repMod "to") (ExprVar sp Nothing "$x")
+          else
+            ExprCase sp [ ExprVar sp Nothing "$x" ] (Array.mapWithIndex mkToBranch ctors)
       , whereBinds: []
       }
   in
