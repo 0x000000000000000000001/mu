@@ -1,5 +1,6 @@
 module Mu.Check.Exhaustivity
   ( CtorEnv
+  , CtorSig
   , ExhaustivityResult
   , buildCtorEnv
   , checkModuleExhaustivity

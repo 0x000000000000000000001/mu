@@ -1683,9 +1683,6 @@ type MapperTarget =
   , fn :: SurfaceExpr
   }
 
-tyMentionsRigid :: String -> Ty -> Boolean
-tyMentionsRigid v = tyMentionsAnyRigid (Set.singleton v)
-
 tyMentionsAnyRigid :: Set String -> Ty -> Boolean
 tyMentionsAnyRigid vars =
   if Set.isEmpty vars then \_ -> false
@@ -3153,11 +3150,6 @@ applyDictsToSelfRef modName target dictVars = go
   goBind = case _ of
     NonRec ann n e -> NonRec ann n (go e)
     Rec bs -> Rec (map (\b -> b { expr = go b.expr }) bs)
-
-  mapLit f = case _ of
-    ArrayLiteral xs -> ArrayLiteral (map f xs)
-    ObjectLiteral fs -> ObjectLiteral (map (\(Tuple k v) -> Tuple k (f v)) fs)
-    other -> other
 
 resolveTypeOpChain :: TypeLowerCtx -> TypeExpr -> TypeExpr
 resolveTypeOpChain tctx expr0 =
