@@ -4985,7 +4985,26 @@ zonkExpr zctx = go
         localCs = case mScheme of
           Just sc -> sc.constraints
           Nothing -> []
-        hasLocalCs = not (Array.null localCs)
+        eAlreadyAbstractsCs = case e of
+          TAbsDicts _ _ _ -> true
+          _ ->
+            let
+              eAnnTy = applySubst zctx.subst (case e of
+                TVar a _ -> a.ty
+                TInstVar a _ _ _ -> a.ty
+                TDictApp a _ _ -> a.ty
+                TAbsDicts a _ _ -> a.ty
+                TLiteral a _ -> a.ty
+                TAccessor a _ _ -> a.ty
+                TObjectUpdate a _ _ -> a.ty
+                TAbs a _ _ -> a.ty
+                TAppExpr a _ _ -> a.ty
+                TCase a _ _ -> a.ty
+                TLet a _ _ -> a.ty
+              )
+            in
+              not (Array.null (flattenTopScheme eAnnTy).constraints)
+        hasLocalCs = not eAlreadyAbstractsCs && not (Array.null localCs)
         localGivens =
           if hasLocalCs then
             Array.mapWithIndex

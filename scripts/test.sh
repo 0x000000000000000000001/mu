@@ -1055,6 +1055,12 @@ localMonoShared :: Boolean -> Int
 localMonoShared b =
   let xs = makeBox 3
   in if b then asArrBox xs else useBox xs
+
+localExplicitConstrained :: Int
+localExplicitConstrained = helper 1 + helper "ok"
+  where
+    helper :: forall a. Tag a => a -> Int
+    helper x = tag x
 EOF
 if "$MU_BIN" compile "$TMP/gen-regress/src/Main.purs" -o "$TMP/gen-regress/out" >/dev/null 2>&1; then
   if python3 - "$TMP/gen-regress/out/Main/corefn.json" <<'PY'
@@ -1066,6 +1072,19 @@ s_type = json.dumps(decls["kindType"]["expression"])
 s_sym = json.dumps(decls["kindSym"]["expression"])
 assert "showKType" in s_type and "showKSym" not in s_type, f"kindType dispatched wrong: {s_type}"
 assert "showKSym" in s_sym and "showKType" not in s_sym, f"kindSym dispatched wrong: {s_sym}"
+# Verify explicit-signature constrained local binding abstracts exactly ONE dict lambda (no double wrap)
+def count_lams(expr):
+    n = 0
+    while isinstance(expr, dict) and expr.get("type") == "Abs":
+        n += 1
+        expr = expr["body"]
+    return n
+lec = decls["localExplicitConstrained"]["expression"]
+assert lec.get("type") == "Let", f"expected Let: {lec}"
+helper_binds = [b for b in lec["binds"] if b.get("identifier") == "helper"]
+assert len(helper_binds) == 1, f"expected 1 helper bind: {helper_binds}"
+# helper :: forall a. Tag a => a -> Int takes 1 dict + 1 value arg = 2 nested Abs, not 3!
+assert count_lams(helper_binds[0]["expression"]) == 2, f"double dict wrap on helper: {helper_binds[0]['expression']}"
 PY
   then
     ok "general regressions (reverse Append, Int.Compare transitivity, polykind dispatch, unique-instance ctx, higher-rank lambda, scoped vars, wildcards, constraint inference)"
