@@ -60,7 +60,10 @@ purePtrMemo = PtrMemo (\f x -> f x)
 ptrMemoApply :: forall a b. PtrMemo -> (a -> b) -> a -> b
 ptrMemoApply (PtrMemo run) f x = run f x
 
-newtype StrInterner = StrInterner (String -> String)
+-- Keep as a 1-constructor `data` (not `newtype`) so `Int -> StrInterner`
+-- preserves arity 1 across AOT backends and `perf.newStrInterner cap` cannot
+-- be eta-expanded into allocating a fresh interner on every `internStr` call.
+data StrInterner = StrInterner (String -> String)
 
 pureStrInterner :: StrInterner
 pureStrInterner = StrInterner identity
