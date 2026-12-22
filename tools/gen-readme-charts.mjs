@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // Generate dark Neon DSO SVG bar charts for mu/README.md.
-// Frontend numbers come directly from the official altbak.pub benchmark baselines
-// (5 scenarios total: altbak.pub App, altbak.pub AppAll, b8x Cold, Inc leaf, Inc shared).
+// Frontend numbers come directly from the official polypurs benchmark baselines
+// (5 scenarios total: polypurs App, polypurs AppAll, b8x Cold, Inc leaf, Inc shared).
 // Embedded backend ratios compare single-binary Go builds (mu + PBO + backend via gopurs)
 // against the classic purs + Node.js pipeline on each backend's cold codegen suite:
-//   - gopurs (Go): 68.81 s vs 346.83 s across 51 projects (altbak.pub) -> 0.20x
+//   - gopurs (Go): 68.81 s vs 346.83 s across 51 projects (polypurs) -> 0.20x
 //   - purescript-backend-erl (Erlang): 2.44 s vs 8.92 s across 186 + 346 modules -> 0.27x
 //   - purescm (Chez Scheme): 1.03 s vs 5.70 s across 108 + 276 modules -> 0.18x
 import { createHash } from "node:crypto";

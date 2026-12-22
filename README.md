@@ -40,7 +40,7 @@ Single Go binary compiled via `gopurs`, compared to a classic pipeline (`purs` �
 | [**`purescript-backend-erl`**](https://github.com/0x000000000000000000001/purescript-backend-erl) *(Erlang, POC)* | **~3–5×** | `2.44 s` vs `8.92 s` *(532 modules)* |
 | [**`purescm`**](https://github.com/0x000000000000000000001/purescm) *(Chez Scheme, POC)* | **~5–6×** | `1.03 s` vs `5.70 s` *(384 modules)* |
 
-<sub>Full frontend & `gopurs` numbers in [`altbak.pub`](https://github.com/0x000000000000000000001/altbak.pub#compilation-times).</sub>
+<sub>Full frontend & `gopurs` numbers in [`polypurs`](https://github.com/0x000000000000000000001/polypurs#compilation-times).</sub>
 
 ---
 
