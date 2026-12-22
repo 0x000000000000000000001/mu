@@ -12,8 +12,13 @@ module Mu.Driver
   , compileIncremental
   , compileIncrementalWith
   , CacheSession
+  , PreparedSource
+  , PreparedMaterializeEnv
   , openCacheSession
   , openCacheSessionWithOpts
+  , parseMaterializeSource
+  , prepareMaterializeFromSession
+  , compilePreparedSource
   , materializeFromSession
   , compileModulesFromCache
   , compileModulesFromCacheWithOpts
@@ -41,7 +46,7 @@ import Mu.CoreFn.Types (ModuleName)
 import Mu.CoreFn.Types as CoreFn
 import Mu.Diagnostic (Diagnostic, diagnosticFromErrorString, formatDiagnosticText)
 import Mu.Host (MuHost, ReadFileItem, StatItem, WriteFileItem, WriteOutputItem)
-import Mu.Module.Externs (ManifestEntry, decodeInterfaceWith, decodeLocalInstsWith, decodeManifestWith, encodeInterfaceWith, encodeLocalInstsWith, encodeManifestEntryWith, encodeManifestWith)
+import Mu.Module.Externs (CachedInsts, ManifestEntry, decodeInterfaceWith, decodeLocalInstsWith, decodeManifestWith, encodeInterfaceWith, encodeLocalInstsWith, encodeManifestEntryWith, encodeManifestWith)
 import Mu.Module.Interface (ClassInfo, InstanceInfo, ModuleInterface, NewtypeInfo)
 import Mu.Pure (ChunkBuf, MuPerfOps, emptyBuf, finishBuf, purePerfOps, pushBuf)
 import Mu.Pure as Pure
@@ -1468,10 +1473,20 @@ newtype CacheSession = CacheSession
   , depOffsets :: Array Int
   , depFlat :: Array Int
   , curHashes :: Map String ModHashes
+  , decodedInsts :: Map String CachedInsts
   , loadedInstKeys :: Set String
   , globalEnv :: GlobalEnv
   , loadedIfaces :: Map String ModuleInterface
   , loadedIfaceKeys :: Set String
+  }
+
+newtype PreparedSource = PreparedSource ParsedInput
+
+newtype PreparedMaterializeEnv = PreparedMaterializeEnv
+  { ifaces :: Map String ModuleInterface
+  , globalEnv :: GlobalEnv
+  , curHashes :: Map String ModHashes
+  , skipSourceUsage :: Boolean
   }
 
 openCacheSession :: MuHost -> String -> Effect (Either String CacheSession)
@@ -1517,6 +1532,7 @@ openCacheSessionWithOpts host skipSourceUsage cacheDir = do
               , depOffsets: dagPlan.depOffsets
               , depFlat: dagPlan.depFlat
               , curHashes
+              , decodedInsts: Map.empty
               , loadedInstKeys: Set.empty
               , globalEnv: emptyGlobalEnv
               , loadedIfaces: Map.empty
@@ -1524,6 +1540,200 @@ openCacheSessionWithOpts host skipSourceUsage cacheDir = do
               }
             )
           )
+
+loadAndCacheInsts
+  :: MuHost
+  -> String
+  -> (String -> String)
+  -> Map String CachedInsts
+  -> Array String
+  -> Effect (Either String (Map String CachedInsts))
+loadAndCacheInsts host packPath instsKey existing keys =
+  let
+    missing = Array.filter (\k -> not (Map.member k existing)) keys
+  in
+    if Array.null missing then pure (Right existing)
+    else do
+      items <- host.readPackEntries packPath (map instsKey missing)
+      case collectReadErrors items of
+        Left err -> pure (Left err)
+        Right contents ->
+          let
+            decoded = host.parMap (\it -> decodeLocalInstsWith host.perf it.value) contents
+          in
+            case collectEither decoded of
+              Left err -> pure (Left err)
+              Right instsArr ->
+                pure
+                  (Right
+                    (foldl
+                      (\m (Tuple k ci) -> Map.insert k ci m)
+                      existing
+                      (Array.zipWith Tuple missing instsArr)
+                    )
+                  )
+
+extendFromDecoded :: Map String CachedInsts -> Array String -> GlobalEnv -> GlobalEnv
+extendFromDecoded decoded keys env0 =
+  let
+    instsArr = Array.mapMaybe (\k -> Map.lookup k decoded) keys
+  in
+    if Array.null instsArr then env0
+    else
+      extendGlobalEnv
+        (Array.concatMap (\ci -> ci.localClasses) instsArr)
+        (Array.concatMap (\ci -> ci.localInstances) instsArr)
+        (Array.concatMap (\ci -> ci.localNewtypes) instsArr)
+        env0
+
+parseMaterializeSource :: MuHost -> String -> String -> Either (Array Diagnostic) PreparedSource
+parseMaterializeSource host path source =
+  map PreparedSource (parseOneWith host.perf { path, source })
+
+prepareMaterializeFromSession
+  :: MuHost
+  -> CacheSession
+  -> Array PreparedSource
+  -> Effect (Either (Array Diagnostic) { session :: CacheSession, env :: PreparedMaterializeEnv })
+prepareMaterializeFromSession host origSess@(CacheSession sess) preparedArr =
+  if Array.null preparedArr then
+    pure
+      (Right
+        { session: origSess
+        , env: PreparedMaterializeEnv
+            { ifaces: sess.loadedIfaces
+            , globalEnv: sess.globalEnv
+            , curHashes: sess.curHashes
+            , skipSourceUsage: sess.skipSourceUsage
+            }
+        }
+      )
+  else do
+    let
+      perf = host.perf
+      ifaceKey k = k <> ".iface"
+      instsKey k = k <> ".insts"
+      parsedList = map (\(PreparedSource p) -> p) preparedArr
+      targetKeys = map (\p -> p.key) parsedList
+      targetSet = Set.fromFoldable targetKeys
+      orderedTargets = Array.filter (\e -> Set.member e.modKey targetSet) sess.orderedEntries
+    if Array.length orderedTargets /= Array.length (Array.fromFoldable targetSet) then
+      pure (Left [ diagnosticFromErrorString Nothing Nothing "mu: requested cached module not found in manifest" ])
+    else do
+      let
+        extraParsedDeps = Array.concatMap (\p -> p.depList) parsedList
+        seedIdxs =
+          Array.mapMaybe (\e -> Map.lookup e.modKey sess.idxByKey) orderedTargets
+            <> Array.mapMaybe (\d -> Map.lookup d sess.idxByKey) extraParsedDeps
+            <> Array.mapMaybe (\k -> Map.lookup k sess.idxByKey) stdlibPreSeedKeys
+        ancMask = perf.computeAncestors sess.depOffsets sess.depFlat seedIdxs
+        allAncInstKeys =
+          Array.mapMaybe
+            (\e ->
+              if not e.hasInsts || Set.member e.modKey targetSet then Nothing
+              else case Map.lookup e.modKey sess.idxByKey of
+                Just ki | Array.index ancMask ki == Just true -> Just e.modKey
+                _ -> Nothing
+            )
+            sess.orderedEntries
+        neededIfaceSet0 =
+          foldl
+            (\s e ->
+              foldl
+                (\s' d ->
+                  if Map.member d sess.byKey && not (Set.member d targetSet) && not (Set.member d sess.loadedIfaceKeys) then Set.insert d s'
+                  else s'
+                )
+                s
+                e.deps
+            )
+            Set.empty
+            orderedTargets
+        neededIfaceSet1 =
+          foldl
+            (\s d ->
+              if Map.member d sess.byKey && not (Set.member d targetSet) && not (Set.member d sess.loadedIfaceKeys) then Set.insert d s
+              else s
+            )
+            neededIfaceSet0
+            extraParsedDeps
+        neededIfaceSet =
+          foldl
+            (\s pk ->
+              if Map.member pk sess.byKey && not (Set.member pk targetSet) && not (Set.member pk sess.loadedIfaceKeys) then Set.insert pk s
+              else s
+            )
+            neededIfaceSet1
+            stdlibPreSeedKeys
+      eDecoded <- loadAndCacheInsts host sess.packPath instsKey sess.decodedInsts allAncInstKeys
+      case eDecoded of
+        Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
+        Right decodedInsts1 -> do
+          eIfaces <- loadInterfaces host sess.packPath ifaceKey sess.curHashes sess.loadedIfaces sess.loadedIfaceKeys (Array.fromFoldable neededIfaceSet)
+          case eIfaces of
+            Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
+            Right { ifaces: loadedIfaces0, keys: loadedIfaceKeys0 } ->
+              let
+                canReuseGlobal = not (Array.any (\k -> Set.member k sess.loadedInstKeys) targetKeys)
+                newAncInstKeys = Array.filter (\k -> not (Set.member k sess.loadedInstKeys)) allAncInstKeys
+                globalEnv0 =
+                  if canReuseGlobal then extendFromDecoded decodedInsts1 newAncInstKeys sess.globalEnv
+                  else extendFromDecoded decodedInsts1 allAncInstKeys emptyGlobalEnv
+                nextSess =
+                  CacheSession
+                    (if canReuseGlobal then
+                      sess
+                        { decodedInsts = decodedInsts1
+                        , loadedInstKeys = foldl (\s k -> Set.insert k s) sess.loadedInstKeys newAncInstKeys
+                        , globalEnv = globalEnv0
+                        , loadedIfaces = loadedIfaces0
+                        , loadedIfaceKeys = loadedIfaceKeys0
+                        }
+                    else
+                      sess
+                        { decodedInsts = decodedInsts1
+                        , loadedIfaces = loadedIfaces0
+                        , loadedIfaceKeys = loadedIfaceKeys0
+                        }
+                    )
+              in
+                pure
+                  (Right
+                    { session: nextSess
+                    , env: PreparedMaterializeEnv
+                        { ifaces: loadedIfaces0
+                        , globalEnv: globalEnv0
+                        , curHashes: sess.curHashes
+                        , skipSourceUsage: sess.skipSourceUsage
+                        }
+                    }
+                  )
+
+compilePreparedSource
+  :: MuHost
+  -> PreparedMaterializeEnv
+  -> PreparedSource
+  -> Either (Array Diagnostic) CompiledModuleMem
+compilePreparedSource host (PreparedMaterializeEnv env) (PreparedSource parsed) =
+  map
+    (\r ->
+      let
+        hashes = case Map.lookup r.modKey env.curHashes of
+          Just h -> h
+          Nothing -> { ifaceHash: "", transInstHash: "" }
+      in
+        { modKey: r.modKey
+        , moduleName: r.moduleName
+        , modulePath: r.modulePath
+        , coreModule: r.coreModule
+        , interface: r.interface
+        , ifaceHash: hashes.ifaceHash
+        , transInstHash: hashes.transInstHash
+        , json: Nothing
+        , warnings: r.warnings
+        }
+    )
+    (compileOnePureWithOpts host.perf false env.skipSourceUsage env.ifaces env.globalEnv parsed)
 
 materializeFromSession
   :: MuHost
@@ -1536,8 +1746,6 @@ materializeFromSession host origSess@(CacheSession sess) targetKeys sourceOverri
   else do
     let
       perf = host.perf
-      ifaceKey k = k <> ".iface"
-      instsKey k = k <> ".insts"
       targetSet = Set.fromFoldable targetKeys
       orderedTargets = Array.filter (\e -> Set.member e.modKey targetSet) sess.orderedEntries
     if Array.length orderedTargets /= Array.length (Array.fromFoldable targetSet) then
@@ -1570,128 +1778,59 @@ materializeFromSession host origSess@(CacheSession sess) targetKeys sourceOverri
           case collectEither parsedArr of
             Left err -> pure (Left err)
             Right parsedList -> do
-              let
-                parsedByKey = foldl (\m p -> Map.insert p.key p m) Map.empty parsedList
-                extraParsedDeps = Array.concatMap (\p -> p.depList) parsedList
-                seedIdxs =
-                  Array.mapMaybe (\e -> Map.lookup e.modKey sess.idxByKey) orderedTargets
-                    <> Array.mapMaybe (\d -> Map.lookup d sess.idxByKey) extraParsedDeps
-                    <> Array.mapMaybe (\k -> Map.lookup k sess.idxByKey) stdlibPreSeedKeys
-                ancMask = perf.computeAncestors sess.depOffsets sess.depFlat seedIdxs
-                -- If any target's own .insts was already merged into sess.globalEnv from an earlier call,
-                -- build a clean one-off GlobalEnv for this call without polluting or self-colliding.
-                canReuseGlobal = not (Array.any (\k -> Set.member k sess.loadedInstKeys) targetKeys)
-                baseGlobalEnv = if canReuseGlobal then sess.globalEnv else emptyGlobalEnv
-                baseInstKeys = if canReuseGlobal then sess.loadedInstKeys else Set.empty
-                instKeysToLoad =
-                  Array.mapMaybe
-                    (\e ->
-                      if not e.hasInsts || Set.member e.modKey targetSet || Set.member e.modKey baseInstKeys then Nothing
-                      else case Map.lookup e.modKey sess.idxByKey of
-                        Just ki | Array.index ancMask ki == Just true -> Just e.modKey
-                        _ -> Nothing
-                    )
-                    sess.orderedEntries
-                neededIfaceSet0 =
-                  foldl
-                    (\s e ->
-                      foldl
-                        (\s' d ->
-                          if Map.member d sess.byKey && not (Set.member d targetSet) && not (Set.member d sess.loadedIfaceKeys) then Set.insert d s'
-                          else s'
-                        )
-                        s
-                        e.deps
-                    )
-                    Set.empty
-                    orderedTargets
-                neededIfaceSet1 =
-                  foldl
-                    (\s d ->
-                      if Map.member d sess.byKey && not (Set.member d targetSet) && not (Set.member d sess.loadedIfaceKeys) then Set.insert d s
-                      else s
-                    )
-                    neededIfaceSet0
-                    extraParsedDeps
-                neededIfaceSet =
-                  foldl
-                    (\s pk ->
-                      if Map.member pk sess.byKey && not (Set.member pk targetSet) && not (Set.member pk sess.loadedIfaceKeys) then Set.insert pk s
-                      else s
-                    )
-                    neededIfaceSet1
-                    stdlibPreSeedKeys
-              eGlobal <- flushPendingInsts host sess.packPath instsKey instKeysToLoad baseGlobalEnv
-              case eGlobal of
-                Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
-                Right globalEnv0 -> do
-                  eIfaces <- loadInterfaces host sess.packPath ifaceKey sess.curHashes sess.loadedIfaces sess.loadedIfaceKeys (Array.fromFoldable neededIfaceSet)
-                  case eIfaces of
-                    Left err -> pure (Left [ diagnosticFromErrorString Nothing Nothing err ])
-                    Right { ifaces: loadedIfaces0, keys: loadedIfaceKeys0 } ->
-                      let
-                        nextSess =
-                          CacheSession
-                            (if canReuseGlobal then
-                              sess
-                                { loadedInstKeys = foldl (\s k -> Set.insert k s) sess.loadedInstKeys instKeysToLoad
-                                , globalEnv = globalEnv0
-                                , loadedIfaces = loadedIfaces0
-                                , loadedIfaceKeys = loadedIfaceKeys0
-                                }
-                            else
-                              sess
-                                { loadedIfaces = loadedIfaces0
-                                , loadedIfaceKeys = loadedIfaceKeys0
-                                }
-                            )
-                        targetDepMap = foldl (\m e -> Map.insert e.modKey (Set.fromFoldable e.deps) m) Map.empty orderedTargets
-                        targetLevels = groupIntoLevels (map (\e -> e.modKey) orderedTargets) targetDepMap
-                        runTargetLevels lvlIdx ifaces gEnv outBuf =
-                          case Array.index targetLevels lvlIdx of
-                            Nothing -> Right { session: nextSess, modules: finishBuf outBuf }
-                            Just ks ->
-                              let
-                                jobs = Array.mapMaybe (\k -> Map.lookup k parsedByKey) ks
-                                compiledRes = host.parMap (compileOnePureWithOpts perf false sess.skipSourceUsage ifaces gEnv) jobs
-                              in
-                                case collectLevelErrors compiledRes of
-                                  Left err -> Left err
-                                  Right compiledArr ->
-                                    let
-                                      nextIfaces = foldl (\m r -> Map.insert r.modKey r.interface m) ifaces compiledArr
-                                      nextGEnv =
-                                        extendGlobalEnv
-                                          (Array.concatMap (\r -> r.localClasses) compiledArr)
-                                          (Array.concatMap (\r -> r.localInstances) compiledArr)
-                                          (Array.concatMap (\r -> r.localNewtypes) compiledArr)
-                                          gEnv
-                                      nextOut =
-                                        foldl
-                                          (\buf r ->
-                                            let
-                                              hashes = case Map.lookup r.modKey sess.curHashes of
-                                                Just h -> h
-                                                Nothing -> { ifaceHash: "", transInstHash: "" }
-                                            in
-                                              pushBuf buf
-                                                { modKey: r.modKey
-                                                , moduleName: r.moduleName
-                                                , modulePath: r.modulePath
-                                                , coreModule: r.coreModule
-                                                , interface: r.interface
-                                                , ifaceHash: hashes.ifaceHash
-                                                , transInstHash: hashes.transInstHash
-                                                , json: Nothing
-                                                , warnings: r.warnings
-                                                }
-                                          )
-                                          outBuf
-                                          compiledArr
-                                    in
-                                      runTargetLevels (lvlIdx + 1) nextIfaces nextGEnv nextOut
-                      in
-                        pure (runTargetLevels 0 loadedIfaces0 globalEnv0 emptyBuf)
+              ePrep <- prepareMaterializeFromSession host origSess (map PreparedSource parsedList)
+              case ePrep of
+                Left err -> pure (Left err)
+                Right { session: nextSess, env: PreparedMaterializeEnv env } ->
+                  let
+                    parsedByKey = foldl (\m p -> Map.insert p.key p m) Map.empty parsedList
+                    targetDepMap = foldl (\m e -> Map.insert e.modKey (Set.fromFoldable e.deps) m) Map.empty orderedTargets
+                    targetLevels = groupIntoLevels (map (\e -> e.modKey) orderedTargets) targetDepMap
+                    runTargetLevels lvlIdx ifaces gEnv outBuf =
+                      case Array.index targetLevels lvlIdx of
+                        Nothing -> Right { session: nextSess, modules: finishBuf outBuf }
+                        Just ks ->
+                          let
+                            jobs = Array.mapMaybe (\k -> Map.lookup k parsedByKey) ks
+                            compiledRes = host.parMap (compileOnePureWithOpts perf false env.skipSourceUsage ifaces gEnv) jobs
+                          in
+                            case collectLevelErrors compiledRes of
+                              Left err -> Left err
+                              Right compiledArr ->
+                                let
+                                  nextIfaces = foldl (\m r -> Map.insert r.modKey r.interface m) ifaces compiledArr
+                                  nextGEnv =
+                                    extendGlobalEnv
+                                      (Array.concatMap (\r -> r.localClasses) compiledArr)
+                                      (Array.concatMap (\r -> r.localInstances) compiledArr)
+                                      (Array.concatMap (\r -> r.localNewtypes) compiledArr)
+                                      gEnv
+                                  nextOut =
+                                    foldl
+                                      (\buf r ->
+                                        let
+                                          hashes = case Map.lookup r.modKey env.curHashes of
+                                            Just h -> h
+                                            Nothing -> { ifaceHash: "", transInstHash: "" }
+                                        in
+                                          pushBuf buf
+                                            { modKey: r.modKey
+                                            , moduleName: r.moduleName
+                                            , modulePath: r.modulePath
+                                            , coreModule: r.coreModule
+                                            , interface: r.interface
+                                            , ifaceHash: hashes.ifaceHash
+                                            , transInstHash: hashes.transInstHash
+                                            , json: Nothing
+                                            , warnings: r.warnings
+                                            }
+                                      )
+                                      outBuf
+                                      compiledArr
+                                in
+                                  runTargetLevels (lvlIdx + 1) nextIfaces nextGEnv nextOut
+                  in
+                    pure (runTargetLevels 0 env.ifaces env.globalEnv emptyBuf)
 
 -- | Materialize a requested subset of cached modules directly from their `.purs`
 -- | sources + `.mu-cache/externs.pack` without storing or decoding a separate AST pack.

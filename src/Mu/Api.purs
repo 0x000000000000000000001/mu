@@ -6,6 +6,9 @@ module Mu.Api
   , compileFilesWithHost
   , compileFilesStreamingWithHost
   , openCacheSessionWithHost
+  , parseMaterializeSourceWithHost
+  , prepareMaterializeFromSessionWithHost
+  , compilePreparedSourceWithHost
   , materializeFromSessionWithHost
   , compileModulesFromCacheWithHost
   , compileSourceFromCacheWithHost
@@ -25,8 +28,8 @@ import Mu.CoreFn.ToJson (moduleToJson, moduleToJsonWith) as ReExport
 import Mu.CoreFn.Types (ModuleName)
 import Mu.Diagnostic (Diagnostic, DiagnosticSeverity(..), diagnosticsToPursJson, formatDiagnosticText, mkError) as ReExport
 import Mu.Diagnostic (Diagnostic, mkError)
-import Mu.Driver (CacheSession, CompiledModuleMem, ModuleManifestEntry, PruneFilter, SourceInput) as ReExport
-import Mu.Driver (CacheSession, CompiledModuleMem, ModuleManifestEntry, PruneFilter, SourceInput, compileIncrementalWith, compileModulesMem, compileModulesMemWith)
+import Mu.Driver (CacheSession, CompiledModuleMem, ModuleManifestEntry, PreparedMaterializeEnv, PreparedSource, PruneFilter, SourceInput) as ReExport
+import Mu.Driver (CacheSession, CompiledModuleMem, ModuleManifestEntry, PreparedMaterializeEnv, PreparedSource, PruneFilter, SourceInput, compileIncrementalWith, compileModulesMem, compileModulesMemWith)
 import Mu.Driver as Driver
 import Mu.Host (CodePointSource, DagPlan, MuHost, MuMinimalHost, MuPerfOps, PtrMemo(..), ReadFileItem, ReadResult, StatItem, StrInterner(..), WriteFileItem, WriteOutputItem, WriteResult, internStr, mkMuHost, ptrMemoApply, purePerfOps, purePtrMemo, pureStrInterner, runDagPure) as ReExport
 import Mu.Host (MuHost, MuPerfOps)
@@ -136,6 +139,27 @@ openCacheSessionWithHost host opts =
       Nothing -> opts.outputDir <> "/.mu-cache"
   in
     Driver.openCacheSessionWithOpts host opts.skipSourceUsage cacheDir
+
+-- | Parse a single module source text outside any session lock for parallel materialization.
+parseMaterializeSourceWithHost
+  :: MuHost -> String -> String -> Either (Array Diagnostic) PreparedSource
+parseMaterializeSourceWithHost = Driver.parseMaterializeSource
+
+-- | Prepare the cached interface and global environment for parsed targets against a cache session.
+prepareMaterializeFromSessionWithHost
+  :: MuHost
+  -> CacheSession
+  -> Array PreparedSource
+  -> Effect (Either (Array Diagnostic) { session :: CacheSession, env :: PreparedMaterializeEnv })
+prepareMaterializeFromSessionWithHost = Driver.prepareMaterializeFromSession
+
+-- | Pure lock-free typecheck and CoreFn lowering of a prepared source against a prepared environment.
+compilePreparedSourceWithHost
+  :: MuHost
+  -> PreparedMaterializeEnv
+  -> PreparedSource
+  -> Either (Array Diagnostic) CompiledModuleMem
+compilePreparedSourceWithHost = Driver.compilePreparedSource
 
 -- | Materialize a subset of modules using an open cache session (with optional source overrides).
 materializeFromSessionWithHost
