@@ -274,13 +274,23 @@ escapeJsonString s =
   let
     cs = SCU.toCharArray s
     n = Array.length cs
+    hex4 c =
+      let
+        d0 = c / 4096
+        r0 = c - d0 * 4096
+        d1 = r0 / 256
+        r1 = r0 - d1 * 256
+        d2 = r1 / 16
+        d3 = r1 - d2 * 16
+      in
+        "\\u" <> hexDigitStr d0 <> hexDigitStr d1 <> hexDigitStr d2 <> hexDigitStr d3
     needs i =
       if i >= n then false
       else case Array.index cs i of
         Nothing -> false
         Just ch ->
           let c = Char.toCharCode ch
-          in if c < 32 || c == 34 || c == 92 then true else needs (i + 1)
+          in if c < 32 || c == 34 || c == 92 || (c >= 0xD800 && c <= 0xDFFF) then true else needs (i + 1)
   in
     if not (needs 0) then s
     else
@@ -298,7 +308,25 @@ escapeJsonString s =
             Just ch ->
               let c = Char.toCharCode ch
               in
-                if c >= 32 && c /= 34 && c /= 92 then
+                if c >= 0xD800 && c <= 0xDBFF then
+                  case Array.index cs (i + 1) of
+                    Just ch2 | let c2 = Char.toCharCode ch2 in c2 >= 0xDC00 && c2 <= 0xDFFF ->
+                      go (i + 2) segStart out
+                    _ ->
+                      let
+                        out1 =
+                          if segStart < i then pushBuf out (SCU.fromCharArray (Array.slice segStart i cs))
+                          else out
+                      in
+                        go (i + 1) (i + 1) (pushBuf out1 (hex4 c))
+                else if c >= 0xDC00 && c <= 0xDFFF then
+                  let
+                    out1 =
+                      if segStart < i then pushBuf out (SCU.fromCharArray (Array.slice segStart i cs))
+                      else out
+                  in
+                    go (i + 1) (i + 1) (pushBuf out1 (hex4 c))
+                else if c >= 32 && c /= 34 && c /= 92 then
                   go (i + 1) segStart out
                 else
                   let

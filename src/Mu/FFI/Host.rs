@@ -962,6 +962,67 @@ fn push_json_str_body(dst: &mut String, s: &str) {
     }
 }
 
+fn push_json_str_body_raw(dst: &mut String, raw: &str) {
+    let bytes = raw.as_bytes();
+    if raw.is_ascii() && !bytes.iter().any(|&c| c < 0x20 || c == b'"' || c == b'\\') {
+        dst.push_str(raw);
+        return;
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let units: Vec<u16> = raw.chars().map(purust_core::purust_char_to_code_unit).collect();
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        match u {
+            0x22 => dst.push_str("\\\""),
+            0x5c => dst.push_str("\\\\"),
+            0x0a => dst.push_str("\\n"),
+            0x0d => dst.push_str("\\r"),
+            0x09 => dst.push_str("\\t"),
+            0x00..=0x1f => {
+                dst.push_str("\\u00");
+                dst.push(HEX[((u >> 4) & 0xf) as usize] as char);
+                dst.push(HEX[(u & 0xf) as usize] as char);
+            }
+            0xd800..=0xdbff => {
+                if i + 1 < units.len() && (0xdc00..=0xdfff).contains(&units[i + 1]) {
+                    let lo = units[i + 1];
+                    let cp = 0x10000 + (((u as u32) - 0xd800) << 10) + ((lo as u32) - 0xdc00);
+                    if let Some(ch) = char::from_u32(cp) {
+                        dst.push(ch);
+                    }
+                    i += 2;
+                    continue;
+                }
+                dst.push_str("\\u");
+                dst.push(HEX[((u >> 12) & 0xf) as usize] as char);
+                dst.push(HEX[((u >> 8) & 0xf) as usize] as char);
+                dst.push(HEX[((u >> 4) & 0xf) as usize] as char);
+                dst.push(HEX[(u & 0xf) as usize] as char);
+            }
+            0xdc00..=0xdfff => {
+                dst.push_str("\\u");
+                dst.push(HEX[((u >> 12) & 0xf) as usize] as char);
+                dst.push(HEX[((u >> 8) & 0xf) as usize] as char);
+                dst.push(HEX[((u >> 4) & 0xf) as usize] as char);
+                dst.push(HEX[(u & 0xf) as usize] as char);
+            }
+            _ => {
+                if let Some(ch) = char::from_u32(u as u32) {
+                    dst.push(ch);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn push_json_quoted_raw(dst: &mut String, raw: &str) {
+    dst.push('"');
+    push_json_str_body_raw(dst, raw);
+    dst.push('"');
+}
+
 fn push_json_quoted(dst: &mut String, s: &str) {
     dst.push('"');
     push_json_str_body(dst, s);
@@ -990,13 +1051,14 @@ fn push_json_int_arr(dst: &mut String, xs: &[i64]) {
     dst.push(']');
 }
 
-pub fn escapeJsonString(s: &str) -> Cow<'_, str> {
-    if !s.bytes().any(|c| c < 0x20 || c == b'"' || c == b'\\') {
-        return Cow::Borrowed(s);
+pub fn escapeJsonString(s: &RawString) -> String {
+    let raw = s.as_str();
+    if raw.is_ascii() && !raw.bytes().any(|c| c < 0x20 || c == b'"' || c == b'\\') {
+        return raw.to_owned();
     }
-    let mut out = String::with_capacity(s.len() + 8);
-    push_json_str_body(&mut out, s);
-    Cow::Owned(out)
+    let mut out = String::with_capacity(raw.len() + 8);
+    push_json_str_body_raw(&mut out, raw);
+    out
 }
 
 pub fn joinStrings(sep: &str, xs: &[String]) -> String {
@@ -1461,8 +1523,8 @@ pub fn sbWriteInt(mut b: Arc<StrBuf>, n: i64) -> Arc<StrBuf> {
     b
 }
 
-pub fn sbWriteJsonStr(mut b: Arc<StrBuf>, s: &str) -> Arc<StrBuf> {
-    with_sb(&mut b, |st| push_json_quoted(&mut st.sb, s));
+pub fn sbWriteJsonStr(mut b: Arc<StrBuf>, s: &RawString) -> Arc<StrBuf> {
+    with_sb(&mut b, |st| push_json_quoted_raw(&mut st.sb, s.as_str()));
     b
 }
 
