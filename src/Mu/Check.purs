@@ -4563,7 +4563,24 @@ checkOneLocalSCC ctx bindMap scc st0 = do
                 Just sub | Map.size sub > 0 -> sccCtx { scopedTyVars = Map.union sub sccCtx.scopedTyVars }
                 _ -> sccCtx
             Tuple ce' stU <- checkExpr lbCtx lb.span (wrapLetVal lb) expected st
-            Right (Tuple3 ce' sc.ty stU)
+            stImp <-
+              if Array.null sc.vars && Array.null sc.constraints then
+                Right stU
+              else
+                let
+                  bindCs = collectTExprConstraints stU.subst ce'
+                in
+                  if Array.null bindCs then
+                    Right stU
+                  else
+                    let
+                      localGivens =
+                        map
+                          (\c -> { constraint: c, expr: Var (emptyAnn lb.span) (Qualified Nothing "") })
+                          sc.constraints
+                    in
+                      improveConstraints lb.span ctx.allClassesByFqn localGivens ctx.instances bindCs stU
+            Right (Tuple3 ce' sc.ty stImp)
           Nothing ->
             case Tuple (not isRec && Array.null lb.params) lb.value of
               Tuple true (ExprVar varSp mMod vName)
@@ -5034,51 +5051,58 @@ zonkExpr zctx = go
       Tuple body' cache2 <- go body cache1
       Right (Tuple (Let (zAnn ann) binds' body') cache2)
 
+  zonkBindItem ann mScheme localMetas isPgFail e cache = do
+    let
+      hasLocal = Map.size localMetas > 0
+      hasLocalVars = case mScheme of
+        Just sc -> not (Array.null sc.vars)
+        Nothing -> false
+      needsLocalImprove =
+        (hasLocal || hasLocalVars) && case e of
+          TAbsDicts _ _ _ -> false
+          _ -> true
+    stImp <-
+      if needsLocalImprove then
+        let bindCs = collectTExprConstraints zctx.subst e
+        in
+          if Array.null bindCs then
+            Right { subst: zctx.subst, nextMeta: zctx.nextMeta }
+          else
+            improveConstraints ann.span zctx.classMap zctx.givens zctx.instances bindCs { subst: zctx.subst, nextMeta: zctx.nextMeta }
+      else
+        Right { subst: zctx.subst, nextMeta: zctx.nextMeta }
+    let
+      substChanged = Map.size stImp.subst /= Map.size zctx.subst
+      needNewCtx = hasLocal || substChanged
+      merged = if hasLocal then Map.union localMetas zctx.metaNames else zctx.metaNames
+      nextMemo = if needNewCtx then zctx.newPtrMemo 8 else zctx.tyMemo
+      bindAnn =
+        if isPgFail then
+          emptyAnn ann.span
+        else if needNewCtx then
+          case mScheme of
+            Just sc -> typedAnn ann.span (schemeToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF stImp.subst merged sc) ann.meta
+            Nothing -> typedAnn ann.span (tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF stImp.subst merged ann.ty) ann.meta
+        else
+          case mScheme of
+            Just sc -> typedAnn ann.span (schemeToCoreFnWithConv tyConv sc) ann.meta
+            Nothing -> typedAnn ann.span (tyConv ann.ty) ann.meta
+    Tuple e' cache1 <-
+      if needNewCtx then
+        zonkExpr (zctx { subst = stImp.subst, nextMeta = stImp.nextMeta, metaNames = merged, tyMemo = nextMemo }) e cache
+      else
+        go e cache
+    Right (Tuple { bindAnn, expr: e' } cache1)
+
   zonkBind tb cache = case tb of
     TNonRec ann mScheme localMetas ident e -> do
-      let
-        hasLocal = Map.size localMetas > 0
-        merged = if hasLocal then Map.union localMetas zctx.metaNames else zctx.metaNames
-        nextMemo = if hasLocal then zctx.newPtrMemo 8 else zctx.tyMemo
-        bindAnn =
-          if isPgFailIdent ident then
-            emptyAnn ann.span
-          else if hasLocal then
-            case mScheme of
-              Just sc -> typedAnn ann.span (schemeToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF zctx.subst merged sc) ann.meta
-              Nothing -> typedAnn ann.span (tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF zctx.subst merged ann.ty) ann.meta
-          else
-            case mScheme of
-              Just sc -> typedAnn ann.span (schemeToCoreFnWithConv tyConv sc) ann.meta
-              Nothing -> typedAnn ann.span (tyConv ann.ty) ann.meta
-      Tuple e' cache1 <-
-        if hasLocal then
-          zonkExpr (zctx { metaNames = merged, tyMemo = nextMemo }) e cache
-        else
-          go e cache
-      Right (Tuple (NonRec bindAnn ident e') cache1)
+      Tuple res cache1 <- zonkBindItem ann mScheme localMetas (isPgFailIdent ident) e cache
+      Right (Tuple (NonRec res.bindAnn ident res.expr) cache1)
     TRec bs -> do
       Tuple bs' cache1 <- traverseStateEither
         (\b c -> do
-          let
-            hasLocal = Map.size b.metaNames > 0
-            merged = if hasLocal then Map.union b.metaNames zctx.metaNames else zctx.metaNames
-            nextMemo = if hasLocal then zctx.newPtrMemo 8 else zctx.tyMemo
-            bindAnn =
-              if hasLocal then
-                case b.scheme of
-                  Just sc -> typedAnn b.ann.span (schemeToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF zctx.subst merged sc) b.ann.meta
-                  Nothing -> typedAnn b.ann.span (tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF zctx.subst merged b.ann.ty) b.ann.meta
-              else
-                case b.scheme of
-                  Just sc -> typedAnn b.ann.span (schemeToCoreFnWithConv tyConv sc) b.ann.meta
-                  Nothing -> typedAnn b.ann.span (tyConv b.ann.ty) b.ann.meta
-          Tuple e' c' <-
-            if hasLocal then
-              zonkExpr (zctx { metaNames = merged, tyMemo = nextMemo }) b.expr c
-            else
-              go b.expr c
-          Right (Tuple { ann: bindAnn, ident: b.ident, expr: e' } c')
+          Tuple res c' <- zonkBindItem b.ann b.scheme b.metaNames false b.expr c
+          Right (Tuple { ann: res.bindAnn, ident: b.ident, expr: res.expr } c')
         )
         bs
         cache
