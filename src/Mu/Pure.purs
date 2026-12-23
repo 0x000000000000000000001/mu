@@ -309,10 +309,16 @@ escapeJsonString s =
               let c = Char.toCharCode ch
               in
                 if c >= 0xD800 && c <= 0xDBFF then
-                  case Array.index cs (i + 1) of
-                    Just ch2 | let c2 = Char.toCharCode ch2 in c2 >= 0xDC00 && c2 <= 0xDFFF ->
+                  let
+                    isValidPair = case Array.index cs (i + 1) of
+                      Just ch2 ->
+                        let c2 = Char.toCharCode ch2
+                        in c2 >= 0xDC00 && c2 <= 0xDFFF
+                      Nothing -> false
+                  in
+                    if isValidPair then
                       go (i + 2) segStart out
-                    _ ->
+                    else
                       let
                         out1 =
                           if segStart < i then pushBuf out (SCU.fromCharArray (Array.slice segStart i cs))
