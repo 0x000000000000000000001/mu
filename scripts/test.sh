@@ -1240,5 +1240,94 @@ else
   ko "comments/reExports fixture failed to compile"
 fi
 
+# Regression: local polymorphic explicit signatures (with no local constraints)
+# must still improve inner constraints that mention locally quantified variables
+# (e.g. Prim.Row.Union / fundeps) for both annotated and unannotated outer decls,
+# recursive local bindings, and bindings depending on outer givens.
+mkdir -p "$TMP/local-poly-improve/src"
+cat > "$TMP/local-poly-improve/src/Main.purs" <<'EOF'
+module Main where
+
+import Prim.Row as R
+
+foreign import data Tag :: Row Type -> Type
+
+class LabelOf a where
+  labelOf :: a -> String
+
+instance LabelOf Int where
+  labelOf _ = "int"
+
+instance LabelOf Boolean where
+  labelOf _ = "bool"
+
+class MapRow (ri :: Row Type) (ro :: Row Type) | ri -> ro
+
+instance MapRow (foo :: Int) (foo :: String)
+
+class FunDepGiven a b | a -> b where
+  fdGiven :: a -> b
+
+useUnion
+  :: forall ri r2 r1 r3
+   . R.Union ri r2 r1
+  => Record ri
+  -> Tag r1
+  -> Tag r3
+useUnion _ _ = unsafeTag
+
+foreign import unsafeTag :: forall r. Tag r
+
+-- 1. Annotated outer decl with local forall-quantified binding using Prim.Row.Union
+annotatedLocalPoly :: Unit
+annotatedLocalPoly =
+  let
+    f :: forall r. Tag (foo :: Int -> String, baz :: Boolean -> String | r) -> Tag (foo :: String, baz :: String | r)
+    f = useUnion { foo: \a -> labelOf a, baz: \a -> labelOf a }
+  in unsafeUnit
+
+foreign import unsafeUnit :: Unit
+
+-- 2. Unannotated outer decl: inner metas must be improved before outer generalization
+unannotatedLocalPoly =
+  let
+    f :: forall r. Tag (foo :: Int -> String | r) -> Tag (foo :: String | r)
+    f = useUnion { foo: \a -> labelOf a }
+  in unsafeUnit
+
+-- 3. Recursive local polymorphic binding using Prim.Row.Union
+recursiveLocalPoly :: Unit
+recursiveLocalPoly =
+  let
+    go :: forall r. Boolean -> Tag (foo :: Int -> String | r) -> Tag (foo :: String | r)
+    go flag t = if flag then go false t else useUnion { foo: \a -> labelOf a } t
+  in unsafeUnit
+
+-- 4. Local polymorphic binding depending on an outer given fundep
+outerGivenLocalPoly :: forall a b. FunDepGiven a b => LabelOf b => a -> String
+outerGivenLocalPoly x =
+  let
+    g :: forall r. Tag (foo :: a | r) -> String
+    g _ = labelOf (fdGiven x)
+  in g unsafeTag
+EOF
+if "$MU_BIN" compile "$TMP/local-poly-improve/src/Main.purs" -o "$TMP/local-poly-improve/out" >/dev/null 2>&1; then
+  if python3 - "$TMP/local-poly-improve/out/Main/corefn.json" <<'PY'
+import json, sys
+doc = json.loads(open(sys.argv[1]).read())
+decls = {d["identifier"]: d for d in doc["decls"] if d.get("bindType") == "NonRec"}
+# unannotatedLocalPoly must not generalize leaked constraints from local `f`
+unann_expr = decls["unannotatedLocalPoly"]["expression"]
+assert unann_expr["type"] == "Let", f"expected Let (not Abs dict lambda) for unannotatedLocalPoly, got {unann_expr['type']}"
+PY
+  then
+    ok "local polymorphic signatures improve inner constraints (annotated, unannotated, outer givens)"
+  else
+    ko "local polymorphic signature constraint improvement produced unexpected corefn"
+  fi
+else
+  ko "local-poly-improve fixture failed to compile"
+fi
+
 echo "=== Summary: $pass passed, $fail failed ==="
 [[ "$fail" -eq 0 ]]
