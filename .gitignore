@@ -1,4 +1,6 @@
 .spago/
+.mu-cache/
+.purmeta/
 output/
 bin/
 .bootstrap/
@@ -7,5 +9,6 @@ build-test/
 examples/*/output/
 examples/hello/hello
 examples/adt/adt
+examples/classes/classes
 .psc-ide-port
 .DS_Store
