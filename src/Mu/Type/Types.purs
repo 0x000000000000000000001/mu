@@ -11,7 +11,11 @@ module Mu.Type.Types
   , substRigid
   , substRigidConstraint
   , mkAdtApp
+  , tyHasAny
+  , schemeHasAny
   , freeMetas
+  , occursMeta
+  , tyHasRawMetaMemo
   , hasFreeMeta
   , hasOuterFreeMeta
   , freeMetasConstraint
@@ -297,49 +301,47 @@ applySubstNonEmpty s ty =
               otherTail ->
                 TRow fields' otherTail
     TForall vs body ->
-      let
-        bodyMetas = rawMetas body
-      in
-        if Array.null bodyMetas then Nothing
-        else
-          let
-            metaRigids =
-              foldl
-                (\acc m -> case Map.lookup m s of
-                  Nothing -> acc
-                  Just t -> Set.union acc (freeRigidVars (go t))
-                )
-                Set.empty
-                bodyMetas
-            hasCapture = Array.any (\v -> Set.member v metaRigids) vs
-          in
-            if not hasCapture then
-              map (TForall vs) (goOpt body)
-            else
-              let
-                avoid0 = Set.union metaRigids (Set.union (freeRigidVars body) (Set.fromFoldable vs))
-                pickFresh base avoid = goN 1
-                  where
-                  goN n =
-                    let cand = base <> "$" <> show n
-                    in if Set.member cand avoid then goN (n + 1) else cand
-                renamed =
-                  foldl
-                    (\acc v ->
-                      if Set.member v metaRigids then
-                        let v' = pickFresh v acc.avoid
-                        in
-                          { avoid: Set.insert v' acc.avoid
-                          , vs: Array.snoc acc.vs v'
-                          , sub: Map.insert v (TRigid v') acc.sub
-                          }
-                      else
-                        acc { vs = Array.snoc acc.vs v }
-                    )
-                    { avoid: avoid0, vs: [], sub: Map.empty }
-                    vs
-              in
-                Just (TForall renamed.vs (go (substRigid renamed.sub body)))
+      if not (hasBoundMeta body) then Nothing
+      else
+        let
+          bodyMetas = rawMetas body
+          metaRigids =
+            foldl
+              (\acc m -> case Map.lookup m s of
+                Nothing -> acc
+                Just t -> Set.union acc (freeRigidVars (go t))
+              )
+              Set.empty
+              bodyMetas
+          hasCapture = Array.any (\v -> Set.member v metaRigids) vs
+        in
+          if not hasCapture then
+            map (TForall vs) (goOpt body)
+          else
+            let
+              avoid0 = Set.union metaRigids (Set.union (freeRigidVars body) (Set.fromFoldable vs))
+              pickFresh base avoid = goN 1
+                where
+                goN n =
+                  let cand = base <> "$" <> show n
+                  in if Set.member cand avoid then goN (n + 1) else cand
+              renamed =
+                foldl
+                  (\acc v ->
+                    if Set.member v metaRigids then
+                      let v' = pickFresh v acc.avoid
+                      in
+                        { avoid: Set.insert v' acc.avoid
+                        , vs: Array.snoc acc.vs v'
+                        , sub: Map.insert v (TRigid v') acc.sub
+                        }
+                    else
+                      acc { vs = Array.snoc acc.vs v }
+                  )
+                  { avoid: avoid0, vs: [], sub: Map.empty }
+                  vs
+            in
+              Just (TForall renamed.vs (go (substRigid renamed.sub body)))
     TConstrained cs body ->
       let
         mCs' = mapConstraintOpt cs
@@ -350,6 +352,24 @@ applySubstNonEmpty s ty =
           Just cs', Nothing -> Just (TConstrained cs' body)
           Nothing, Just body' -> Just (TConstrained cs body')
           Just cs', Just body' -> Just (TConstrained cs' body')
+
+  hasBoundMeta :: Ty -> Boolean
+  hasBoundMeta = case _ of
+    TMeta n -> Map.member n s
+    TArray t -> hasBoundMeta t
+    TAdt _ args -> Array.any hasBoundMeta args
+    TApp c args -> hasBoundMeta c || Array.any hasBoundMeta args
+    TFunc a b -> hasBoundMeta a || hasBoundMeta b
+    TRecord r -> hasBoundMeta r
+    TRow fs mTail ->
+      Array.any (\(Tuple _ t) -> hasBoundMeta t) fs
+        || case mTail of
+          Nothing -> false
+          Just tl -> hasBoundMeta tl
+    TForall _ b -> hasBoundMeta b
+    TConstrained cs b ->
+      Array.any (\c -> Array.any hasBoundMeta c.args) cs || hasBoundMeta b
+    _ -> false
 
   rawMetas :: Ty -> Array Int
   rawMetas t0 = finishBuf (goM emptyBuf t0)
@@ -391,8 +411,214 @@ derefMeta s =
 -- | whenever no rigid variable inside `ty` is bound in `m`.
 substRigid :: Map String Ty -> Ty -> Ty
 substRigid m ty =
-  if Map.size m == 0 then ty
-  else substRigidNonEmpty m ty
+  let sz = Map.size m
+  in
+    if sz == 0 then ty
+    else if sz == 1 then
+      case Array.head (Map.toUnfoldable m :: Array (Tuple String Ty)) of
+        Just (Tuple key value) -> substRigidOne key value ty
+        Nothing -> ty
+    else substRigidNonEmpty m ty
+
+substRigidOne :: String -> Ty -> Ty -> Ty
+substRigidOne k0 v0 ty =
+  case goOpt ty of
+    Nothing -> ty
+    Just ty' -> ty'
+  where
+  go t = case goOpt t of
+    Nothing -> t
+    Just t' -> t'
+
+  mapTyOpt xs = case xs of
+    [] -> Nothing
+    [ a ] -> case goOpt a of
+      Nothing -> Nothing
+      Just a' -> Just [ a' ]
+    [ a, b ] -> case goOpt a, goOpt b of
+      Nothing, Nothing -> Nothing
+      Just a', Nothing -> Just [ a', b ]
+      Nothing, Just b' -> Just [ a, b' ]
+      Just a', Just b' -> Just [ a', b' ]
+    _ ->
+      let
+        n = Array.length xs
+        scan i =
+          if i >= n then Nothing
+          else case Array.index xs i of
+            Nothing -> Nothing
+            Just x -> case goOpt x of
+              Nothing -> scan (i + 1)
+              Just x' ->
+                let
+                  copyPrefix j buf =
+                    if j >= i then buf
+                    else case Array.index xs j of
+                      Nothing -> buf
+                      Just y -> copyPrefix (j + 1) (pushBuf buf y)
+                  fillRest j buf =
+                    if j >= n then finishBuf buf
+                    else case Array.index xs j of
+                      Nothing -> finishBuf buf
+                      Just y -> fillRest (j + 1) (pushBuf buf (go y))
+                in
+                  Just (fillRest (i + 1) (pushBuf (copyPrefix 0 emptyBuf) x'))
+      in
+        scan 0
+
+  mapFieldOpt xs = case xs of
+    [] -> Nothing
+    [ Tuple k v ] -> case goOpt v of
+      Nothing -> Nothing
+      Just v' -> Just [ Tuple k v' ]
+    _ ->
+      let
+        n = Array.length xs
+        scan i =
+          if i >= n then Nothing
+          else case Array.index xs i of
+            Nothing -> Nothing
+            Just (Tuple k v) -> case goOpt v of
+              Nothing -> scan (i + 1)
+              Just v' ->
+                let
+                  copyPrefix j buf =
+                    if j >= i then buf
+                    else case Array.index xs j of
+                      Nothing -> buf
+                      Just y -> copyPrefix (j + 1) (pushBuf buf y)
+                  fillRest j buf =
+                    if j >= n then finishBuf buf
+                    else case Array.index xs j of
+                      Nothing -> finishBuf buf
+                      Just (Tuple k2 v2) -> fillRest (j + 1) (pushBuf buf (Tuple k2 (go v2)))
+                in
+                  Just (fillRest (i + 1) (pushBuf (copyPrefix 0 emptyBuf) (Tuple k v')))
+      in
+        scan 0
+
+  goOpt = case _ of
+    TRigid v -> if v == k0 then Just v0 else Nothing
+    TMeta _ -> Nothing
+    TInt -> Nothing
+    TNumber -> Nothing
+    TString -> Nothing
+    TBoolean -> Nothing
+    TChar -> Nothing
+    TUnit -> Nothing
+    TAny -> Nothing
+    TArray t -> map TArray (goOpt t)
+    TAdt fqn args -> map (mkAdtApp fqn) (mapTyOpt args)
+    TApp c args ->
+      let
+        mc' = goOpt c
+        mArgs' = mapTyOpt args
+      in
+        case mc', mArgs' of
+          Nothing, Nothing -> Nothing
+          _, _ ->
+            let
+              c' = case mc' of
+                Nothing -> c
+                Just x -> x
+              args' = case mArgs' of
+                Nothing -> args
+                Just x -> x
+            in
+              Just case c' of
+                TAdt fqn prefix -> mkAdtApp fqn (prefix <> args')
+                TApp inner prefix -> TApp inner (prefix <> args')
+                _ -> TApp c' args'
+    TFunc a b ->
+      case goOpt a, goOpt b of
+        Nothing, Nothing -> Nothing
+        Just a', Nothing -> Just (TFunc a' b)
+        Nothing, Just b' -> Just (TFunc a b')
+        Just a', Just b' -> Just (TFunc a' b')
+    TRecord r -> map TRecord (goOpt r)
+    TRow fields mTail ->
+      let
+        mFields' = mapFieldOpt fields
+        mTail' = case mTail of
+          Nothing -> Nothing
+          Just tl -> map Just (goOpt tl)
+        needsFlatten = case mTail' of
+          Just (Just (TRow _ _)) -> true
+          Just (Just _) -> Array.null fields
+          _ -> false
+      in
+        if not needsFlatten then
+          case mFields', mTail' of
+            Nothing, Nothing -> Nothing
+            Just fs', Nothing -> Just (TRow fs' mTail)
+            Nothing, Just tl' -> Just (TRow fields tl')
+            Just fs', Just tl' -> Just (TRow fs' tl')
+        else
+          let
+            fields' = case mFields' of
+              Nothing -> fields
+              Just fs' -> fs'
+            tailVal = case mTail' of
+              Just t -> t
+              Nothing -> mTail
+          in
+            Just case tailVal of
+              Just (TRow moreFields deepTail) ->
+                let combined = fields' <> moreFields
+                in case deepTail of
+                  Just dt | Array.null combined -> dt
+                  _ -> TRow combined deepTail
+              Just tl | Array.null fields' -> tl
+              otherTail -> TRow fields' otherTail
+    TForall vs body ->
+      if Array.elem k0 vs then Nothing
+      else
+        let rhsRigids = freeRigidVars v0
+        in
+          if not (Array.any (\v -> Set.member v rhsRigids) vs) then
+            map (TForall vs) (goOpt body)
+          else
+            Just (substRigidNonEmpty (Map.insert k0 v0 Map.empty) (TForall vs body))
+    TConstrained cs body ->
+      let
+        mBody' = goOpt body
+        csChanged = Array.any (\c -> case mapTyOpt c.args of
+          Nothing -> false
+          Just _ -> true) cs
+      in
+        if not csChanged then map (TConstrained cs) mBody'
+        else
+          let
+            cs' = map (\c -> case mapTyOpt c.args of
+              Nothing -> c
+              Just as' -> c { args = as' }) cs
+            body' = case mBody' of
+              Nothing -> body
+              Just x -> x
+          in
+            Just (TConstrained cs' body')
+
+tyHasAny :: Ty -> Boolean
+tyHasAny = case _ of
+  TAny -> true
+  TArray e -> tyHasAny e
+  TAdt _ args -> Array.any tyHasAny args
+  TApp c args -> tyHasAny c || Array.any tyHasAny args
+  TFunc a b -> tyHasAny a || tyHasAny b
+  TRecord r -> tyHasAny r
+  TRow fs mTl ->
+    Array.any (\(Tuple _ t) -> tyHasAny t) fs
+      || case mTl of
+        Nothing -> false
+        Just tl -> tyHasAny tl
+  TForall _ b -> tyHasAny b
+  TConstrained cs b ->
+    Array.any (\c -> Array.any tyHasAny c.args) cs || tyHasAny b
+  _ -> false
+
+schemeHasAny :: Scheme -> Boolean
+schemeHasAny sc =
+  tyHasAny sc.ty || Array.any (\c -> Array.any tyHasAny c.args) sc.constraints
 
 substRigidNonEmpty :: Map String Ty -> Ty -> Ty
 substRigidNonEmpty m ty =
@@ -619,15 +845,92 @@ substRigidConstraint m c =
   if Map.size m == 0 then c
   else c { args = map (substRigidNonEmpty m) c.args }
 
--- | Collect free unification variables in deterministic left-to-right order.
+-- | Memoized pure check for whether an immutable `Ty` tree contains any `TMeta` constructor.
+-- | Independent of `Subst`: if `false`, `occursMeta s n ty` is guaranteed `false` under every `Subst`.
+tyHasRawMetaMemo :: PtrMemo -> Ty -> Boolean
+tyHasRawMetaMemo memo = go
+  where
+  go = case _ of
+    TMeta _ -> true
+    TRigid _ -> false
+    TInt -> false
+    TNumber -> false
+    TString -> false
+    TBoolean -> false
+    TChar -> false
+    TUnit -> false
+    TAny -> false
+    TAdt _ [] -> false
+    t -> ptrMemoApply memo goCompound t
+
+  goCompound = case _ of
+    TArray e -> go e
+    TAdt _ args -> Array.any go args
+    TApp c args -> go c || Array.any go args
+    TFunc a b -> go a || go b
+    TRecord r -> go r
+    TRow fields mTail ->
+      Array.any (\(Tuple _ v) -> go v) fields
+        || case mTail of
+          Nothing -> false
+          Just tl -> go tl
+    TForall _ body -> go body
+    TConstrained cs body ->
+      Array.any (\c -> Array.any go c.args) cs || go body
+    _ -> false
+
+-- | Zero-allocation occurs check: returns true iff `target` occurs free in `ty` under `s`.
+occursMeta :: Subst -> Int -> Ty -> Boolean
+occursMeta s target = go
+  where
+  hasSub = Map.size s > 0
+  go = case _ of
+    TMeta n ->
+      if n == target then true
+      else if hasSub then
+        case Map.lookup n s of
+          Nothing -> false
+          Just t -> go t
+      else false
+    TRigid _ -> false
+    TInt -> false
+    TNumber -> false
+    TString -> false
+    TBoolean -> false
+    TChar -> false
+    TUnit -> false
+    TAny -> false
+    TArray e -> go e
+    TAdt _ args -> Array.any go args
+    TApp c args -> go c || Array.any go args
+    TFunc a b -> go a || go b
+    TRecord r -> go r
+    TRow fields mTail ->
+      Array.any (\(Tuple _ v) -> go v) fields
+        || case mTail of
+          Nothing -> false
+          Just tl -> go tl
+    TForall _ body -> go body
+    TConstrained cs body ->
+      Array.any (\c -> Array.any go c.args) cs || go body
+
+-- | Collect free unification variables in deterministic left-to-right order
+-- | without deep-copying `ty` through `applySubst`.
 freeMetas :: Subst -> Ty -> Array Int
 freeMetas s ty =
-  (collect (applySubst s ty) { seen: Set.empty, acc: [] }).acc
+  finishBuf (collect ty { seen: Set.empty, acc: emptyBuf }).acc
   where
+  hasSub = Map.size s > 0
   collect t st = case t of
     TMeta n ->
-      if Set.member n st.seen then st
-      else { seen: Set.insert n st.seen, acc: Array.snoc st.acc n }
+      if hasSub then
+        case Map.lookup n s of
+          Just t' -> collect t' st
+          Nothing ->
+            if Set.member n st.seen then st
+            else { seen: Set.insert n st.seen, acc: pushBuf st.acc n }
+      else if Set.member n st.seen then st
+      else { seen: Set.insert n st.seen, acc: pushBuf st.acc n }
     TRigid _ -> st
     TInt -> st
     TNumber -> st

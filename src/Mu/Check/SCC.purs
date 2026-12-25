@@ -28,9 +28,13 @@ data SCC
   = Acyclic String
   | Cyclic (Array String)
 
+data StrStack
+  = SSNil
+  | SSCons String StrStack
+
 type TarjanState =
   { index :: Int
-  , stack :: Array String
+  , stack :: StrStack
   , onStack :: Set String
   , indices :: Map String Int
   , lowlinks :: Map String Int
@@ -53,7 +57,7 @@ computeSCCs nodes =
     initState :: TarjanState
     initState =
       { index: 0
-      , stack: []
+      , stack: SSNil
       , onStack: Set.empty
       , indices: Map.empty
       , lowlinks: Map.empty
@@ -76,7 +80,7 @@ strongConnect depMap nodeSet v st0 =
     idx = st0.index
     st1 = st0
       { index = idx + 1
-      , stack = Array.cons v st0.stack
+      , stack = SSCons v st0.stack
       , onStack = Set.insert v st0.onStack
       , indices = Map.insert v idx st0.indices
       , lowlinks = Map.insert v idx st0.lowlinks
@@ -129,10 +133,10 @@ strongConnect depMap nodeSet v st0 =
     else
       st2
 
-popUntil :: String -> Array String -> Array String -> Tuple (Array String) (Array String)
-popUntil target stack acc = case Array.uncons stack of
-  Nothing -> Tuple acc []
-  Just { head: w, tail: rest } ->
+popUntil :: String -> StrStack -> Array String -> Tuple (Array String) StrStack
+popUntil target stack acc = case stack of
+  SSNil -> Tuple acc SSNil
+  SSCons w rest ->
     let acc' = Array.snoc acc w
     in if w == target then Tuple acc' rest else popUntil target rest acc'
 
@@ -146,142 +150,142 @@ freeVarsExpr :: Set String -> SurfaceExpr -> Set String
 freeVarsExpr = freeVarsExprIn Nothing
 
 -- | Collect free value variable references in an expression belonging to `mSelfMod` (or unqualified).
+-- | Threads `acc` directly to avoid bottom-up `Set.union` allocations at every AST node.
 freeVarsExprIn :: Maybe ModuleName -> Set String -> SurfaceExpr -> Set String
-freeVarsExprIn mSelfMod bound = go bound
+freeVarsExprIn mSelfMod bound = go bound Set.empty
   where
-  go b = case _ of
-    ExprInt _ _ -> Set.empty
-    ExprNumber _ _ -> Set.empty
-    ExprString _ _ -> Set.empty
-    ExprChar _ _ -> Set.empty
-    ExprBool _ _ -> Set.empty
-    ExprWildcard _ -> Set.empty
-    ExprNegate _ e -> Set.insert "negate" (go b e)
-    ExprCtor _ _ _ -> Set.empty
+  addFree name acc = if Set.member name acc then acc else Set.insert name acc
+
+  go b acc = case _ of
+    ExprInt _ _ -> acc
+    ExprNumber _ _ -> acc
+    ExprString _ _ -> acc
+    ExprChar _ _ -> acc
+    ExprBool _ _ -> acc
+    ExprWildcard _ -> acc
+    ExprNegate _ e -> go b (addFree "negate" acc) e
+    ExprCtor _ _ _ -> acc
     ExprVar _ mMod name ->
       case mMod of
         Nothing ->
-          if Set.member name b then Set.empty else Set.singleton name
+          if Set.member name b then acc else addFree name acc
         Just mn ->
-          if mSelfMod == Just mn && not (Set.member name b) then Set.singleton name
-          else Set.empty
+          if mSelfMod == Just mn && not (Set.member name b) then addFree name acc
+          else acc
     ExprArray _ xs ->
-      foldl (\acc x -> Set.union acc (go b x)) Set.empty xs
+      foldl (\a x -> go b a x) acc xs
     ExprRecord _ fs ->
-      foldl (\acc (Tuple _ e) -> Set.union acc (go b e)) Set.empty fs
+      foldl (\a (Tuple _ e) -> go b a e) acc fs
     ExprRecordUpdate _ base fs ->
-      foldl (\acc (Tuple _ e) -> Set.union acc (go b e)) (go b base) fs
-    ExprAccess _ e _ -> go b e
-    ExprApp _ f x -> Set.union (go b f) (go b x)
+      foldl (\a (Tuple _ e) -> go b a e) (go b acc base) fs
+    ExprAccess _ e _ -> go b acc e
+    ExprApp _ f x -> go b (go b acc f) x
     ExprOpChain _ first segs ->
       foldl
-        (\acc s ->
-          let
-            acc1 = Set.union acc (go b s.rhs)
-          in
-            case s.backtickExpr of
-              Just be -> Set.union acc1 (go b be)
-              Nothing -> acc1
+        (\a s ->
+          let a1 = go b a s.rhs
+          in case s.backtickExpr of
+            Just be -> go b a1 be
+            Nothing -> a1
         )
-        (go b first)
+        (go b acc first)
         segs
     ExprLam _ params body ->
-      let b' = foldl (\acc p -> Set.union acc (binderVars p)) b params
-      in go b' body
+      let b' = foldl (\s p -> addBinderVars p s) b params
+      in go b' acc body
     ExprLet _ binds body ->
       let
-        b' = foldl (\acc lb -> Set.union acc (letBindingBoundVars lb)) b binds
-        fromBinds = foldl (\acc lb -> Set.union acc (freeVarsLetBinding mSelfMod b' lb)) Set.empty binds
+        b' = foldl (\s lb -> addLetBindingBoundVars lb s) b binds
+        acc1 = foldl (\a lb -> goLetBinding b' a lb) acc binds
       in
-        Set.union fromBinds (go b' body)
+        go b' acc1 body
     ExprDo _ _ stmts ->
       (foldl
         (\st s -> case s of
-          DoExpr _ e -> st { free = Set.union st.free (go st.b e) }
+          DoExpr _ e -> st { free = go st.b st.free e }
           DoBind _ pat e ->
-            { free: Set.union st.free (go st.b e)
-            , b: Set.union st.b (binderVars pat)
+            { free: go st.b st.free e
+            , b: addBinderVars pat st.b
             }
           DoLet _ bs ->
             let
-              b' = foldl (\acc lb -> Set.union acc (letBindingBoundVars lb)) st.b bs
-              f' = foldl (\acc lb -> Set.union acc (freeVarsLetBinding mSelfMod b' lb)) st.free bs
+              b' = foldl (\a lb -> addLetBindingBoundVars lb a) st.b bs
+              f' = foldl (\a lb -> goLetBinding b' a lb) st.free bs
             in
               { free: f', b: b' }
         )
-        { free: Set.empty, b }
+        { free: acc, b }
         stmts
       ).free
     ExprAdo _ _ stmts body ->
       let
         st =
           foldl
-            (\acc s -> case s of
-              DoExpr _ e -> acc { free = Set.union acc.free (go acc.b e) }
+            (\a s -> case s of
+              DoExpr _ e -> a { free = go a.b a.free e }
               DoBind _ pat e ->
-                { free: Set.union acc.free (go acc.b e)
-                , b: Set.union acc.b (binderVars pat)
+                { free: go a.b a.free e
+                , b: addBinderVars pat a.b
                 }
               DoLet _ bs ->
                 let
-                  b' = foldl (\a lb -> Set.union a (letBindingBoundVars lb)) acc.b bs
-                  f' = foldl (\a lb -> Set.union a (freeVarsLetBinding mSelfMod b' lb)) acc.free bs
+                  b' = foldl (\bsAcc lb -> addLetBindingBoundVars lb bsAcc) a.b bs
+                  f' = foldl (\fAcc lb -> goLetBinding b' fAcc lb) a.free bs
                 in
                   { free: f', b: b' }
             )
-            { free: Set.empty, b }
+            { free: acc, b }
             stmts
       in
-        Set.union st.free (go st.b body)
+        go st.b st.free body
     ExprIf _ c t f ->
-      Set.union (go b c) (Set.union (go b t) (go b f))
-    ExprTyped _ e _ -> go b e
-    ExprTypeApp _ e _ -> go b e
+      go b (go b (go b acc c) t) f
+    ExprTyped _ e _ -> go b acc e
+    ExprTypeApp _ e _ -> go b acc e
     ExprCase _ scs branches ->
       let
-        fromScs = foldl (\acc s -> Set.union acc (go b s)) Set.empty scs
-        fromBranches =
-          foldl
-            (\acc br ->
-              let
-                b' = foldl (\s p -> Set.union s (binderVars p)) b br.binders
-                fromGuards = foldl (\s (Tuple g e) -> Set.union s (Set.union (go b' g) (go b' e))) Set.empty br.guards
-                fromBody = case br.body of
-                  Nothing -> Set.empty
-                  Just e -> go b' e
-              in
-                Set.union acc (Set.union fromGuards fromBody)
-            )
-            Set.empty
-            branches
+        acc1 = foldl (\a s -> go b a s) acc scs
       in
-        Set.union fromScs fromBranches
+        foldl
+          (\a br ->
+            let
+              b' = foldl (\s p -> addBinderVars p s) b br.binders
+              a1 = foldl (\ga (Tuple g e) -> go b' (go b' ga g) e) a br.guards
+            in
+              case br.body of
+                Nothing -> a1
+                Just e -> go b' a1 e
+          )
+          acc1
+          branches
 
-letBindingBoundVars :: LetBinding -> Set String
-letBindingBoundVars = case _ of
-  LetVal lb -> Set.singleton lb.name
-  LetPat _ pat _ -> binderVars pat
+  goLetBinding b acc = case _ of
+    LetVal lb ->
+      let b' = foldl (\s p -> addBinderVars p s) b lb.params
+      in go b' acc lb.value
+    LetPat _ _ val ->
+      go b acc val
 
-freeVarsLetBinding :: Maybe ModuleName -> Set String -> LetBinding -> Set String
-freeVarsLetBinding mSelfMod bound = case _ of
-  LetVal lb ->
-    let b' = foldl (\acc p -> Set.union acc (binderVars p)) bound lb.params
-    in freeVarsExprIn mSelfMod b' lb.value
-  LetPat _ _ val ->
-    freeVarsExprIn mSelfMod bound val
+addLetBindingBoundVars :: LetBinding -> Set String -> Set String
+addLetBindingBoundVars lb acc = case lb of
+  LetVal v -> if Set.member v.name acc then acc else Set.insert v.name acc
+  LetPat _ pat _ -> addBinderVars pat acc
 
-binderVars :: SurfaceBinder -> Set String
-binderVars = case _ of
-  PatWildcard _ -> Set.empty
-  PatVar _ name -> Set.singleton name
-  PatInt _ _ -> Set.empty
-  PatNumber _ _ -> Set.empty
-  PatString _ _ -> Set.empty
-  PatChar _ _ -> Set.empty
-  PatBool _ _ -> Set.empty
-  PatCtor _ _ _ args -> foldl (\acc a -> Set.union acc (binderVars a)) Set.empty args
-  PatNamed _ name inner -> Set.insert name (binderVars inner)
-  PatArray _ elems -> foldl (\acc a -> Set.union acc (binderVars a)) Set.empty elems
-  PatRecord _ fields -> foldl (\acc (Tuple _ a) -> Set.union acc (binderVars a)) Set.empty fields
-  PatOpChain _ first segs -> foldl (\acc s -> Set.union acc (binderVars s.rhs)) (binderVars first) segs
-  PatTyped _ inner _ -> binderVars inner
+addBinderVars :: SurfaceBinder -> Set String -> Set String
+addBinderVars pat acc = case pat of
+  PatWildcard _ -> acc
+  PatVar _ name -> if Set.member name acc then acc else Set.insert name acc
+  PatInt _ _ -> acc
+  PatNumber _ _ -> acc
+  PatString _ _ -> acc
+  PatChar _ _ -> acc
+  PatBool _ _ -> acc
+  PatCtor _ _ _ args -> foldl (\a p -> addBinderVars p a) acc args
+  PatNamed _ name inner ->
+    let a1 = if Set.member name acc then acc else Set.insert name acc
+    in addBinderVars inner a1
+  PatArray _ elems -> foldl (\a p -> addBinderVars p a) acc elems
+  PatRecord _ fields -> foldl (\a (Tuple _ p) -> addBinderVars p a) acc fields
+  PatOpChain _ first segs ->
+    foldl (\a s -> addBinderVars s.rhs a) (addBinderVars first acc) segs
+  PatTyped _ inner _ -> addBinderVars inner acc

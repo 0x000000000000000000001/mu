@@ -65,31 +65,13 @@ type LexPos =
   , col :: Int
   }
 
-type TokenAcc =
-  { buf :: ChunkBuf Token
-  , last :: Maybe Token
-  }
-
-pushTok :: TokenAcc -> Token -> TokenAcc
-pushTok acc tok =
-  { buf: pushBuf acc.buf tok
-  , last: Just tok
-  }
-
-finishAcc :: TokenAcc -> Array Token
-finishAcc acc = finishBuf acc.buf
-
 cpAt :: Int -> Array Int -> Int
 cpAt idx cps = case Array.index cps idx of
   Just c -> c
   Nothing -> 0 - 1
 
 sliceArrRange :: Array Int -> Int -> Int -> Array Int
-sliceArrRange cps s e = go s []
-  where
-  go i acc =
-    if i >= e then acc
-    else go (i + 1) (Array.snoc acc (cpAt i cps))
+sliceArrRange cps s e = Array.slice s e cps
 
 tokenize :: String -> String -> Either String (Array Token)
 tokenize = tokenizeWith purePerfOps
@@ -101,111 +83,208 @@ tokenizeWith perf file src =
 
 tokenizeLoop :: MuPerfOps -> String -> (Int -> Int -> String) -> Array Int -> Either String (Array Token)
 tokenizeLoop perf file sliceFn cps =
-  go { idx: 0, line: 1, col: 1 } { buf: emptyBuf, last: Nothing }
+  go 0 1 1 emptyBuf Nothing
   where
-  peek st = cpAt st.idx cps
-  peekAt st offset = cpAt (st.idx + offset) cps
-  mkSpan s1 s2 =
+  mkSpan l1 c1 l2 c2 =
     { name: file
-    , start: { line: s1.line, column: s1.col }
-    , end: { line: s2.line, column: s2.col }
+    , start: { line: l1, column: c1 }
+    , end: { line: l2, column: c2 }
     }
-  locErr st msg =
-    file <> ":" <> show st.line <> ":" <> show st.col <> ": lex error: " <> msg
+  locErr line col msg =
+    file <> ":" <> show line <> ":" <> show col <> ": lex error: " <> msg
 
-  go st acc =
-    let c = peek st
+  scanSpaces idx =
+    let c = cpAt idx cps
+    in if c == 32 || c == 9 || c == 13 then scanSpaces (idx + 1) else idx
+
+  scanLineEnd idx =
+    let c = cpAt idx cps
+    in if c < 0 || c == 10 then idx else scanLineEnd (idx + 1)
+
+  scanIdentEnd idx =
+    if isIdentChar perf (cpAt idx cps) then scanIdentEnd (idx + 1) else idx
+
+  scanOpEnd idx =
+    if isOpChar perf (cpAt idx cps) then scanOpEnd (idx + 1) else idx
+
+  -- Fast path for plain strings without escapes or newlines: scans raw indices.
+  scanPlainString idx =
+    let c = cpAt idx cps
+    in if c == 34 || c == 92 || c == 10 || c < 0 then idx else scanPlainString (idx + 1)
+
+  -- Fast path for plain decimal integer literals without `_`, `.`, `e`/`E`, or `0x`.
+  scanPlainDigits idx =
+    let c = cpAt idx cps
+    in if c >= 48 && c <= 57 then scanPlainDigits (idx + 1) else idx
+
+  -- IMPORTANT: keep `go` strictly self-tail-recursive (no mutual recursion via a helper
+  -- like `emit1 -> go`) so AOT backends (purust/gopurs) lower `go` to an O(1)-stack loop.
+  go :: Int -> Int -> Int -> ChunkBuf Token -> Maybe Token -> Either String (Array Token)
+  go idx line col buf last =
+    let c = cpAt idx cps
     in
       if c < 0 then
-        Right (finishAcc (pushTok acc (Token TokEOF (mkSpan st st))))
+        Right (finishBuf (pushBuf buf (Token TokEOF (mkSpan line col line col))))
       else if c == 32 || c == 9 || c == 13 then
-        go (advance st) acc
+        let endIdx = scanSpaces (idx + 1)
+        in go endIdx line (col + (endIdx - idx)) buf last
       else if c == 10 then
-        go (advanceNewline st) acc
-      else if c == 45 && peekAt st 1 == 45 then
-        go (skipLineComment cps st) acc
-      else if c == 123 && peekAt st 1 == 45 then
-        case skipBlockComment file cps (advance (advance st)) 1 of
+        go (idx + 1) (line + 1) 1 buf last
+      else if c == 45 && cpAt (idx + 1) cps == 45 then
+        let endIdx = scanLineEnd (idx + 2)
+        in go endIdx line (col + (endIdx - idx)) buf last
+      else if c == 123 && cpAt (idx + 1) cps == 45 then
+        case skipBlockComment file cps { idx: idx + 2, line, col: col + 2 } 1 of
           Left err -> Left err
-          Right st1 -> go st1 acc
-      else if c == 0x2200 then
-        let st1 = advance st
-        in go st1 (pushTok acc (Token TokForall (mkSpan st st1)))
-      else if c == 46 && isAdjacentUpper acc st && isOpChar perf (peekAt st 1) then
-        let st1 = advance st
-        in go st1 (pushTok acc (Token TokDot (mkSpan st st1)))
-      else if c == 40 then
-        let st1 = advance st
-        in go st1 (pushTok acc (Token TokLParen (mkSpan st st1)))
-      else if c == 41 then
-        let st1 = advance st
-        in go st1 (pushTok acc (Token TokRParen (mkSpan st st1)))
-      else if c == 91 then
-        let st1 = advance st
-        in go st1 (pushTok acc (Token TokLBracket (mkSpan st st1)))
-      else if c == 93 then
-        let st1 = advance st
-        in go st1 (pushTok acc (Token TokRBracket (mkSpan st st1)))
-      else if c == 123 then
-        let st1 = advance st
-        in go st1 (pushTok acc (Token TokLBrace (mkSpan st st1)))
-      else if c == 125 then
-        let st1 = advance st
-        in go st1 (pushTok acc (Token TokRBrace (mkSpan st st1)))
-      else if c == 44 then
-        let st1 = advance st
-        in go st1 (pushTok acc (Token TokComma (mkSpan st st1)))
-      else if c == 96 then
-        let st1 = advance st
-        in go st1 (pushTok acc (Token TokBacktick (mkSpan st st1)))
-      else if c == 34 && peekAt st 1 == 34 && peekAt st 2 == 34 then
-        let stStart = advance (advance (advance st))
-        in case lexTripleString file sliceFn cps stStart stStart.idx of
-          Left err -> Left err
-          Right { value, next } ->
-            go next (pushTok acc (Token (TokString value) (mkSpan st next)))
-      else if c == 34 then
-        let stStart = advance st
-        in case lexString perf file sliceFn cps stStart stStart.idx [] of
-          Left err -> Left err
-          Right { value, next } ->
-            go next (pushTok acc (Token (TokString value) (mkSpan st next)))
-      else if c == 39 then
-        case lexChar perf file sliceFn cps (advance st) of
-          Left err -> Left err
-          Right { value, next } ->
-            go next (pushTok acc (Token (TokChar value) (mkSpan st next)))
-      else if c == 45 && isDigit (peekAt st 1) && prevAllowsUnaryMinus acc then
-        case lexNumberOrInt perf file cps true (advance st) of
-          Left err -> Left err
-          Right { kind, next } ->
-            go next (pushTok acc (Token kind (mkSpan st next)))
-      else if isDigit c then
-        case lexNumberOrInt perf file cps false st of
-          Left err -> Left err
-          Right { kind, next } ->
-            go next (pushTok acc (Token kind (mkSpan st next)))
-      else if isLower perf c || c == 95 then
+          Right st1 -> go st1.idx st1.line st1.col buf last
+      else if (c >= 97 && c <= 122) || c == 95 then
         let
-          res = lexIdent perf sliceFn cps st
-          kind = keywordOrLower res.text
+          endIdx = scanIdentEnd (idx + 1)
+          col2 = col + (endIdx - idx)
+          kind = keywordOrLower (sliceFn idx endIdx)
+          tok = Token kind (mkSpan line col line col2)
         in
-          go res.next (pushTok acc (Token kind (mkSpan st res.next)))
-      else if isUpper perf c then
-        let res = lexIdent perf sliceFn cps st
-        in go res.next (pushTok acc (Token (TokUpper res.text) (mkSpan st res.next)))
+          go endIdx line col2 (pushBuf buf tok) (Just tok)
+      else if c >= 65 && c <= 90 then
+        let
+          endIdx = scanIdentEnd (idx + 1)
+          col2 = col + (endIdx - idx)
+          tok = Token (TokUpper (sliceFn idx endIdx)) (mkSpan line col line col2)
+        in
+          go endIdx line col2 (pushBuf buf tok) (Just tok)
+      else if c == 40 || c == 41 || c == 91 || c == 93 || c == 123 || c == 125 || c == 44 || c == 96 || c == 0x2200 then
+        let
+          col1 = col + 1
+          kind = singleCharKind c
+          tok = Token kind (mkSpan line col line col1)
+        in
+          go (idx + 1) line col1 (pushBuf buf tok) (Just tok)
+      else if c == 46 && isAdjacentUpperPos last line col && isOpChar perf (cpAt (idx + 1) cps) then
+        let
+          col1 = col + 1
+          tok = Token TokDot (mkSpan line col line col1)
+        in
+          go (idx + 1) line col1 (pushBuf buf tok) (Just tok)
+      else if c == 34 then
+        if cpAt (idx + 1) cps == 34 && cpAt (idx + 2) cps == 34 then
+          let stStart = { idx: idx + 3, line, col: col + 3 }
+          in case lexTripleString file sliceFn cps stStart stStart.idx of
+            Left err -> Left err
+            Right { value, next } ->
+              let tok = Token (TokString value) (mkSpan line col next.line next.col)
+              in go next.idx next.line next.col (pushBuf buf tok) (Just tok)
+        else
+          let
+            startIdx = idx + 1
+            endIdx = scanPlainString startIdx
+            stopCh = cpAt endIdx cps
+          in
+            if stopCh == 34 then
+              let
+                nextIdx = endIdx + 1
+                col2 = col + (nextIdx - idx)
+                tok = Token (TokString (sliceFn startIdx endIdx)) (mkSpan line col line col2)
+              in
+                go nextIdx line col2 (pushBuf buf tok) (Just tok)
+            else
+              let stStart = { idx: startIdx, line, col: col + 1 }
+              in case lexString perf file sliceFn cps stStart startIdx [] of
+                Left err -> Left err
+                Right { value, next } ->
+                  let tok = Token (TokString value) (mkSpan line col next.line next.col)
+                  in go next.idx next.line next.col (pushBuf buf tok) (Just tok)
+      else if c == 39 then
+        case lexChar perf file sliceFn cps { idx: idx + 1, line, col: col + 1 } of
+          Left err -> Left err
+          Right { value, next } ->
+            let tok = Token (TokChar value) (mkSpan line col next.line next.col)
+            in go next.idx next.line next.col (pushBuf buf tok) (Just tok)
+      else if c == 45 && isDigit (cpAt (idx + 1) cps) && prevAllowsUnaryMinusTok last then
+        let
+          dStart = idx + 1
+          dEnd = scanPlainDigits (dStart + 1)
+          after = cpAt dEnd cps
+        in
+          if not (c == 45 && cpAt dStart cps == 48 && (after == 120 || after == 88))
+            && after /= 46 && after /= 101 && after /= 69 && after /= 95 then
+            let
+              text = sliceFn idx dEnd
+              kind = case Int.fromString text of
+                Nothing -> TokBigInt text
+                Just n -> TokInt n
+              col2 = col + (dEnd - idx)
+              tok = Token kind (mkSpan line col line col2)
+            in
+              go dEnd line col2 (pushBuf buf tok) (Just tok)
+          else
+            case lexNumberOrInt perf file cps true { idx: dStart, line, col: col + 1 } of
+              Left err -> Left err
+              Right { kind, next } ->
+                let tok = Token kind (mkSpan line col next.line next.col)
+                in go next.idx next.line next.col (pushBuf buf tok) (Just tok)
+      else if isDigit c then
+        let
+          dEnd = scanPlainDigits (idx + 1)
+          after = cpAt dEnd cps
+        in
+          if not (c == 48 && (after == 120 || after == 88))
+            && after /= 46 && after /= 101 && after /= 69 && after /= 95 then
+            let
+              text = sliceFn idx dEnd
+              kind = case Int.fromString text of
+                Nothing -> TokBigInt text
+                Just n -> TokInt n
+              col2 = col + (dEnd - idx)
+              tok = Token kind (mkSpan line col line col2)
+            in
+              go dEnd line col2 (pushBuf buf tok) (Just tok)
+          else
+            case lexNumberOrInt perf file cps false { idx, line, col } of
+              Left err -> Left err
+              Right { kind, next } ->
+                let tok = Token kind (mkSpan line col next.line next.col)
+                in go next.idx next.line next.col (pushBuf buf tok) (Just tok)
       else if isOpChar perf c then
         let
-          res = lexOp perf sliceFn cps st
-          kind = reservedOrOp res.text
+          endIdx = scanOpEnd (idx + 1)
+          col2 = col + (endIdx - idx)
+          kind = reservedOrOp (sliceFn idx endIdx)
+          tok = Token kind (mkSpan line col line col2)
         in
-          go res.next (pushTok acc (Token kind (mkSpan st res.next)))
+          go endIdx line col2 (pushBuf buf tok) (Just tok)
+      else if c >= 128 && isLower perf c then
+        let
+          endIdx = scanIdentEnd (idx + 1)
+          col2 = col + (endIdx - idx)
+          kind = keywordOrLower (sliceFn idx endIdx)
+          tok = Token kind (mkSpan line col line col2)
+        in
+          go endIdx line col2 (pushBuf buf tok) (Just tok)
+      else if c >= 128 && isUpper perf c then
+        let
+          endIdx = scanIdentEnd (idx + 1)
+          col2 = col + (endIdx - idx)
+          tok = Token (TokUpper (sliceFn idx endIdx)) (mkSpan line col line col2)
+        in
+          go endIdx line col2 (pushBuf buf tok) (Just tok)
       else
-        Left (locErr st ("unexpected character: " <> perf.codePointsToString [ c ]))
+        Left (locErr line col ("unexpected character: " <> perf.codePointsToString [ c ]))
+
+singleCharKind :: Int -> TokenKind
+singleCharKind = case _ of
+  40 -> TokLParen
+  41 -> TokRParen
+  91 -> TokLBracket
+  93 -> TokRBracket
+  123 -> TokLBrace
+  125 -> TokRBrace
+  44 -> TokComma
+  96 -> TokBacktick
+  _ -> TokForall
 
 -- | Only treat `-42` as a negative literal when the preceding token cannot end an expression.
-prevAllowsUnaryMinus :: TokenAcc -> Boolean
-prevAllowsUnaryMinus acc = case acc.last of
+prevAllowsUnaryMinusTok :: Maybe Token -> Boolean
+prevAllowsUnaryMinusTok = case _ of
   Nothing -> true
   Just (Token kind _) -> case kind of
     TokLower _ -> false
@@ -227,13 +306,6 @@ advance st = { idx: st.idx + 1, line: st.line, col: st.col + 1 }
 
 advanceNewline :: LexPos -> LexPos
 advanceNewline st = { idx: st.idx + 1, line: st.line + 1, col: 1 }
-
-skipLineComment :: Array Int -> LexPos -> LexPos
-skipLineComment cps st =
-  let c = cpAt st.idx cps
-  in
-    if c < 0 || c == 10 then st
-    else skipLineComment cps (advance st)
 
 skipBlockComment :: String -> Array Int -> LexPos -> Int -> Either String LexPos
 skipBlockComment file cps st depth =
@@ -262,9 +334,9 @@ lexTripleString file sliceFn cps st startIdx =
           else 0
         endIdx = st.idx + extra
         nextSt =
-          if extra == 2 then advance (advance (advance (advance (advance st))))
-          else if extra == 1 then advance (advance (advance (advance st)))
-          else advance (advance (advance st))
+          if extra == 2 then { idx: st.idx + 5, line: st.line, col: st.col + 5 }
+          else if extra == 1 then { idx: st.idx + 4, line: st.line, col: st.col + 4 }
+          else { idx: st.idx + 3, line: st.line, col: st.col + 3 }
       in
         Right
           { value: sliceFn startIdx endIdx
@@ -436,20 +508,6 @@ lexNumberOrInt perf file cps isNeg st0 =
       else if c == 95 then scanHex (advance st) chars
       else { text: perf.codePointsToString chars, next: st }
 
-lexIdent :: MuPerfOps -> (Int -> Int -> String) -> Array Int -> LexPos -> { text :: String, next :: LexPos }
-lexIdent perf sliceFn cps st0 = loop st0
-  where
-  loop st =
-    if isIdentChar perf (cpAt st.idx cps) then loop (advance st)
-    else { text: sliceFn st0.idx st.idx, next: st }
-
-lexOp :: MuPerfOps -> (Int -> Int -> String) -> Array Int -> LexPos -> { text :: String, next :: LexPos }
-lexOp perf sliceFn cps st0 = loop st0
-  where
-  loop st =
-    if isOpChar perf (cpAt st.idx cps) then loop (advance st)
-    else { text: sliceFn st0.idx st.idx, next: st }
-
 keywordOrLower :: String -> TokenKind
 keywordOrLower = case _ of
   "module" -> TokModule
@@ -501,9 +559,9 @@ reservedOrOp = case _ of
   ".." -> TokDotDot
   op -> TokOp op
 
-isAdjacentUpper :: TokenAcc -> LexPos -> Boolean
-isAdjacentUpper acc st = case acc.last of
-  Just (Token (TokUpper _) sp) -> sp.end.line == st.line && sp.end.column == st.col
+isAdjacentUpperPos :: Maybe Token -> Int -> Int -> Boolean
+isAdjacentUpperPos last line col = case last of
+  Just (Token (TokUpper _) sp) -> sp.end.line == line && sp.end.column == col
   _ -> false
 
 isOpChar :: MuPerfOps -> Int -> Boolean
@@ -533,7 +591,11 @@ isLower perf n =
   else perf.isUnicodeLower n
 
 isIdentChar :: MuPerfOps -> Int -> Boolean
-isIdentChar perf c = isLower perf c || isUpper perf c || isDigit c || c == 95 || c == 39
+isIdentChar perf c =
+  if c < 128 then
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 39
+  else
+    perf.isUnicodeLower c || perf.isUnicodeUpper c
 
 lexErr :: String -> LexPos -> String -> String
 lexErr file st msg =

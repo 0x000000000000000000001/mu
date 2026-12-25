@@ -3,9 +3,9 @@ use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::UnsafeCell;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -125,9 +125,57 @@ struct MuWorkerPool {
 
 std::thread_local! {
     static IN_MU_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static IN_SUB_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 static MU_POOL: std::sync::OnceLock<MuWorkerPool> = std::sync::OnceLock::new();
+static SUB_POOL: std::sync::OnceLock<SubWorkerPool> = std::sync::OnceLock::new();
+static ACTIVE_DAG_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+type SubTask = Box<dyn FnOnce() + Send + 'static>;
+
+struct SubWorkerPool {
+    num_workers: usize,
+    queue: Arc<(Mutex<VecDeque<SubTask>>, Condvar)>,
+}
+
+impl SubWorkerPool {
+    fn global() -> &'static Self {
+        SUB_POOL.get_or_init(|| {
+            let num_workers = perf_core_count().saturating_sub(1).max(1);
+            let queue: Arc<(Mutex<VecDeque<SubTask>>, Condvar)> =
+                Arc::new((Mutex::new(VecDeque::with_capacity(64)), Condvar::new()));
+            for wid in 0..num_workers {
+                let q = queue.clone();
+                std::thread::Builder::new()
+                    .name(format!("mu-sub-{wid}"))
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn(move || {
+                        IN_SUB_POOL.with(|c| c.set(true));
+                        loop {
+                            let task = {
+                                let (lock, cvar) = &*q;
+                                let mut g = lock.lock().unwrap();
+                                while g.is_empty() {
+                                    g = cvar.wait(g).unwrap();
+                                }
+                                g.pop_front().unwrap()
+                            };
+                            task();
+                        }
+                    })
+                    .expect("spawn mu sub worker");
+            }
+            SubWorkerPool { num_workers, queue }
+        })
+    }
+
+    fn push(&self, t: SubTask) {
+        let (lock, cvar) = &*self.queue;
+        lock.lock().unwrap().push_back(t);
+        cvar.notify_one();
+    }
+}
 
 fn perf_core_count() -> usize {
     #[cfg(target_os = "macos")]
@@ -435,8 +483,27 @@ pub fn argv() -> Vec<String> {
     std::env::args().skip(1).collect()
 }
 
+fn read_file_fast(path: &str) -> std::io::Result<String> {
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    if len > 0 {
+        let mut buf = vec![0u8; len];
+        if f.read_exact(&mut buf).is_ok() {
+            return String::from_utf8(buf)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+        }
+        let mut f2 = std::fs::File::open(path)?;
+        let mut s = String::new();
+        f2.read_to_string(&mut s)?;
+        return Ok(s);
+    }
+    let mut s = String::new();
+    f.read_to_string(&mut s)?;
+    Ok(s)
+}
+
 pub fn readTextFile(path: &str) -> ReadResult {
-    match std::fs::read_to_string(path) {
+    match read_file_fast(path) {
         Ok(value) => ReadResult { ok: true, value, error: String::new() },
         Err(e) => ReadResult { ok: false, value: String::new(), error: e.to_string() },
     }
@@ -446,7 +513,7 @@ pub fn readTextFilesPar(paths: &[String]) -> Vec<ReadFileItem> {
     let t0 = Instant::now();
     let res = parallel_map_idx(paths.len(), 4, 8, None, |i| {
         let p = &paths[i];
-        match std::fs::read_to_string(p) {
+        match read_file_fast(p) {
             Ok(value) => ReadFileItem { path: p.clone(), ok: true, value, error: String::new() },
             Err(e) => ReadFileItem { path: p.clone(), ok: false, value: String::new(), error: e.to_string() },
         }
@@ -1724,6 +1791,72 @@ pub fn isUnicodeOp(cp: i64) -> bool {
 pub fn parMap(f: Func1<Value, Value>, xs: &[Value]) -> Vec<Value> {
     let t0 = Instant::now();
     let n = xs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 || IN_SUB_POOL.with(|c| c.get()) {
+        return xs.iter().map(|x| f(x.clone())).collect();
+    }
+    if IN_MU_POOL.with(|c| c.get()) {
+        let pool = MuWorkerPool::global();
+        let active = ACTIVE_DAG_WORKERS.load(Ordering::Relaxed);
+        let idle = pool.num_workers.saturating_sub(active);
+        if idle == 0 {
+            return xs.iter().map(|x| f(x.clone())).collect();
+        }
+        let sub = SubWorkerPool::global();
+        let helper_count = idle.min(n - 1).min(sub.num_workers);
+        struct SubBatch {
+            xs: Vec<Value>,
+            f: Func1<Value, Value>,
+            next: AtomicUsize,
+            out: Vec<Mutex<Option<Value>>>,
+            remaining: Mutex<usize>,
+            done_cv: Condvar,
+        }
+        let batch = Arc::new(SubBatch {
+            xs: xs.to_vec(),
+            f,
+            next: AtomicUsize::new(0),
+            out: (0..n).map(|_| Mutex::new(None)).collect(),
+            remaining: Mutex::new(helper_count),
+            done_cv: Condvar::new(),
+        });
+        fn drain(b: &SubBatch) {
+            let n = b.xs.len();
+            loop {
+                let i = b.next.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    return;
+                }
+                let val = (b.f)(b.xs[i].clone());
+                *b.out[i].lock().unwrap() = Some(val);
+            }
+        }
+        for _ in 0..helper_count {
+            let b = batch.clone();
+            sub.push(Box::new(move || {
+                drain(&b);
+                let mut rem = b.remaining.lock().unwrap();
+                *rem -= 1;
+                if *rem == 0 {
+                    b.done_cv.notify_one();
+                }
+            }));
+        }
+        drain(&batch);
+        {
+            let mut rem = batch.remaining.lock().unwrap();
+            while *rem > 0 {
+                rem = batch.done_cv.wait(rem).unwrap();
+            }
+        }
+        return batch
+            .out
+            .iter()
+            .map(|slot| slot.lock().unwrap().take().unwrap())
+            .collect();
+    }
     let out = parallel_map_idx(n, 1, 64, Some(32 * 1024 * 1024), |i| f(xs[i].clone()));
     mu_log_timing(&format!("ParMap({n})"), t0.elapsed());
     out
@@ -2064,7 +2197,16 @@ pub fn runDag(
                 let snap = g.shared_env.clone();
                 (node, snap)
             };
+            struct ActiveGuard;
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    ACTIVE_DAG_WORKERS.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            ACTIVE_DAG_WORKERS.fetch_add(1, Ordering::Relaxed);
+            let _active_guard = ActiveGuard;
             let res = worker_fn(snap, node as i64);
+            drop(_active_guard);
             let is_err = is_err_fn(res.clone());
             let mut g = state.lock().unwrap();
             if is_err {

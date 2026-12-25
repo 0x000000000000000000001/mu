@@ -5,6 +5,7 @@ module Mu.Check.Exhaustivity
   , buildCtorEnv
   , checkModuleExhaustivity
   , exprHasPartialCase
+  , checkExprPartialWithIfaces
   ) where
 
 import Prelude
@@ -16,13 +17,15 @@ import Data.Foldable (foldl)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
+import Data.Set (Set)
 import Data.Set as Set
 import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ConstructorType(..), CoreFnType(..), DataDecl, Expr(..), Literal(..), ModuleName, Qualified(..), SourceSpan)
 import Mu.Diagnostic (Diagnostic, mkErrorAt, mkWarningAt)
-import Mu.Pure as Pure
 import Mu.Module.Interface (CtorInfo, ModuleInterface)
+import Mu.Pure (ChunkBuf, emptyBuf, finishBuf, pushBuf)
+import Mu.Pure as Pure
 
 type ExhaustivityResult =
   { errors :: Array Diagnostic
@@ -38,6 +41,8 @@ type CtorSig =
 -- | Map from canonical type key `"Mod.TypeName"` -> complete list of its constructors.
 type CtorEnv = Map String (Array CtorSig)
 
+type CtorCache = Map String (Maybe (Array CtorSig))
+
 data Pat
   = PWild
   | PCtor String String String (Array Pat) -- typeKey, ctorKey, display, args
@@ -46,7 +51,33 @@ data Pat
   | PArr (Array Pat)
   | PRec (Array (Tuple String Pat))
 
+type CheckCtx =
+  { modKey :: String
+  , filePath :: String
+  , localEnv :: CtorEnv
+  , ifaces :: Map String ModuleInterface
+  , prebuilt :: Maybe CtorEnv
+  , onlyPartial :: Boolean
+  }
+
+type CheckSt =
+  { errors :: ChunkBuf Diagnostic
+  , warnings :: ChunkBuf Diagnostic
+  , hasError :: Boolean
+  , ctorCache :: CtorCache
+  }
+
+emptyCheckSt :: CheckSt
+emptyCheckSt =
+  { errors: emptyBuf
+  , warnings: emptyBuf
+  , hasError: false
+  , ctorCache: Map.empty
+  }
+
 -- | Maranget pattern-matching exhaustivity & redundancy checker on typed CoreFn declarations.
+-- | Resolves imported ADT constructor signatures lazily on demand (memoized per module)
+-- | without pre-scanning the AST or indexing unused imported modules.
 checkModuleExhaustivity
   :: ModuleName
   -> String
@@ -56,31 +87,61 @@ checkModuleExhaustivity
   -> Map String ModuleInterface
   -> Array Bind
   -> ExhaustivityResult
-checkModuleExhaustivity modName filePath importedMods localDataDecls localCtors ifaces decls =
+checkModuleExhaustivity modName filePath _importedMods localDataDecls localCtors ifaces decls =
   let
-    scan = scanDeclsForCases decls
+    modKey = modKeyFast modName
+    localEnv = buildLocalCtorEnv modKey localDataDecls localCtors
+    ctx =
+      { modKey
+      , filePath
+      , localEnv
+      , ifaces
+      , prebuilt: Nothing
+      , onlyPartial: false
+      }
+    stFinal = foldl (checkBind ctx false) emptyCheckSt decls
   in
-    if not scan.hasCase then
-      { errors: [], warnings: [] }
-    else
-      let
-        modKey = modKeyFast modName
-        neededMods =
-          foldl (\s mn -> let k = modKeyFast mn in if Set.member k s then s else Set.insert k s) scan.ctorMods importedMods
-        relevantIfaces =
-          Array.mapMaybe (\mk -> Map.lookup mk ifaces) (Array.fromFoldable neededMods)
-        ctorEnv = buildCtorEnv modName localDataDecls localCtors relevantIfaces
-        ctx = { modKey, filePath, ctorEnv }
-      in
-        foldl (checkBind ctx false) { errors: [], warnings: [] } decls
+    { errors: finishBuf stFinal.errors
+    , warnings: finishBuf stFinal.warnings
+    }
 
 exprHasPartialCase :: CtorEnv -> Expr -> Boolean
 exprHasPartialCase ctorEnv expr =
   let
-    ctx = { modKey: "", filePath: "", ctorEnv }
-    res = checkExpr ctx false { errors: [], warnings: [] } expr
+    ctx =
+      { modKey: ""
+      , filePath: ""
+      , localEnv: Map.empty
+      , ifaces: Map.empty
+      , prebuilt: Just ctorEnv
+      , onlyPartial: true
+      }
+    stFinal = checkExpr ctx false emptyCheckSt expr
   in
-    not (Array.null res.errors)
+    stFinal.hasError
+
+checkExprPartialWithIfaces
+  :: ModuleName
+  -> Array DataDecl
+  -> Map String CtorInfo
+  -> Map String ModuleInterface
+  -> Expr
+  -> Boolean
+checkExprPartialWithIfaces modName localDataDecls localCtors ifaces expr =
+  let
+    modKey = modKeyFast modName
+    localEnv = buildLocalCtorEnv modKey localDataDecls localCtors
+    ctx =
+      { modKey
+      , filePath: ""
+      , localEnv
+      , ifaces
+      , prebuilt: Nothing
+      , onlyPartial: true
+      }
+    stFinal = checkExpr ctx false emptyCheckSt expr
+  in
+    stFinal.hasError
 
 modKeyFast :: ModuleName -> String
 modKeyFast = case _ of
@@ -89,73 +150,53 @@ modKeyFast = case _ of
   [ a, b, c ] -> a <> "." <> b <> "." <> c
   xs -> Pure.joinStrings "." xs
 
-scanDeclsForCases :: Array Bind -> { hasCase :: Boolean, ctorMods :: Set.Set String }
-scanDeclsForCases = foldl scanBind { hasCase: false, ctorMods: Set.empty }
-  where
-  scanBind acc = case _ of
-    NonRec _ _ e -> scanExpr acc e
-    Rec bs -> foldl (\a b -> scanExpr a b.expr) acc bs
+buildLocalCtorEnv :: String -> Array DataDecl -> Map String CtorInfo -> CtorEnv
+buildLocalCtorEnv modKey localDataDecls localCtors =
+  let
+    env0 =
+      foldl
+        (\acc ci ->
+          if ci.isNewtype || ci.ctorType == ProductType then
+            let
+              tk = qualKey modKey ci.typeName
+              ck = qualKey modKey ci.ctorName
+              disp = qualIdent ci.ctorName
+            in
+              Map.insert tk [ { key: ck, display: disp, arity: Array.length ci.fieldNames } ] acc
+          else
+            acc
+        )
+        Map.empty
+        (Array.fromFoldable (Map.values localCtors))
+  in
+    foldl
+      (\acc d ->
+        let
+          tk = if modKey == "" then d.name else modKey <> "." <> d.name
+          sigs =
+            map
+              (\c ->
+                { key: if modKey == "" then c.name else modKey <> "." <> c.name
+                , display: c.name
+                , arity: Array.length c.fields
+                }
+              )
+              d.constructors
+        in
+          Map.insert tk sigs acc
+      )
+      env0
+      localDataDecls
 
-  scanExpr acc = case _ of
-    Case _ scs alts ->
-      let
-        acc1 = foldl scanExpr (acc { hasCase = true }) scs
-      in
-        foldl scanAlt acc1 alts
-    Abs _ _ b -> scanExpr acc b
-    App _ f x -> scanExpr (scanExpr acc f) x
-    TypeApp _ e _ -> scanExpr acc e
-    Accessor _ _ e -> scanExpr acc e
-    ObjectUpdate _ e _ upds ->
-      foldl (\a (Tuple _ v) -> scanExpr a v) (scanExpr acc e) upds
-    Let _ bs b -> scanExpr (foldl scanBind acc bs) b
-    Literal _ lit -> case lit of
-      ArrayLiteral xs -> foldl scanExpr acc xs
-      ObjectLiteral kvs -> foldl (\a (Tuple _ v) -> scanExpr a v) acc kvs
-      _ -> acc
-    _ -> acc
-
-  scanAlt acc (CaseAlternative bs res) =
-    let
-      acc1 = foldl scanBinder acc bs
-    in
-      case res of
-        Right e -> scanExpr acc1 e
-        Left gs -> foldl (\a (Tuple g e) -> scanExpr (scanExpr a g) e) acc1 gs
-
-  scanBinder acc = case _ of
-    ConstructorBinder _ (Qualified mTn _) (Qualified mCn _) bs ->
-      let
-        addMod s = case _ of
-          Just mn ->
-            let k = modKeyFast mn
-            in if Set.member k s then s else Set.insert k s
-          Nothing -> s
-        s2 = addMod (addMod acc.ctorMods mTn) mCn
-      in
-        foldl scanBinder (acc { ctorMods = s2 }) bs
-    NamedBinder _ _ b -> scanBinder acc b
-    LiteralBinder _ lit -> case lit of
-      ArrayLiteral xs -> foldl scanBinder acc xs
-      ObjectLiteral kvs -> foldl (\a (Tuple _ v) -> scanBinder a v) acc kvs
-      _ -> acc
-    _ -> acc
-
-type CheckCtx =
-  { modKey :: String
-  , filePath :: String
-  , ctorEnv :: CtorEnv
-  }
-
+-- | Legacy eager builder kept exported for callers/tests.
 buildCtorEnv :: ModuleName -> Array DataDecl -> Map String CtorInfo -> Array ModuleInterface -> CtorEnv
 buildCtorEnv modName localDataDecls localCtors relevantIfaces =
   let
-    modKey = Pure.joinStrings "." modName
-    -- 1. Imported module interfaces (authoritative `typeCtors` + `ctors`, plus single-ctor ProductType/newtypes)
+    modKey = modKeyFast modName
     env0 =
       foldl
         (\acc iface ->
-          let imKey = Pure.joinStrings "." iface.moduleName
+          let imKey = modKeyFast iface.moduleName
           in
             foldl
               (\a ci ->
@@ -179,8 +220,7 @@ buildCtorEnv modName localDataDecls localCtors relevantIfaces =
       foldl
         (\acc iface ->
           let
-            imKey = Pure.joinStrings "." iface.moduleName
-            -- Group ctors by their defining type key
+            imKey = modKeyFast iface.moduleName
             byType =
               foldl
                 (\m ci ->
@@ -205,11 +245,10 @@ buildCtorEnv modName localDataDecls localCtors relevantIfaces =
                   Nothing -> a
                   Just fqn ->
                     let
-                      tk = Pure.joinStrings "." fqn
+                      tk = modKeyFast fqn
                       ownerMod = Array.slice 0 (Array.length fqn - 1) fqn
-                      ownerKey = Pure.joinStrings "." ownerMod
+                      ownerKey = modKeyFast ownerMod
                     in
-                      -- Only insert full signature when all listed constructors are known (or 0-ctor Void)
                       if Array.null ctorNames then
                         Map.insert tk [] a
                       else
@@ -241,51 +280,188 @@ buildCtorEnv modName localDataDecls localCtors relevantIfaces =
         )
         env0
         relevantIfaces
-
-    -- 2. Local newtypes / ProductType ctors (newtypes are omitted from coreDataDecls)
-    env2 =
-      foldl
-        (\acc ci ->
-          if ci.isNewtype || ci.ctorType == ProductType then
-            let
-              tk = qualKey modKey ci.typeName
-              ck = qualKey modKey ci.ctorName
-              disp = qualIdent ci.ctorName
-            in
-              Map.insert tk [ { key: ck, display: disp, arity: Array.length ci.fieldNames } ] acc
-          else
-            acc
-        )
-        env1
-        (Array.fromFoldable (Map.values localCtors))
-
-    -- 3. Local dataDecls override/populate current module ADTs (including 0-ctor Void)
-    env3 =
-      foldl
-        (\acc d ->
-          let
-            tk = if modKey == "" then d.name else modKey <> "." <> d.name
-            sigs =
-              map
-                (\c ->
-                  { key: if modKey == "" then c.name else modKey <> "." <> c.name
-                  , display: c.name
-                  , arity: Array.length c.fields
-                  }
-                )
-                d.constructors
-          in
-            Map.insert tk sigs acc
-        )
-        env2
-        localDataDecls
+    localEnv = buildLocalCtorEnv modKey localDataDecls localCtors
   in
-    env3
+    Map.union localEnv env1
+
+-- | Resolve a single canonical type key `"Mod.Sub.TypeName"` lazily from `localEnv` / `ifaces`
+-- | with memoization in `ctorCache`.
+ensureCtorKey :: CheckCtx -> CtorCache -> String -> CtorCache
+ensureCtorKey ctx cache tk =
+  case ctx.prebuilt of
+    Just _ -> cache
+    Nothing ->
+      if Map.member tk ctx.localEnv || Map.member tk cache then
+        cache
+      else
+        Map.insert tk (resolveCtorSigs ctx tk) cache
+
+findMapArr :: forall a b. (a -> Maybe b) -> Array a -> Maybe b
+findMapArr f xs = go 0
+  where
+  n = Array.length xs
+  go i =
+    if i >= n then Nothing
+    else case Array.index xs i of
+      Nothing -> Nothing
+      Just x -> case f x of
+        Just y -> Just y
+        Nothing -> go (i + 1)
+
+lastDotIndex :: String -> Maybe Int
+lastDotIndex s = go (SCU.length s - 1)
+  where
+  go i =
+    if i < 0 then Nothing
+    else case SCU.charAt i s of
+      Just '.' -> Just i
+      _ -> go (i - 1)
+
+resolveCtorSigs :: CheckCtx -> String -> Maybe (Array CtorSig)
+resolveCtorSigs ctx tk =
+  case lastDotIndex tk of
+    Nothing -> Nothing
+    Just dotIdx ->
+      let
+        ownerKey = SCU.take dotIdx tk
+        typeName = SCU.drop (dotIdx + 1) tk
+      in
+        if ownerKey == ctx.modKey then
+          Nothing
+        else
+          case Map.lookup ownerKey ctx.ifaces of
+            Just iface ->
+              case resolveInOwnerIface tk ownerKey typeName iface of
+                Just sigs -> Just sigs
+                Nothing -> resolveInAnyIface tk ctx.ifaces
+            Nothing ->
+              resolveInAnyIface tk ctx.ifaces
+
+resolveInOwnerIface :: String -> String -> String -> ModuleInterface -> Maybe (Array CtorSig)
+resolveInOwnerIface tk ownerKey typeName iface =
+  case Map.lookup typeName iface.typeCtors of
+    Just ctorNames ->
+      if Array.null ctorNames then
+        Just []
+      else
+        let
+          sigs =
+            Array.mapMaybe
+              (\cn ->
+                case Map.lookup cn iface.ctors of
+                  Just ci ->
+                    Just
+                      { key: qualKey ownerKey ci.ctorName
+                      , display: cn
+                      , arity: Array.length ci.fieldNames
+                      }
+                  Nothing ->
+                    findCtorByTypeAndName ownerKey tk cn iface.ctors
+              )
+              ctorNames
+        in
+          if Array.length sigs == Array.length ctorNames then Just sigs
+          else findProductCtor ownerKey tk iface.ctors
+    Nothing ->
+      findProductCtor ownerKey tk iface.ctors
+
+findCtorByTypeAndName :: String -> String -> String -> Map String CtorInfo -> Maybe CtorSig
+findCtorByTypeAndName imKey tk cn ctors =
+  findMapArr
+    (\ci ->
+      if qualKey imKey ci.typeName == tk && qualIdent ci.ctorName == cn then
+        Just { key: qualKey imKey ci.ctorName, display: cn, arity: Array.length ci.fieldNames }
+      else Nothing
+    )
+    (Array.fromFoldable (Map.values ctors))
+
+findProductCtor :: String -> String -> Map String CtorInfo -> Maybe (Array CtorSig)
+findProductCtor imKey tk ctors =
+  findMapArr
+    (\ci ->
+      if (ci.isNewtype || ci.ctorType == ProductType) && qualKey imKey ci.typeName == tk then
+        Just [ { key: qualKey imKey ci.ctorName, display: qualIdent ci.ctorName, arity: Array.length ci.fieldNames } ]
+      else Nothing
+    )
+    (Array.fromFoldable (Map.values ctors))
+
+resolveInAnyIface :: String -> Map String ModuleInterface -> Maybe (Array CtorSig)
+resolveInAnyIface tk ifaces =
+  findMapArr checkIface (Array.fromFoldable (Map.values ifaces))
+  where
+  checkIface iface =
+    let
+      imKey = modKeyFast iface.moduleName
+      fromTypeCtors =
+        findMapArr
+          (\(Tuple localTn ctorNames) ->
+            case Map.lookup localTn iface.types of
+              Just fqn | modKeyFast fqn == tk ->
+                let ownerKey = modKeyFast (Array.slice 0 (Array.length fqn - 1) fqn)
+                in
+                  if Array.null ctorNames then Just []
+                  else
+                    let
+                      sigs =
+                        Array.mapMaybe
+                          (\cn ->
+                            case Map.lookup cn iface.ctors of
+                              Just ci ->
+                                Just
+                                  { key: qualKey ownerKey ci.ctorName
+                                  , display: cn
+                                  , arity: Array.length ci.fieldNames
+                                  }
+                              Nothing ->
+                                findCtorByTypeAndName imKey tk cn iface.ctors
+                          )
+                          ctorNames
+                    in
+                      if Array.length sigs == Array.length ctorNames then Just sigs
+                      else Nothing
+              _ -> Nothing
+          )
+          (Map.toUnfoldable iface.typeCtors :: Array (Tuple String (Array String)))
+    in
+      case fromTypeCtors of
+        Just sigs -> Just sigs
+        Nothing -> findProductCtor imKey tk iface.ctors
+
+type LookupSigs = String -> Maybe (Array CtorSig)
+
+makeLookup :: CheckCtx -> CtorCache -> LookupSigs
+makeLookup ctx cache = case ctx.prebuilt of
+  Just env -> \tk -> Map.lookup tk env
+  Nothing -> \tk ->
+    case Map.lookup tk ctx.localEnv of
+      Just sigs -> Just sigs
+      Nothing -> case Map.lookup tk cache of
+        Just m -> m
+        Nothing -> Nothing
+
+ensurePatCtors :: CheckCtx -> CtorCache -> Pat -> CtorCache
+ensurePatCtors ctx cache = case _ of
+  PCtor tk _ _ args ->
+    foldl (ensurePatCtors ctx) (ensureCtorKey ctx cache tk) args
+  PArr elems -> foldl (ensurePatCtors ctx) cache elems
+  PRec fs -> foldl (\c (Tuple _ p) -> ensurePatCtors ctx c p) cache fs
+  _ -> cache
+
+ensureRowCtors :: CheckCtx -> CtorCache -> Array Pat -> CtorCache
+ensureRowCtors ctx = foldl (ensurePatCtors ctx)
+
+ensureScrCtors :: CheckCtx -> CtorCache -> Array (Maybe CoreFnType) -> CtorCache
+ensureScrCtors ctx =
+  foldl
+    (\c mTy -> case mTy of
+      Just (CFAdt fqn _) -> ensureCtorKey ctx c (modKeyFast fqn)
+      _ -> c
+    )
 
 qualKey :: String -> Qualified String -> String
 qualKey fallbackMod (Qualified mMod ident) = case mMod of
   Nothing -> if fallbackMod == "" then ident else fallbackMod <> "." <> ident
-  Just mn -> Pure.joinStrings "." mn <> "." <> ident
+  Just mn -> modKeyFast mn <> "." <> ident
 
 qualIdent :: Qualified String -> String
 qualIdent (Qualified _ ident) = ident
@@ -317,71 +493,82 @@ isPartialFqn fqn =
 
 isUnsafePartialExpr :: Expr -> Boolean
 isUnsafePartialExpr = case _ of
-  TypeApp _ e _ -> isUnsafePartialExpr e
   Var _ (Qualified (Just [ "Partial", "Unsafe" ]) "unsafePartial") -> true
   Var _ (Qualified (Just [ "Partial", "Unsafe" ]) "unsafePartialBecause") -> true
+  TypeApp _ e _ -> isUnsafePartialExpr e
   _ -> false
 
-checkBind :: CheckCtx -> Boolean -> ExhaustivityResult -> Bind -> ExhaustivityResult
-checkBind ctx hasPartial acc = case _ of
+checkBind :: CheckCtx -> Boolean -> CheckSt -> Bind -> CheckSt
+checkBind ctx hasPartial st = case _ of
   NonRec ann _ expr ->
-    let p = hasPartial || hasPartialInType ann.typ
-    in checkExpr ctx p acc expr
+    if ctx.onlyPartial && st.hasError then st
+    else
+      let p = hasPartial || hasPartialInType ann.typ
+      in checkExpr ctx p st expr
   Rec bs ->
     foldl
       (\a b ->
-        let p = hasPartial || hasPartialInType b.ann.typ
-        in checkExpr ctx p a b.expr
+        if ctx.onlyPartial && a.hasError then a
+        else
+          let p = hasPartial || hasPartialInType b.ann.typ
+          in checkExpr ctx p a b.expr
       )
-      acc
+      st
       bs
 
-checkExpr :: CheckCtx -> Boolean -> ExhaustivityResult -> Expr -> ExhaustivityResult
-checkExpr ctx hasPartial acc = case _ of
-  Literal _ lit -> case lit of
-    ArrayLiteral xs -> foldl (checkExpr ctx hasPartial) acc xs
-    ObjectLiteral fs -> foldl (\a (Tuple _ v) -> checkExpr ctx hasPartial a v) acc fs
-    _ -> acc
-  Constructor _ _ _ _ -> acc
-  Var _ _ -> acc
-  Accessor _ _ e -> checkExpr ctx hasPartial acc e
-  ObjectUpdate _ e _ updates ->
-    let a1 = checkExpr ctx hasPartial acc e
-    in foldl (\a (Tuple _ v) -> checkExpr ctx hasPartial a v) a1 updates
-  Abs ann _ body ->
-    let p = hasPartial || hasPartialInType ann.typ
-    in checkExpr ctx p acc body
-  App _ fn arg ->
-    if isUnsafePartialExpr fn then
-      checkExpr ctx true acc arg
-    else
-      -- Also catch 2-arg `unsafePartialBecause "reason" (\_ -> ...)`
-      case fn of
-        App _ inner _ | isUnsafePartialExpr inner ->
-          let a1 = checkExpr ctx hasPartial acc fn
-          in checkExpr ctx true a1 arg
-        _ ->
-          let a1 = checkExpr ctx hasPartial acc fn
-          in checkExpr ctx hasPartial a1 arg
-  TypeApp _ e _ -> checkExpr ctx hasPartial acc e
-  Let _ binds body ->
-    case unwrapPgFailChain ctx binds body of
-      Just unwrapped ->
+checkExpr :: CheckCtx -> Boolean -> CheckSt -> Expr -> CheckSt
+checkExpr ctx hasPartial st =
+  if ctx.onlyPartial && (hasPartial || st.hasError) then
+    \_ -> st
+  else
+    case _ of
+      Literal _ lit -> case lit of
+        ArrayLiteral xs -> foldl (checkExpr ctx hasPartial) st xs
+        ObjectLiteral fs -> foldl (\a (Tuple _ v) -> checkExpr ctx hasPartial a v) st fs
+        _ -> st
+      Constructor _ _ _ _ -> st
+      Var _ _ -> st
+      Accessor _ _ e -> checkExpr ctx hasPartial st e
+      ObjectUpdate _ e _ updates ->
+        let a1 = checkExpr ctx hasPartial st e
+        in foldl (\a (Tuple _ v) -> checkExpr ctx hasPartial a v) a1 updates
+      Abs ann _ body ->
+        let p = hasPartial || hasPartialInType ann.typ
+        in checkExpr ctx p st body
+      App _ fn arg ->
+        case fn of
+          Var _ (Qualified (Just [ "Partial", "Unsafe" ]) "unsafePartial") ->
+            checkExpr ctx true st arg
+          Var _ (Qualified (Just [ "Partial", "Unsafe" ]) "unsafePartialBecause") ->
+            checkExpr ctx true st arg
+          TypeApp _ inner _ | isUnsafePartialExpr inner ->
+            checkExpr ctx true st arg
+          App _ inner _ | isUnsafePartialExpr inner ->
+            let a1 = checkExpr ctx hasPartial st fn
+            in checkExpr ctx true a1 arg
+          _ ->
+            let a1 = checkExpr ctx hasPartial st fn
+            in checkExpr ctx hasPartial a1 arg
+      TypeApp _ e _ -> checkExpr ctx hasPartial st e
+      Let _ binds body ->
+        case unwrapPgFailChain ctx st.ctorCache binds body of
+          Just unwrapped ->
+            let
+              st0 = st { ctorCache = unwrapped.cache }
+              a1 = foldl (checkExpr ctx hasPartial) st0 unwrapped.scrs
+              a2 = checkCaseRows ctx hasPartial unwrapped.caseAnn unwrapped.scrs unwrapped.rows a1
+            in
+              foldl (\a r -> checkAltBodies ctx hasPartial a r.alt) a2 unwrapped.rows
+          Nothing ->
+            let a1 = foldl (checkBind ctx hasPartial) st binds
+            in checkExpr ctx hasPartial a1 body
+      Case ann scrs alts ->
         let
-          a1 = foldl (checkExpr ctx hasPartial) acc unwrapped.scrs
-          a2 = checkCaseRows ctx hasPartial unwrapped.caseAnn unwrapped.scrs unwrapped.rows a1
+          a1 = foldl (checkExpr ctx hasPartial) st scrs
+          rows = map (\alt -> { alt, unconditional: altIsUnconditional alt }) alts
+          a2 = checkCaseRows ctx hasPartial ann scrs rows a1
         in
-          foldl (\a r -> checkAltBodies ctx hasPartial a r.alt) a2 unwrapped.rows
-      Nothing ->
-        let a1 = foldl (checkBind ctx hasPartial) acc binds
-        in checkExpr ctx hasPartial a1 body
-  Case ann scrs alts ->
-    let
-      a1 = foldl (checkExpr ctx hasPartial) acc scrs
-      rows = map (\alt -> { alt, unconditional: altIsUnconditional alt }) alts
-      a2 = checkCaseRows ctx hasPartial ann scrs rows a1
-    in
-      foldl (checkAltBodies ctx hasPartial) a2 alts
+          foldl (checkAltBodies ctx hasPartial) a2 alts
 
 isPgFailName :: String -> Boolean
 isPgFailName n = SCU.take 8 n == "$pgfail_"
@@ -413,31 +600,31 @@ isSyntheticPgFailFallback (CaseAlternative binders rhs) =
     VarBinder _ _ -> true
     _ -> false
 
--- | Unwrap a pattern-guard `$pgfail_N` chain produced by `Parser.desugarParsedCase` back into
--- | a single logical `Case` matrix so earlier covered branches aren't falsely reported missing
--- | inside `$pgfail_N`, and irrefutable pattern guards (`BackendAnalysis { args } <- ...`) stay
--- | recognized as unconditional.
 unwrapPgFailChain
   :: CheckCtx
+  -> CtorCache
   -> Array Bind
   -> Expr
-  -> Maybe { caseAnn :: Ann, scrs :: Array Expr, rows :: Array { alt :: CaseAlternative, unconditional :: Boolean } }
-unwrapPgFailChain ctx binds body = case binds, body of
+  -> Maybe { caseAnn :: Ann, scrs :: Array Expr, rows :: Array { alt :: CaseAlternative, unconditional :: Boolean }, cache :: CtorCache }
+unwrapPgFailChain ctx cache0 binds body = case binds, body of
   [ NonRec _ failName (Abs _ _ failBody) ], Case caseAnn scrs outerAlts | isPgFailName failName ->
     case Array.unsnoc outerAlts of
       Just { init: outerInit, last: lastAlt } | isFallthroughTo failName lastAlt ->
         let
-          outerRows =
-            map
-              (\alt ->
-                { alt
-                , unconditional: altIsUnconditional alt && not (altCanReachPgFail ctx failName alt)
-                }
+          Tuple outerRows cache1 =
+            foldl
+              (\(Tuple acc c) alt ->
+                if not (altIsUnconditional alt) then
+                  Tuple (pushBuf acc { alt, unconditional: false }) c
+                else
+                  let Tuple reaches c' = altCanReachPgFail ctx c failName alt
+                  in Tuple (pushBuf acc { alt, unconditional: not reaches }) c'
               )
+              (Tuple emptyBuf cache0)
               outerInit
-          tailRows = extractTailRows failBody
+          mTail = extractTailRows cache1 failBody
         in
-          map (\tr -> { caseAnn, scrs, rows: outerRows <> tr }) tailRows
+          map (\tr -> { caseAnn, scrs, rows: finishBuf outerRows <> tr.rows, cache: tr.cache }) mTail
       _ -> Nothing
   _, _ -> Nothing
   where
@@ -450,57 +637,89 @@ unwrapPgFailChain ctx binds body = case binds, body of
     VarBinder _ _ -> true
     _ -> false
 
-  extractTailRows = case _ of
+  extractTailRows c = case _ of
     Case _ _ alts ->
-      Just (map (\alt -> { alt, unconditional: altIsUnconditional alt }) alts)
+      Just { rows: map (\alt -> { alt, unconditional: altIsUnconditional alt }) alts, cache: c }
     Let _ innerBinds innerBody ->
-      map (\u -> u.rows) (unwrapPgFailChain ctx innerBinds innerBody)
+      map (\u -> { rows: u.rows, cache: u.cache }) (unwrapPgFailChain ctx c innerBinds innerBody)
     _ -> Nothing
 
-altCanReachPgFail :: CheckCtx -> String -> CaseAlternative -> Boolean
-altCanReachPgFail ctx failName (CaseAlternative _ rhs) = case rhs of
-  Right e -> exprCanReachPgFail ctx failName e
-  Left gs -> Array.any (\(Tuple g e) -> exprCanReachPgFail ctx failName g || exprCanReachPgFail ctx failName e) gs
+altCanReachPgFail :: CheckCtx -> CtorCache -> String -> CaseAlternative -> Tuple Boolean CtorCache
+altCanReachPgFail ctx cache0 failName (CaseAlternative _ rhs) = case rhs of
+  Right e -> exprCanReachPgFail ctx cache0 failName e
+  Left gs ->
+    foldl
+      (\(Tuple hit c) (Tuple g e) ->
+        if hit then Tuple true c
+        else
+          let Tuple h1 c1 = exprCanReachPgFail ctx c failName g
+          in if h1 then Tuple true c1 else exprCanReachPgFail ctx c1 failName e
+      )
+      (Tuple false cache0)
+      gs
 
-exprCanReachPgFail :: CheckCtx -> String -> Expr -> Boolean
-exprCanReachPgFail ctx failName = go
+exprCanReachPgFail :: CheckCtx -> CtorCache -> String -> Expr -> Tuple Boolean CtorCache
+exprCanReachPgFail ctx cache0 failName = go cache0
   where
-  go = case _ of
-    Var _ (Qualified Nothing n) -> n == failName
-    TypeApp _ e _ -> go e
-    Accessor _ _ e -> go e
-    Abs _ _ b -> go b
-    App _ f x -> go f || go x
-    ObjectUpdate _ e _ upds -> go e || Array.any (\(Tuple _ v) -> go v) upds
+  goAny c xs =
+    foldl
+      (\(Tuple hit c1) e -> if hit then Tuple true c1 else go c1 e)
+      (Tuple false c)
+      xs
+
+  go c = case _ of
+    Var _ (Qualified Nothing n) -> Tuple (n == failName) c
+    TypeApp _ e _ -> go c e
+    Accessor _ _ e -> go c e
+    Abs _ _ b -> go c b
+    App _ f x ->
+      let Tuple h1 c1 = go c f
+      in if h1 then Tuple true c1 else go c1 x
+    ObjectUpdate _ e _ upds ->
+      let Tuple h1 c1 = go c e
+      in if h1 then Tuple true c1
+      else foldl (\(Tuple h c2) (Tuple _ v) -> if h then Tuple true c2 else go c2 v) (Tuple false c1) upds
     Literal _ lit -> case lit of
-      ArrayLiteral xs -> Array.any go xs
-      ObjectLiteral fs -> Array.any (\(Tuple _ v) -> go v) fs
-      _ -> false
+      ArrayLiteral xs -> goAny c xs
+      ObjectLiteral fs ->
+        foldl (\(Tuple h c2) (Tuple _ v) -> if h then Tuple true c2 else go c2 v) (Tuple false c) fs
+      _ -> Tuple false c
     Let _ bs b ->
-      Array.any goBind bs || go b
+      let
+        Tuple h1 c1 = foldl (\(Tuple h c2) bd -> if h then Tuple true c2 else goBind c2 bd) (Tuple false c) bs
+      in if h1 then Tuple true c1 else go c1 b
     Case _ scrs alts ->
-      if Array.any go scrs then true
+      let Tuple h1 c1 = goAny c scrs
+      in if h1 then Tuple true c1
       else case alts of
         [ CaseAlternative bs (Right body), CaseAlternative _ (Right fall) ] | isPgFailCall (Just failName) fall ->
           let
             patRow = map (simplifyBinder ctx.modKey) bs
+            c2 = ensureRowCtors ctx c1 patRow
+            lookupSig = makeLookup ctx c2
             wildRow = map (\_ -> PWild) bs
-            irrefutable = not (isUseful ctx.ctorEnv 128 [ patRow ] wildRow)
+            irrefutable = not (isUseful lookupSig 128 [ patRow ] wildRow)
           in
-            if irrefutable then go body else true
+            if irrefutable then go c2 body else Tuple true c2
         _ ->
-          Array.any (altCanReachPgFail ctx failName) alts
-    _ -> false
+          foldl
+            (\(Tuple h c2) alt -> if h then Tuple true c2 else altCanReachPgFail ctx c2 failName alt)
+            (Tuple false c1)
+            alts
+    _ -> Tuple false c
 
-  goBind = case _ of
-    NonRec _ _ e -> go e
-    Rec bs -> Array.any (\b -> go b.expr) bs
+  goBind c = case _ of
+    NonRec _ _ e -> go c e
+    Rec bs ->
+      foldl (\(Tuple h c2) b -> if h then Tuple true c2 else go c2 b.expr) (Tuple false c) bs
 
-checkAltBodies :: CheckCtx -> Boolean -> ExhaustivityResult -> CaseAlternative -> ExhaustivityResult
-checkAltBodies ctx hasPartial acc (CaseAlternative _ rhs) = case rhs of
-  Right e -> checkExpr ctx hasPartial acc e
-  Left guards ->
-    foldl (\a (Tuple g e) -> checkExpr ctx hasPartial (checkExpr ctx hasPartial a g) e) acc guards
+checkAltBodies :: CheckCtx -> Boolean -> CheckSt -> CaseAlternative -> CheckSt
+checkAltBodies ctx hasPartial st (CaseAlternative _ rhs) =
+  if ctx.onlyPartial && st.hasError then st
+  else case rhs of
+    Right e -> checkExpr ctx hasPartial st e
+    Left guards ->
+      foldl (\a (Tuple g e) -> checkExpr ctx hasPartial (checkExpr ctx hasPartial a g) e) st guards
 
 isAlwaysTrueGuard :: Expr -> Boolean
 isAlwaysTrueGuard = case _ of
@@ -544,63 +763,219 @@ exprType = case _ of
   Case ann _ _ -> ann.typ
   Let ann _ _ -> ann.typ
 
+isWildPat :: Pat -> Boolean
+isWildPat = case _ of
+  PWild -> true
+  _ -> false
+
+col0HeadKey :: Pat -> Maybe String
+col0HeadKey = case _ of
+  PCtor _ ck _ _ -> Just ("c:" <> ck)
+  PLit lk _ -> Just ("l:" <> lk)
+  PBool true -> Just "b:t"
+  PBool false -> Just "b:f"
+  _ -> Nothing
+
 checkCaseRows
   :: CheckCtx
   -> Boolean
   -> Ann
   -> Array Expr
   -> Array { alt :: CaseAlternative, unconditional :: Boolean }
-  -> ExhaustivityResult
-  -> ExhaustivityResult
-checkCaseRows ctx hasPartial caseAnn scrs rows acc0 =
+  -> CheckSt
+  -> CheckSt
+checkCaseRows ctx hasPartial caseAnn scrs rows st0 =
   let
     nCols = Array.length scrs
-    scrTys = map exprType scrs
 
-    -- 1. Check each alternative sequentially for redundancy against prior unconditional rows,
-    --    and accumulate the unconditional coverage matrix.
-    step st item =
+    step s item =
       let
         alt@(CaseAlternative binders _) = item.alt
         row = map (simplifyBinder ctx.modKey) binders
-        redundant =
-          if Array.length row /= nCols || isSyntheticPgFailFallback alt then false
-          else not (isUseful ctx.ctorEnv 512 st.matrix row)
+        validLen = Array.length row == nCols
+
+        runExactUseful cur r =
+          let
+            mat = finishBuf cur.matBuf
+            c' = foldl (ensureRowCtors ctx) (ensureRowCtors ctx cur.cache r) mat
+            ls = makeLookup ctx c'
+          in
+            Tuple (not (isUseful ls 512 mat r)) c'
+
+        Tuple redundant c1 =
+          if ctx.onlyPartial || not validLen || isSyntheticPgFailFallback alt then
+            Tuple false s.cache
+          else if s.rowCount == 0 then
+            Tuple false s.cache
+          else if s.coveredAll then
+            Tuple true s.cache
+          else
+            -- O(1) disjoint head-constructor/literal/bool fast path (sound for any nCols >= 1!)
+            case (case Array.head row of
+              Just p0 -> col0HeadKey p0
+              Nothing -> Nothing) of
+              Just hk | not s.hasCol0Wild && not (Set.member hk s.seenCol0Heads) ->
+                Tuple false s.cache
+              _ ->
+                -- O(1) flat single-column fast path for PWild or repeated flat ctor/bool
+                if nCols == 1 && s.flatSingle then
+                  case Array.head row of
+                    Just (PCtor _ ck _ args) | Array.all isWildPat args && Set.member ck s.flatCtors ->
+                      Tuple true s.cache
+                    Just (PBool b) | (if b then s.hasBoolT else s.hasBoolF) ->
+                      Tuple true s.cache
+                    Just PWild ->
+                      case s.flatCtorType of
+                        Just tk ->
+                          let
+                            c' = ensureCtorKey ctx s.cache tk
+                            ls = makeLookup ctx c'
+                          in
+                            case ls tk of
+                              Just sigs -> Tuple (s.flatCtorCount >= Array.length sigs) c'
+                              Nothing -> Tuple false c'
+                        Nothing ->
+                          if s.hasBoolT && s.hasBoolF then Tuple true s.cache
+                          else Tuple false s.cache
+                    _ ->
+                      runExactUseful s row
+                else
+                  runExactUseful s row
+
         warns1 =
           if redundant then
-            Array.snoc st.warnings
+            pushBuf s.warnings
               (mkWarningAt "RedundantPattern" ctx.modKey ctx.filePath (altSpan caseAnn.sourceSpan alt)
                 "A case branch is redundant and can never be reached.")
           else
-            st.warnings
-        matrix1 =
-          if item.unconditional && Array.length row == nCols then
-            Array.snoc st.matrix row
-          else
-            st.matrix
+            s.warnings
       in
-        { matrix: matrix1, warnings: warns1 }
-
-    scanned = foldl step { matrix: [], warnings: acc0.warnings } rows
-    acc1 = acc0 { warnings = scanned.warnings }
-  in
-    if hasPartial || nCols == 0 then
-      acc1
-    else
-      -- 2. Check exhaustivity: try to synthesize a counterexample not covered by `scanned.matrix`
-      case findMissing ctx.ctorEnv 512 scanned.matrix scrTys of
-        Nothing -> acc1
-        Just witness ->
+        if item.unconditional && validLen then
           let
-            patStr = Pure.joinStrings " " (map formatPat witness)
-            msg =
-              "A case expression could not be determined to cover all inputs.\n"
-                <> "The following additional cases are required to cover all inputs:\n\n  "
-                <> patStr
-                <> "\n\nAlternatively, add a Partial constraint to the type of the enclosing value."
-            err = mkErrorAt "PartialCase" ctx.modKey ctx.filePath caseAnn.sourceSpan msg
+            allW = Array.all isWildPat row
+            col0 = Array.head row
+            hasW0 = s.hasCol0Wild || case col0 of
+              Just PWild -> true
+              _ -> false
+            heads1 = case (case col0 of
+              Just p0 -> col0HeadKey p0
+              Nothing -> Nothing) of
+              Just hk -> if Set.member hk s.seenCol0Heads then s.seenCol0Heads else Set.insert hk s.seenCol0Heads
+              Nothing -> s.seenCol0Heads
+            flatUpdate =
+              if nCols == 1 && s.flatSingle then
+                case col0 of
+                  Just (PCtor tk ck _ args) | Array.all isWildPat args ->
+                    case s.flatCtorType of
+                      Nothing ->
+                        if s.hasBoolT || s.hasBoolF then
+                          { flatSingle: false, flatCtorType: Nothing, flatCtors: s.flatCtors, flatCtorCount: s.flatCtorCount, hasBoolT: s.hasBoolT, hasBoolF: s.hasBoolF }
+                        else
+                          { flatSingle: true, flatCtorType: Just tk, flatCtors: Set.singleton ck, flatCtorCount: 1, hasBoolT: false, hasBoolF: false }
+                      Just tk0 | tk0 == tk ->
+                        if Set.member ck s.flatCtors then
+                          { flatSingle: true, flatCtorType: s.flatCtorType, flatCtors: s.flatCtors, flatCtorCount: s.flatCtorCount, hasBoolT: false, hasBoolF: false }
+                        else
+                          { flatSingle: true, flatCtorType: s.flatCtorType, flatCtors: Set.insert ck s.flatCtors, flatCtorCount: s.flatCtorCount + 1, hasBoolT: false, hasBoolF: false }
+                      _ ->
+                        { flatSingle: false, flatCtorType: Nothing, flatCtors: s.flatCtors, flatCtorCount: s.flatCtorCount, hasBoolT: s.hasBoolT, hasBoolF: s.hasBoolF }
+                  Just (PBool b) ->
+                    case s.flatCtorType of
+                      Nothing ->
+                        { flatSingle: true, flatCtorType: Nothing, flatCtors: s.flatCtors, flatCtorCount: s.flatCtorCount, hasBoolT: s.hasBoolT || b, hasBoolF: s.hasBoolF || not b }
+                      Just _ ->
+                        { flatSingle: false, flatCtorType: Nothing, flatCtors: s.flatCtors, flatCtorCount: s.flatCtorCount, hasBoolT: s.hasBoolT, hasBoolF: s.hasBoolF }
+                  Just PWild ->
+                    { flatSingle: true, flatCtorType: s.flatCtorType, flatCtors: s.flatCtors, flatCtorCount: s.flatCtorCount, hasBoolT: s.hasBoolT, hasBoolF: s.hasBoolF }
+                  _ ->
+                    { flatSingle: false, flatCtorType: Nothing, flatCtors: s.flatCtors, flatCtorCount: s.flatCtorCount, hasBoolT: s.hasBoolT, hasBoolF: s.hasBoolF }
+              else
+                { flatSingle: false, flatCtorType: Nothing, flatCtors: s.flatCtors, flatCtorCount: s.flatCtorCount, hasBoolT: s.hasBoolT, hasBoolF: s.hasBoolF }
           in
-            acc1 { errors = Array.snoc acc1.errors err }
+            { matBuf: pushBuf s.matBuf row
+            , rowCount: s.rowCount + 1
+            , coveredAll: s.coveredAll || allW
+            , hasCol0Wild: hasW0
+            , seenCol0Heads: heads1
+            , flatSingle: flatUpdate.flatSingle
+            , flatCtorType: flatUpdate.flatCtorType
+            , flatCtors: flatUpdate.flatCtors
+            , flatCtorCount: flatUpdate.flatCtorCount
+            , hasBoolT: flatUpdate.hasBoolT
+            , hasBoolF: flatUpdate.hasBoolF
+            , warnings: warns1
+            , cache: c1
+            }
+        else
+          s { warnings = warns1, cache = c1 }
+
+    initScan =
+      { matBuf: emptyBuf
+      , rowCount: 0
+      , coveredAll: false
+      , hasCol0Wild: false
+      , seenCol0Heads: Set.empty
+      , flatSingle: nCols == 1
+      , flatCtorType: Nothing
+      , flatCtors: Set.empty
+      , flatCtorCount: 0
+      , hasBoolT: false
+      , hasBoolF: false
+      , warnings: st0.warnings
+      , cache: st0.ctorCache
+      }
+
+    scanned = foldl step initScan rows
+    st1 = st0 { warnings = scanned.warnings, ctorCache = scanned.cache }
+  in
+    if hasPartial || nCols == 0 || scanned.coveredAll then
+      st1
+    else
+      -- O(1) flat single-column exhaustivity fast path
+      let
+        Tuple fastExhaustive cFast =
+          if nCols == 1 && scanned.flatSingle then
+            if scanned.hasBoolT && scanned.hasBoolF then
+              Tuple true scanned.cache
+            else case scanned.flatCtorType of
+              Just tk ->
+                let
+                  c' = ensureCtorKey ctx scanned.cache tk
+                  ls = makeLookup ctx c'
+                in
+                  case ls tk of
+                    Just sigs -> Tuple (scanned.flatCtorCount >= Array.length sigs) c'
+                    Nothing -> Tuple false c'
+              Nothing -> Tuple false scanned.cache
+          else
+            Tuple false scanned.cache
+      in
+        if fastExhaustive then
+          st1 { ctorCache = cFast }
+        else
+          let
+            mat = finishBuf scanned.matBuf
+            scrTys = map exprType scrs
+            c2 = ensureScrCtors ctx (foldl (ensureRowCtors ctx) cFast mat) scrTys
+            ls = makeLookup ctx c2
+            st2 = st1 { ctorCache = c2 }
+          in
+            case findMissing ls 512 mat scrTys of
+              Nothing -> st2
+              Just witness ->
+                if ctx.onlyPartial then
+                  st2 { hasError = true }
+                else
+                  let
+                    patStr = Pure.joinStrings " " (map formatPat witness)
+                    msg =
+                      "A case expression could not be determined to cover all inputs.\n"
+                        <> "The following additional cases are required to cover all inputs:\n\n  "
+                        <> patStr
+                        <> "\n\nAlternatively, add a Partial constraint to the type of the enclosing value."
+                    err = mkErrorAt "PartialCase" ctx.modKey ctx.filePath caseAnn.sourceSpan msg
+                  in
+                    st2 { errors = pushBuf st2.errors err, hasError = true }
 
 simplifyBinder :: String -> Binder -> Pat
 simplifyBinder modKey = case _ of
@@ -631,8 +1006,8 @@ data ColKind
   | CKRec (Array String)
   | CKOpen
 
-classifyCol :: CtorEnv -> Matrix -> Maybe CoreFnType -> ColKind
-classifyCol ctorEnv matrix mScrTy =
+classifyCol :: LookupSigs -> Matrix -> Maybe CoreFnType -> ColKind
+classifyCol lookupSig matrix mScrTy =
   let
     firstHeads = Array.mapMaybe Array.head matrix
     fromRows =
@@ -642,7 +1017,7 @@ classifyCol ctorEnv matrix mScrTy =
             PWild -> CKNone
             PBool _ -> CKBool
             PCtor tk _ _ _ ->
-              case Map.lookup tk ctorEnv of
+              case lookupSig tk of
                 Just sigs -> CKCtor tk sigs
                 Nothing -> CKOpen
             PRec fs -> CKRec (map (\(Tuple k _) -> k) fs)
@@ -661,8 +1036,8 @@ classifyCol ctorEnv matrix mScrTy =
         case mScrTy of
           Just CFBoolean -> CKBool
           Just (CFAdt fqn _) ->
-            let tk = Pure.joinStrings "." fqn
-            in case Map.lookup tk ctorEnv of
+            let tk = modKeyFast fqn
+            in case lookupSig tk of
               Just sigs -> CKCtor tk sigs
               Nothing -> CKOpen
           _ -> CKNone
@@ -673,8 +1048,8 @@ mergeKeys a b =
   foldl (\acc k -> if Array.elem k acc then acc else Array.snoc acc k) a b
 
 -- | Is pattern vector `q` useful (i.e. matches at least one value not matched by `matrix`)?
-isUseful :: CtorEnv -> Int -> Matrix -> Array Pat -> Boolean
-isUseful ctorEnv fuel matrix q =
+isUseful :: LookupSigs -> Int -> Matrix -> Array Pat -> Boolean
+isUseful lookupSig fuel matrix q =
   if fuel <= 0 then true
   else if Array.null matrix then true
   else
@@ -683,27 +1058,27 @@ isUseful ctorEnv fuel matrix q =
       Just { head: q0, tail: qRest } ->
         case q0 of
           PBool b ->
-            isUseful ctorEnv (fuel - 1) (specializeBool b matrix) qRest
+            isUseful lookupSig (fuel - 1) (specializeBool b matrix) qRest
           PCtor _ ck _ args ->
-            isUseful ctorEnv (fuel - 1) (specializeCtor ck (Array.length args) matrix) (args <> qRest)
+            isUseful lookupSig (fuel - 1) (specializeCtor ck (Array.length args) matrix) (args <> qRest)
           PLit lk _ ->
-            isUseful ctorEnv (fuel - 1) (specializeLit lk matrix) qRest
+            isUseful lookupSig (fuel - 1) (specializeLit lk matrix) qRest
           PArr elems ->
-            isUseful ctorEnv (fuel - 1) (specializeArr (Array.length elems) matrix) (elems <> qRest)
+            isUseful lookupSig (fuel - 1) (specializeArr (Array.length elems) matrix) (elems <> qRest)
           PRec fs ->
             let
               keys = collectRecKeys matrix (map (\(Tuple k _) -> k) fs)
               rowFields = extractRecRow keys fs
             in
-              isUseful ctorEnv (fuel - 1) (specializeRec keys matrix) (rowFields <> qRest)
+              isUseful lookupSig (fuel - 1) (specializeRec keys matrix) (rowFields <> qRest)
           PWild ->
-            case classifyCol ctorEnv matrix Nothing of
+            case classifyCol lookupSig matrix Nothing of
               CKBool ->
                 if hasBool true matrix && hasBool false matrix then
-                  isUseful ctorEnv (fuel - 1) (specializeBool true matrix) qRest
-                    || isUseful ctorEnv (fuel - 1) (specializeBool false matrix) qRest
+                  isUseful lookupSig (fuel - 1) (specializeBool true matrix) qRest
+                    || isUseful lookupSig (fuel - 1) (specializeBool false matrix) qRest
                 else
-                  isUseful ctorEnv (fuel - 1) (defaultMatrix matrix) qRest
+                  isUseful lookupSig (fuel - 1) (defaultMatrix matrix) qRest
               CKCtor _ sigs ->
                 if Array.null sigs then
                   false
@@ -711,20 +1086,20 @@ isUseful ctorEnv fuel matrix q =
                   Array.any
                     (\sig ->
                       let wildArgs = Array.replicate sig.arity PWild
-                      in isUseful ctorEnv (fuel - 1) (specializeCtor sig.key sig.arity matrix) (wildArgs <> qRest)
+                      in isUseful lookupSig (fuel - 1) (specializeCtor sig.key sig.arity matrix) (wildArgs <> qRest)
                     )
                     sigs
                 else
-                  isUseful ctorEnv (fuel - 1) (defaultMatrix matrix) qRest
+                  isUseful lookupSig (fuel - 1) (defaultMatrix matrix) qRest
               CKRec keys ->
                 let wildFields = Array.replicate (Array.length keys) PWild
-                in isUseful ctorEnv (fuel - 1) (specializeRec keys matrix) (wildFields <> qRest)
+                in isUseful lookupSig (fuel - 1) (specializeRec keys matrix) (wildFields <> qRest)
               _ ->
-                isUseful ctorEnv (fuel - 1) (defaultMatrix matrix) qRest
+                isUseful lookupSig (fuel - 1) (defaultMatrix matrix) qRest
 
 -- | Synthesize a counterexample pattern vector not matched by `matrix`, or `Nothing` if exhaustive.
-findMissing :: CtorEnv -> Int -> Matrix -> Array (Maybe CoreFnType) -> Maybe (Array Pat)
-findMissing ctorEnv fuel matrix scrTys =
+findMissing :: LookupSigs -> Int -> Matrix -> Array (Maybe CoreFnType) -> Maybe (Array Pat)
+findMissing lookupSig fuel matrix scrTys =
   if fuel <= 0 then Nothing
   else
     let n = Array.length scrTys
@@ -732,8 +1107,7 @@ findMissing ctorEnv fuel matrix scrTys =
       if n == 0 then
         if Array.null matrix then Just [] else Nothing
       else if Array.null matrix then
-        -- Empty matrix: check if any scrutinee is uninhabited (0-ctor ADT like `Void`)
-        if anyUninhabited ctorEnv scrTys then Nothing
+        if anyUninhabited lookupSig scrTys then Nothing
         else Just (Array.replicate n PWild)
       else
         let
@@ -742,17 +1116,17 @@ findMissing ctorEnv fuel matrix scrTys =
             Nothing -> Nothing
           restTys = Array.drop 1 scrTys
         in
-          case classifyCol ctorEnv matrix mTy0 of
+          case classifyCol lookupSig matrix mTy0 of
             CKBool ->
               if hasBool true matrix && hasBool false matrix then
-                case findMissing ctorEnv (fuel - 1) (specializeBool true matrix) restTys of
+                case findMissing lookupSig (fuel - 1) (specializeBool true matrix) restTys of
                   Just rest -> Just (Array.cons (PBool true) rest)
                   Nothing ->
-                    case findMissing ctorEnv (fuel - 1) (specializeBool false matrix) restTys of
+                    case findMissing lookupSig (fuel - 1) (specializeBool false matrix) restTys of
                       Just rest -> Just (Array.cons (PBool false) rest)
                       Nothing -> Nothing
               else
-                case findMissing ctorEnv (fuel - 1) (defaultMatrix matrix) restTys of
+                case findMissing lookupSig (fuel - 1) (defaultMatrix matrix) restTys of
                   Nothing -> Nothing
                   Just rest ->
                     let missingB = if not (hasBool true matrix) then true else false
@@ -760,12 +1134,11 @@ findMissing ctorEnv fuel matrix scrTys =
 
             CKCtor tk sigs ->
               if Array.null sigs then
-                -- Uninhabited type (e.g. `data Void`): 0 cases required!
                 Nothing
               else if allCtorsPresent sigs matrix then
-                findFirstMissingCtor ctorEnv (fuel - 1) tk matrix restTys sigs 0
+                findFirstMissingCtor lookupSig (fuel - 1) tk matrix restTys sigs 0
               else
-                case findMissing ctorEnv (fuel - 1) (defaultMatrix matrix) restTys of
+                case findMissing lookupSig (fuel - 1) (defaultMatrix matrix) restTys of
                   Nothing -> Nothing
                   Just rest ->
                     let
@@ -782,7 +1155,7 @@ findMissing ctorEnv fuel matrix scrTys =
               let
                 subTys = Array.replicate (Array.length keys) Nothing <> restTys
               in
-                case findMissing ctorEnv (fuel - 1) (specializeRec keys matrix) subTys of
+                case findMissing lookupSig (fuel - 1) (specializeRec keys matrix) subTys of
                   Nothing -> Nothing
                   Just res ->
                     let
@@ -793,12 +1166,12 @@ findMissing ctorEnv fuel matrix scrTys =
                       Just (Array.cons (PRec fieldPats) tailPats)
 
             _ ->
-              case findMissing ctorEnv (fuel - 1) (defaultMatrix matrix) restTys of
+              case findMissing lookupSig (fuel - 1) (defaultMatrix matrix) restTys of
                 Nothing -> Nothing
                 Just rest -> Just (Array.cons PWild rest)
 
 findFirstMissingCtor
-  :: CtorEnv
+  :: LookupSigs
   -> Int
   -> String
   -> Matrix
@@ -806,14 +1179,14 @@ findFirstMissingCtor
   -> Array CtorSig
   -> Int
   -> Maybe (Array Pat)
-findFirstMissingCtor ctorEnv fuel tk matrix restTys sigs idx =
+findFirstMissingCtor lookupSig fuel tk matrix restTys sigs idx =
   case Array.index sigs idx of
     Nothing -> Nothing
     Just sig ->
       let
         subTys = Array.replicate sig.arity Nothing <> restTys
       in
-        case findMissing ctorEnv fuel (specializeCtor sig.key sig.arity matrix) subTys of
+        case findMissing lookupSig fuel (specializeCtor sig.key sig.arity matrix) subTys of
           Just res ->
             let
               ctorArgs = Array.take sig.arity res
@@ -821,14 +1194,14 @@ findFirstMissingCtor ctorEnv fuel tk matrix restTys sigs idx =
             in
               Just (Array.cons (PCtor tk sig.key sig.display ctorArgs) tailPats)
           Nothing ->
-            findFirstMissingCtor ctorEnv fuel tk matrix restTys sigs (idx + 1)
+            findFirstMissingCtor lookupSig fuel tk matrix restTys sigs (idx + 1)
 
-anyUninhabited :: CtorEnv -> Array (Maybe CoreFnType) -> Boolean
-anyUninhabited ctorEnv =
+anyUninhabited :: LookupSigs -> Array (Maybe CoreFnType) -> Boolean
+anyUninhabited lookupSig =
   Array.any
     (\mTy -> case mTy of
       Just (CFAdt fqn _) ->
-        case Map.lookup (Pure.joinStrings "." fqn) ctorEnv of
+        case lookupSig (modKeyFast fqn) of
           Just sigs -> Array.null sigs
           Nothing -> false
       _ -> false
@@ -842,7 +1215,7 @@ hasBool b =
       _ -> false
     )
 
-presentCtorKeys :: Matrix -> Set.Set String
+presentCtorKeys :: Matrix -> Set String
 presentCtorKeys =
   foldl
     (\s row -> case Array.head row of

@@ -1,11 +1,16 @@
 module Mu.Check
-  ( CheckOutput
+  ( CheckOptions
+  , ParMapFn(..)
+  , defaultCheckOptions
+  , CheckOutput
   , GlobalEnv
   , emptyGlobalEnv
   , extendGlobalEnv
   , checkModule
   , checkModuleWithPerf
   , checkModuleWithOpts
+  , checkModuleWithCheckOpts
+  , checkModuleWithPar
   ) where
 
 import Prelude
@@ -20,19 +25,19 @@ import Data.Set (Set)
 import Data.Set as Set
 import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
-import Mu.Check.Exhaustivity (CtorEnv, buildCtorEnv, checkModuleExhaustivity, exprHasPartialCase)
+import Mu.Check.Exhaustivity (checkExprPartialWithIfaces, checkModuleExhaustivity)
 import Mu.Check.SCC (SCC(..), computeSCCs, freeVarsExpr, freeVarsExprIn)
 import Mu.Check.Warnings (checkModuleWarnings)
 import Mu.CoreFn.Optimize (optimizeCoreFnDeclsWithOpts)
 import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ClassDecl, ConstructorType(..), CoreFnType(..), DataConstructor, DataDecl, Expr(..), Literal(..), Meta(..), Module, ModuleName, NewtypeCFInfo, Qualified(..), SourceSpan, emptyAnn, typedAnn, unwrapCoreFnType)
 import Mu.Diagnostic (Diagnostic, diagnosticFromErrorString)
-import Mu.Pure (MuPerfOps, PtrMemo, emptyBuf, finishBuf, joinStrings, purePerfOps, pushBuf)
+import Mu.Pure (MuPerfOps, PtrMemo, emptyBuf, finishBuf, joinStrings, purePerfOps, purePtrMemo, pushBuf)
 import Mu.Module.Interface (ClassFunDep, ClassInfo, CtorInfo, InstanceInfo, ModuleInterface, NewtypeInfo, OpInfo, TypeSynInfo, VarBinding)
 import Mu.Syntax.Ast (Associativity(..), CaseBranch, ClassMemberDecl, ConstraintExpr, DataCtorDecl, Decl(..), ExportItem(..), FunDep, ImportDecl, ImportItem(..), InstanceMethodDecl, LetBinding(..), SurfaceBinder(..), SurfaceExpr(..), SurfaceModule, TypeExpr(..))
 import Mu.Syntax.Desugar (desugarBinder, desugarExpr, desugarLetBinding)
-import Mu.Type.Entailment (DictCache, GivenDict, InstanceIndex, appendInstances, emptyDictCacheWith, finishDictCache, improveConstraints, indexInstances, isPrimMagicConstraint, prependInstances, solveConstraintCached, sortFieldsByName)
-import Mu.Type.Types (TyConstraint, Scheme, Subst, Ty(..), applySubst, derefMeta, emptySubst, freeMetas, freeRigidVars, mkAdtApp, monoScheme, schemeToCoreFnMemoWithSize, schemeToCoreFnWith, showConstraint, substRigid, substRigidConstraint, tyToCoreFn, tyToCoreFnMemoWithSize, tyToCoreFnWith)
-import Mu.Type.Unify (UnifyState, emptyUnifyState, freshMeta, freshName, generalizeLocal, generalizeLocalWithConstraints, generalizeWithConstraints, instantiate, instantiateWithArgs, unify)
+import Mu.Type.Entailment (DictCache, GivenDict, InstanceIndex, appendInstances, emptyDictCacheWithOpts, emptyDictCacheWithPrefix, finishDictCache, improveConstraints, indexInstances, isPrimMagicConstraint, prepareExpandedGivens, prependInstances, solveConstraintCached, solveConstraintCachedExpanded, sortFieldsByName)
+import Mu.Type.Types (TyConstraint, Scheme, Subst, Ty(..), applySubst, derefMeta, emptySubst, freeMetas, freeRigidVars, mkAdtApp, monoScheme, schemeHasAny, schemeToCoreFnMemoWithSize, schemeToCoreFnWith, showConstraint, substRigid, substRigidConstraint, tyToCoreFn, tyToCoreFnMemoWithSize, tyToCoreFnWith)
+import Mu.Type.Unify (UnifyState, emptyUnifyStateWith, freshMeta, freshName, generalizeLocal, generalizeLocalWithConstraints, generalizeWithConstraints, instantiate, instantiateWithArgs, unify, walk)
 
 type CheckOutput =
   { coreModule :: Module
@@ -221,9 +226,24 @@ type CheckCtx =
   , instances :: InstanceIndex
   , newtypes :: Map String { typeVars :: Array String, fieldType :: Ty }
   , newtypesCF :: Map String (Array NewtypeCFInfo)
-  , ctorEnv :: CtorEnv
+  , checkPartialExpr :: Expr -> Boolean
   , perf :: MuPerfOps
   , sizeMemo :: PtrMemo
+  , groundMemo :: PtrMemo
+  , skipExprTypes :: Boolean
+  }
+
+type CheckOptions =
+  { skipSourceUsage :: Boolean
+  , skipCoreFnOpt :: Boolean
+  , skipExprTypes :: Boolean
+  }
+
+defaultCheckOptions :: CheckOptions
+defaultCheckOptions =
+  { skipSourceUsage: false
+  , skipCoreFnOpt: false
+  , skipExprTypes: false
   }
 
 type ZonkCtx =
@@ -232,12 +252,14 @@ type ZonkCtx =
   , metaNames :: Map Int String
   , classMap :: Map String ClassInfo
   , givens :: Array GivenDict
+  , expandedGivens :: Array GivenDict
   , instances :: InstanceIndex
   , forbidNames :: Set String
   , newtypesCF :: Map String (Array NewtypeCFInfo)
   , newPtrMemo :: Int -> PtrMemo
   , tyMemo :: PtrMemo
   , sizeMemo :: PtrMemo
+  , skipExprTypes :: Boolean
   }
 
 -- | Full module checker returning structured `Diagnostic` errors & warnings
@@ -249,8 +271,17 @@ checkModuleWithPerf :: MuPerfOps -> Map String ModuleInterface -> GlobalEnv -> S
 checkModuleWithPerf = checkModuleWithOpts false
 
 checkModuleWithOpts :: Boolean -> MuPerfOps -> Map String ModuleInterface -> GlobalEnv -> String -> SurfaceModule -> Either (Array Diagnostic) CheckOutput
-checkModuleWithOpts skipSourceUsage perf depIfaces globalEnv modulePath surf =
-  case checkModuleCore skipSourceUsage perf depIfaces globalEnv modulePath surf of
+checkModuleWithOpts skipSourceUsage =
+  checkModuleWithCheckOpts (defaultCheckOptions { skipSourceUsage = skipSourceUsage })
+
+newtype ParMapFn = ParMapFn (forall a b. (a -> b) -> Array a -> Array b)
+
+checkModuleWithCheckOpts :: CheckOptions -> MuPerfOps -> Map String ModuleInterface -> GlobalEnv -> String -> SurfaceModule -> Either (Array Diagnostic) CheckOutput
+checkModuleWithCheckOpts = checkModuleWithPar (ParMapFn map)
+
+checkModuleWithPar :: ParMapFn -> CheckOptions -> MuPerfOps -> Map String ModuleInterface -> GlobalEnv -> String -> SurfaceModule -> Either (Array Diagnostic) CheckOutput
+checkModuleWithPar parMapFn checkOpts perf depIfaces globalEnv modulePath surf =
+  case checkModuleCore parMapFn checkOpts perf depIfaces globalEnv modulePath surf of
     Left errMsg ->
       Left [ diagnosticFromErrorString (Just (modNameKey surf.name)) (Just modulePath) errMsg ]
     Right raw ->
@@ -273,7 +304,8 @@ checkModuleWithOpts skipSourceUsage perf depIfaces globalEnv modulePath surf =
               }
 
 checkModuleCore
-  :: Boolean
+  :: ParMapFn
+  -> CheckOptions
   -> MuPerfOps
   -> Map String ModuleInterface
   -> GlobalEnv
@@ -288,7 +320,7 @@ checkModuleCore
        , localCtorMap :: Map String CtorInfo
        , checkedBinds :: Array Bind
        }
-checkModuleCore skipSourceUsage perf depIfaces globalEnv modulePath surf = do
+checkModuleCore (ParMapFn parMapSub) checkOpts perf depIfaces globalEnv modulePath surf = do
   -- Pass 0: resolve imports from compiled dependencies (O(1) global classes/instances)
   imported <- resolveImports depIfaces globalEnv surf.imports
 
@@ -461,23 +493,29 @@ checkModuleCore skipSourceUsage perf depIfaces globalEnv modulePath surf = do
         ntResults
 
     allNewtypesCF :: Map String (Array NewtypeCFInfo)
-    allNewtypesCF = insertNewtypeBatchCF globalEnv.newtypes localNewtypeInfos
+    allNewtypesCF =
+      if checkOpts.skipExprTypes then Map.empty
+      else insertNewtypeBatchCF globalEnv.newtypes localNewtypeInfos
 
     ntCtorBinds :: Array Bind
     ntCtorBinds =
       map
         (\r ->
-          let
-            coreTy = schemeToCoreFnWith allNewtypesCF emptySubst Map.empty r.ctorInfo.scheme
-            ann = typedAnn r.span coreTy Nothing
-            absExpr = Abs (typedAnn r.span coreTy (Just IsNewtype)) "x" (Var (emptyAnn r.span) (Qualified Nothing "x"))
-          in
-            NonRec ann r.ctorName absExpr
+          if checkOpts.skipExprTypes then
+            NonRec (emptyAnn r.span) r.ctorName
+              (Abs (metaAnn r.span (Just IsNewtype)) "x" (Var (emptyAnn r.span) (Qualified Nothing "x")))
+          else
+            let
+              coreTy = schemeToCoreFnWith allNewtypesCF emptySubst Map.empty r.ctorInfo.scheme
+              ann = typedAnn r.span coreTy Nothing
+              absExpr = Abs (typedAnn r.span coreTy (Just IsNewtype)) "x" (Var (emptyAnn r.span) (Qualified Nothing "x"))
+            in
+              NonRec ann r.ctorName absExpr
         )
         ntResults
 
   -- Lower ADTs -> DataDecls, Constructor Binds, CtorInfos (with fused newtype unwrapping)
-  adtResults <- traverseEither (lowerDataDecl allNewtypesCF typeCtx) dataDeclsRaw
+  adtResults <- traverseEither (lowerDataDecl checkOpts.skipExprTypes allNewtypesCF typeCtx) dataDeclsRaw
 
   let
     coreDataDecls :: Array DataDecl
@@ -500,7 +538,7 @@ checkModuleCore skipSourceUsage perf depIfaces globalEnv modulePath surf = do
     ctorsMap = Map.union localCtorMap imported.ctors
 
   -- Lower class declarations (two-step so local superclasses can reference local classes)
-  classResults <- traverseEither (lowerClassDecl allNewtypesCF typeCtx) classDeclsRaw
+  classResults <- traverseEither (lowerClassDecl checkOpts.skipExprTypes allNewtypesCF typeCtx) classDeclsRaw
   let
     coreClassDecls :: Array ClassDecl
     coreClassDecls = map (\r -> r.classDecl) classResults
@@ -521,7 +559,7 @@ checkModuleCore skipSourceUsage perf depIfaces globalEnv modulePath surf = do
     typeCtxFull = typeCtx { classes = classesMap }
 
   -- Lower foreign imports
-  foreignEntries <- traverseEither (lowerForeign allNewtypesCF typeCtxFull) foreignDeclsRaw
+  foreignEntries <- traverseEither (lowerForeign checkOpts.skipExprTypes allNewtypesCF typeCtxFull) foreignDeclsRaw
   let
     foreignBindings = foldl (insertForeignBinding surf.name) Map.empty foreignEntries
 
@@ -672,20 +710,91 @@ checkModuleCore skipSourceUsage perf depIfaces globalEnv modulePath surf = do
             Map.empty
             ntResults
       , newtypesCF: allNewtypesCF
-      , ctorEnv:
-          buildCtorEnv surf.name coreDataDecls localCtorMap
-            (Array.mapMaybe (\imp -> Map.lookup (modNameKey imp.moduleName) depIfaces) surf.imports)
+      , checkPartialExpr: checkExprPartialWithIfaces surf.name coreDataDecls localCtorMap depIfaces
       , perf
       , sizeMemo: perf.newPtrMemo 256
+      , groundMemo: perf.newPtrMemo 256
+      , skipExprTypes: checkOpts.skipExprTypes
       }
 
-  -- Pass 3: compute topological SCCs and typecheck top-level value declarations
+  -- Pass 3: split fully-annotated declarations (no `_` wildcards) out of typechecking SCCs
+  -- so each annotated binding checks independently in a tiny O(1) Subst (and in parallel on large modules).
   let
-    valMap = foldl (\m v -> Map.insert v.name v m) Map.empty desugaredVals
-    depNodes = map (\v -> { name: v.name, deps: freeVarsValueDecl surf.name v }) desugaredVals
-    sccs = computeSCCs depNodes
+    partVals =
+      foldl
+        (\acc v -> case Map.lookup v.name sigSchemes of
+          Just sc | not (schemeHasAny sc) ->
+            acc { ann = pushBuf acc.ann { decl: v, scheme: sc } }
+          _ ->
+            acc { unann = pushBuf acc.unann v }
+        )
+        { ann: emptyBuf, unann: emptyBuf }
+        desugaredVals
+    annotatedVals = finishBuf partVals.ann
+    unannotatedVals = finishBuf partVals.unann
+    baseCtxSeeded =
+      foldl
+        (\c item ->
+          let
+            binding =
+              { scheme: item.scheme
+              , qualified: Qualified (Just surf.name) item.decl.name
+              , meta: Nothing
+              }
+          in
+            c
+              { env = Map.insert item.decl.name binding c.env
+              , qEnv = qInsert surf.name item.decl.name binding c.qEnv
+              }
+        )
+        baseCtx
+        annotatedVals
+    initCache = emptyDictCacheWithOpts checkOpts.skipExprTypes perf surf.name allNewtypesCF
 
-  Tuple3 valueBinds ctxAfterVals cacheAfterVals <- checkTopSCCs baseCtx sigSchemes valMap sccs (emptyDictCacheWith perf surf.name allNewtypesCF)
+  Tuple3 unannBinds ctxAfterUnann cacheAfterUnann <-
+    if Array.null unannotatedVals then
+      Right (Tuple3 [] baseCtxSeeded initCache)
+    else
+      let
+        valMapUnann = foldl (\m v -> Map.insert v.name v m) Map.empty unannotatedVals
+        depNodes = map (\v -> { name: v.name, deps: freeVarsValueDecl surf.name v }) unannotatedVals
+        sccs = computeSCCs depNodes
+      in
+        checkTopSCCs baseCtxSeeded sigSchemes valMapUnann sccs initCache
+
+  Tuple3 annBinds extraDictBinds cacheAfterVals <-
+    if Array.length annotatedVals < 32 then do
+      Tuple bs c' <- checkAnnotatedChunk ctxAfterUnann annotatedVals cacheAfterUnann
+      Right (Tuple3 bs [] c')
+    else do
+      let
+        nChunks = min 8 (Array.length annotatedVals / 8)
+        chunks = splitRoundRobin nChunks annotatedVals
+        chunkInputs = Array.mapWithIndex (\ci items -> { ci, items }) chunks
+        chunkResults =
+          parMapSub
+            (\ch ->
+              if Array.null ch.items then Right { binds: [], dicts: [] }
+              else
+                let
+                  cCtx = ctxAfterUnann { sizeMemo = perf.newPtrMemo 128, groundMemo = perf.newPtrMemo 128 }
+                  cCache = emptyDictCacheWithPrefix ("$dict_p" <> show ch.ci <> "_") checkOpts.skipExprTypes perf surf.name allNewtypesCF
+                in
+                  case checkAnnotatedChunk cCtx ch.items cCache of
+                    Left err -> Left err
+                    Right (Tuple bs dc) -> Right { binds: bs, dicts: finishDictCache dc }
+            )
+            chunkInputs
+      collected <- traverseEither identity chunkResults
+      Right
+        (Tuple3
+          (Array.concatMap (\r -> r.binds) collected)
+          (Array.concatMap (\r -> r.dicts) collected)
+          cacheAfterUnann)
+
+  let
+    valueBinds = unannBinds <> annBinds
+    ctxAfterVals = ctxAfterUnann
 
   -- Pass 4: typecheck instance declarations and build dictionary records + superclass thunks
   let
@@ -721,8 +830,12 @@ checkModuleCore skipSourceUsage perf depIfaces globalEnv modulePath surf = do
         localInstances
         localOps
 
-    sortedValInstBinds = topoSortCoreBinds surf.name (finishDictCache cacheFinal <> instBinds <> valueBinds)
-    allDecls = optimizeCoreFnDeclsWithOpts skipSourceUsage perf surf.name (classBinds <> ctorBinds <> sortedValInstBinds)
+    sortedValInstBinds = topoSortCoreBinds surf.name (extraDictBinds <> finishDictCache cacheFinal <> instBinds <> valueBinds)
+    allDecls =
+      if checkOpts.skipCoreFnOpt then
+        classBinds <> ctorBinds <> sortedValInstBinds
+      else
+        optimizeCoreFnDeclsWithOpts checkOpts.skipSourceUsage perf surf.name (classBinds <> ctorBinds <> sortedValInstBinds)
     explicitImports =
       [ Tuple (emptyAnn surf.span) [ "Prim" ] ]
         <> map (\imp -> Tuple (emptyAnn imp.span) imp.moduleName) surf.imports
@@ -1462,7 +1575,7 @@ expandDeriveDecl typeCtx allClassesByFqn deriveInstances dataDecls ntDecls drv =
         Array.mapWithIndex
           (\i c -> { constraint: c, expr: Var (emptyAnn drv.span) (Qualified Nothing ("$dg_" <> show i)) })
           drvCs
-      probeCache = emptyDictCacheWith purePerfOps [] Map.empty
+      probeCache = emptyDictCacheWithOpts true purePerfOps [] Map.empty
       canSolveClass :: Array String -> Ty -> Boolean
       canSolveClass classFqn argTy =
         case solveConstraintCached drv.span emptySubst Map.empty allClassesByFqn drvGivens deriveInstances Set.empty { classFqn, args: [ argTy ] } probeCache of
@@ -2560,11 +2673,12 @@ lowerAllLocalSyns tctx synDecls =
 
 -- | Lower `data` declaration.
 lowerDataDecl
-  :: Map String (Array NewtypeCFInfo)
+  :: Boolean
+  -> Map String (Array NewtypeCFInfo)
   -> TypeLowerCtx
   -> { span :: SourceSpan, name :: String, vars :: Array String, ctors :: Array DataCtorDecl }
   -> Either String { dataDecl :: DataDecl, ctorBinds :: Array Bind, ctorInfos :: Array CtorInfo }
-lowerDataDecl ntByLast tctx decl = do
+lowerDataDecl skipExprTypes ntByLast tctx decl = do
   let
     ctorType = if Array.length decl.ctors == 1 then ProductType else SumType
     resTy = TAdt (Array.snoc tctx.modName decl.name) (map TRigid decl.vars)
@@ -2589,9 +2703,12 @@ lowerDataDecl ntByLast tctx decl = do
       fieldNames = Array.mapWithIndex (\i _ -> "value" <> show i) fieldTys
       ctorTy = foldr TFunc resTy fieldTys
       scheme = { vars: decl.vars, constraints: [], ty: ctorTy }
-      coreTy = schemeToCoreFnWith ntByLast emptySubst Map.empty scheme
-      coreFields = map (tyToCoreFnWith ntByLast emptySubst Map.empty) fieldTys
-      ann = typedAnn decl.span coreTy Nothing
+      coreFields =
+        if skipExprTypes then Array.replicate (Array.length fieldTys) CFAny
+        else map (tyToCoreFnWith ntByLast emptySubst Map.empty) fieldTys
+      ann =
+        if skipExprTypes then emptyAnn decl.span
+        else typedAnn decl.span (schemeToCoreFnWith ntByLast emptySubst Map.empty scheme) Nothing
       ctorBind = NonRec ann ctor.name (Constructor ann decl.name ctor.name fieldNames)
       info :: CtorInfo
       info =
@@ -2645,11 +2762,12 @@ lowerFunDeps vars fds =
 
 -- | Lower `class` declaration into `ClassDecl`, `<Class>$Dict`, and method accessors.
 lowerClassDecl
-  :: Map String (Array NewtypeCFInfo)
+  :: Boolean
+  -> Map String (Array NewtypeCFInfo)
   -> TypeLowerCtx
   -> { span :: SourceSpan, supers :: Array ConstraintExpr, name :: String, vars :: Array String, fundeps :: Array FunDep, members :: Array ClassMemberDecl }
   -> Either String { classDecl :: ClassDecl, binds :: Array Bind, info :: ClassInfo, methodBindings :: Map String VarBinding }
-lowerClassDecl ntByLast tctx decl = do
+lowerClassDecl skipExprTypes ntByLast tctx decl = do
   let
     rigids = Set.fromFoldable decl.vars
     classFqn = Array.snoc tctx.modName decl.name
@@ -2678,37 +2796,51 @@ lowerClassDecl ntByLast tctx decl = do
 
     classDecl :: ClassDecl
     classDecl =
-      { name: decl.name
-      , typeVars: decl.vars
-      , superclasses: map (\c -> Tuple c.classFqn (map (tyToCoreFnWith ntByLast emptySubst Map.empty) c.args)) superCs
-      , methods: map (\m -> Tuple m.name (tyToCoreFnWith ntByLast emptySubst Map.empty m.rawTy)) memberPairs
-      }
+      if skipExprTypes then
+        { name: decl.name, typeVars: decl.vars, superclasses: [], methods: [] }
+      else
+        { name: decl.name
+        , typeVars: decl.vars
+        , superclasses: map (\c -> Tuple c.classFqn (map (tyToCoreFnWith ntByLast emptySubst Map.empty) c.args)) superCs
+        , methods: map (\m -> Tuple m.name (tyToCoreFnWith ntByLast emptySubst Map.empty m.rawTy)) memberPairs
+        }
 
     -- Build `<Class>$Dict :: forall vars. { methods..., Super0 :: Unit -> Super ... } -> Class vars`
-    methodRowFields = map (\m -> Tuple m.name (tyToCoreFnWith ntByLast emptySubst Map.empty m.rawTy)) memberPairs
-    superRowFields =
-      Array.mapWithIndex
-        (\idx sc ->
-          let
-            sname = case Array.last sc.classFqn of
-              Just s -> s <> show idx
-              Nothing -> "Super" <> show idx
-            sTy = CFFunc [ CFRecord (CFRow [] Nothing) ] (CFAdt sc.classFqn (map (tyToCoreFnWith ntByLast emptySubst Map.empty) sc.args))
-          in
-            Tuple sname sTy
-        )
-        superCs
-    dictRecTy = CFRecord (CFRow (methodRowFields <> superRowFields) Nothing)
-    dictAdtTy = CFAdt classFqn (map CFTypeVar decl.vars)
-    dictFnTy = CFFunc [ dictRecTy ] dictAdtTy
-    dictCtorFullTy = if Array.null decl.vars then dictFnTy else CFForAll decl.vars dictFnTy
+    dictRecTy =
+      let
+        methodRowFields = map (\m -> Tuple m.name (tyToCoreFnWith ntByLast emptySubst Map.empty m.rawTy)) memberPairs
+        superRowFields =
+          Array.mapWithIndex
+            (\idx sc ->
+              let
+                sname = case Array.last sc.classFqn of
+                  Just s -> s <> show idx
+                  Nothing -> "Super" <> show idx
+                sTy = CFFunc [ CFRecord (CFRow [] Nothing) ] (CFAdt sc.classFqn (map (tyToCoreFnWith ntByLast emptySubst Map.empty) sc.args))
+              in
+                Tuple sname sTy
+            )
+            superCs
+      in
+        CFRecord (CFRow (methodRowFields <> superRowFields) Nothing)
 
     dictBind :: Bind
     dictBind =
-      NonRec
-        (typedAnn decl.span dictCtorFullTy (Just IsTypeClassConstructor))
-        dictCtorName
-        (Abs (typedAnn decl.span dictCtorFullTy (Just IsNewtype)) "x" (Var (emptyAnn decl.span) (Qualified Nothing "x")))
+      if skipExprTypes then
+        NonRec
+          (metaAnn decl.span (Just IsTypeClassConstructor))
+          dictCtorName
+          (Abs (metaAnn decl.span (Just IsNewtype)) "x" (Var (emptyAnn decl.span) (Qualified Nothing "x")))
+      else
+        let
+          dictAdtTy = CFAdt classFqn (map CFTypeVar decl.vars)
+          dictFnTy = CFFunc [ dictRecTy ] dictAdtTy
+          dictCtorFullTy = if Array.null decl.vars then dictFnTy else CFForAll decl.vars dictFnTy
+        in
+          NonRec
+            (typedAnn decl.span dictCtorFullTy (Just IsTypeClassConstructor))
+            dictCtorName
+            (Abs (typedAnn decl.span dictCtorFullTy (Just IsNewtype)) "x" (Var (emptyAnn decl.span) (Qualified Nothing "x")))
 
     selfConstraint :: TyConstraint
     selfConstraint = { classFqn, args: map TRigid decl.vars }
@@ -2718,24 +2850,43 @@ lowerClassDecl ntByLast tctx decl = do
       let
         scheme :: Scheme
         scheme = { vars: decl.vars <> m.mVars, constraints: Array.cons selfConstraint m.mCs, ty: m.bodyTy }
-        fullCoreTy = schemeToCoreFnWith ntByLast emptySubst Map.empty scheme
-        methodCoreTy = tyToCoreFnWith ntByLast emptySubst Map.empty m.rawTy
         dictQ = Qualified (Just tctx.modName) dictCtorName
         body =
-          Abs (typedAnn m.span fullCoreTy Nothing) "dict"
-            (Case (emptyAnn m.span) [ Var (emptyAnn m.span) (Qualified Nothing "dict") ]
-              [ CaseAlternative
-                  [ ConstructorBinder
-                      (emptyAnn m.span) { meta = Just IsNewtype }
-                      dictQ
-                      dictQ
-                      [ VarBinder (emptyAnn m.span) "v" ]
+          if skipExprTypes then
+            Abs (emptyAnn m.span) "dict"
+              (Case (emptyAnn m.span) [ Var (emptyAnn m.span) (Qualified Nothing "dict") ]
+                [ CaseAlternative
+                    [ ConstructorBinder
+                        (emptyAnn m.span) { meta = Just IsNewtype }
+                        dictQ
+                        dictQ
+                        [ VarBinder (emptyAnn m.span) "v" ]
+                    ]
+                    (Right (Accessor (emptyAnn m.span) m.name (Var (emptyAnn m.span) (Qualified Nothing "v"))))
+                ]
+              )
+          else
+            let
+              fullCoreTy = schemeToCoreFnWith ntByLast emptySubst Map.empty scheme
+              methodCoreTy = tyToCoreFnWith ntByLast emptySubst Map.empty m.rawTy
+            in
+              Abs (typedAnn m.span fullCoreTy Nothing) "dict"
+                (Case (emptyAnn m.span) [ Var (emptyAnn m.span) (Qualified Nothing "dict") ]
+                  [ CaseAlternative
+                      [ ConstructorBinder
+                          (emptyAnn m.span) { meta = Just IsNewtype }
+                          dictQ
+                          dictQ
+                          [ VarBinder (emptyAnn m.span) "v" ]
+                      ]
+                      (Right (Accessor (typedAnn m.span methodCoreTy Nothing) m.name (Var (typedAnn m.span dictRecTy Nothing) (Qualified Nothing "v"))))
                   ]
-                  (Right (Accessor (typedAnn m.span methodCoreTy Nothing) m.name (Var (typedAnn m.span dictRecTy Nothing) (Qualified Nothing "v"))))
-              ]
-            )
+                )
+        bindAnn =
+          if skipExprTypes then emptyAnn m.span
+          else typedAnn m.span (schemeToCoreFnWith ntByLast emptySubst Map.empty scheme) Nothing
       in
-        { bind: NonRec (typedAnn m.span fullCoreTy Nothing) m.name body
+        { bind: NonRec bindAnn m.name body
         , binding: Tuple m.name { scheme, qualified: Qualified (Just tctx.modName) m.name, meta: Nothing }
         }
 
@@ -2821,7 +2972,11 @@ checkInstanceDecl ctx localInstNames { raw, info, cls } cache0 = do
     instHeadTy = TAdt cls.fqn info.args
     instScheme :: Scheme
     instScheme = { vars: info.typeVars, constraints: info.constraints, ty: instHeadTy }
-    instCoreTy = schemeToCoreFnWith ctx.newtypesCF emptySubst Map.empty instScheme
+    mkInstBindAnn _ =
+      if ctx.skipExprTypes then
+        { sourceSpan: raw.span, meta: Nothing, typ: partialOnlyCfTy info.constraints, usage: Nothing }
+      else
+        typedAnn raw.span (schemeToCoreFnWith ctx.newtypesCF emptySubst Map.empty instScheme) Nothing
 
     -- Given dictionaries for this instance's constraints
     givens :: Array GivenDict
@@ -2830,10 +2985,12 @@ checkInstanceDecl ctx localInstNames { raw, info, cls } cache0 = do
         (\i c ->
           let
             dName = "dict_" <> show i
-            dTy = CFAdt c.classFqn (map (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty) c.args)
+            dAnn =
+              if ctx.skipExprTypes then emptyAnn raw.span
+              else typedAnn raw.span (CFAdt c.classFqn (map (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty) c.args)) Nothing
           in
             { constraint: c
-            , expr: Var (typedAnn raw.span dTy Nothing) (Qualified Nothing dName)
+            , expr: Var dAnn (Qualified Nothing dName)
             }
         )
         info.constraints
@@ -2845,12 +3002,14 @@ checkInstanceDecl ctx localInstNames { raw, info, cls } cache0 = do
       , metaNames: Map.empty
       , classMap: ctx.allClassesByFqn
       , givens
+      , expandedGivens: prepareExpandedGivens ctx.skipExprTypes ctx.newtypesCF raw.span emptySubst Map.empty ctx.allClassesByFqn givens
       , instances: ctx.instances
       , forbidNames: localInstNames
       , newtypesCF: ctx.newtypesCF
       , newPtrMemo: ctx.perf.newPtrMemo
-      , tyMemo: ctx.perf.newPtrMemo 64
+      , tyMemo: if ctx.skipExprTypes then ctx.sizeMemo else ctx.perf.newPtrMemo 64
       , sizeMemo: ctx.sizeMemo
+      , skipExprTypes: ctx.skipExprTypes
       }
 
   if raw.isNewtypeDerive then do
@@ -2863,9 +3022,11 @@ checkInstanceDecl ctx localInstNames { raw, info, cls } cache0 = do
     let underlyingC = { classFqn: info.classFqn, args: Array.snoc initArgs underlyingTy }
     Tuple dictExpr cache1 <- solveConstraintCached raw.span emptySubst Map.empty ctx.allClassesByFqn givens ctx.instances localInstNames underlyingC cache0
     let
-      instHeadCfTy = tyToCoreFnMemoWithSize (Just ctx.sizeMemo) Nothing ctx.newtypesCF emptySubst Map.empty instHeadTy
-      fullExpr = wrapConstraintLambdas ctx.newtypesCF raw.span info.constraints instHeadCfTy dictExpr
-      bindAnn = typedAnn raw.span instCoreTy Nothing
+      fullExpr =
+        wrapConstraintLambdasWith ctx.skipExprTypes ctx.newtypesCF "dict_" raw.span info.constraints
+          (\_ -> tyToCoreFnMemoWithSize (Just ctx.sizeMemo) Nothing ctx.newtypesCF emptySubst Map.empty instHeadTy)
+          dictExpr
+      bindAnn = mkInstBindAnn unit
     if exprMentionsIdent ctx.modName raw.name fullExpr then
       Right (Tuple (Rec [ { ann: bindAnn, ident: raw.name, expr: fullExpr } ]) cache1)
     else
@@ -2881,10 +3042,14 @@ checkInstanceDecl ctx localInstNames { raw, info, cls } cache0 = do
           Nothing ->
             if hasFailConstraint then
               let
-                expectedFull = substRigid varMap mRawTy
-                mCfTy = tyToCoreFnMemoWithSize (Just ctx.sizeMemo) Nothing ctx.newtypesCF emptySubst Map.empty expectedFull
+                mAnn =
+                  if ctx.skipExprTypes then emptyAnn raw.span
+                  else
+                    let expectedFull = substRigid varMap mRawTy
+                        mCfTy = tyToCoreFnMemoWithSize (Just ctx.sizeMemo) Nothing ctx.newtypesCF emptySubst Map.empty expectedFull
+                    in typedAnn raw.span mCfTy Nothing
               in
-                Right (Tuple (Tuple mName (Literal (typedAnn raw.span mCfTy Nothing) (ObjectLiteral []))) c)
+                Right (Tuple (Tuple mName (Literal mAnn (ObjectLiteral []))) c)
             else
               Left (typeErr raw.span ("missing method `" <> mName <> "` in instance " <> raw.name))
           Just impl -> do
@@ -2896,22 +3061,27 @@ checkInstanceDecl ctx localInstNames { raw, info, cls } cache0 = do
                   (\i sc ->
                     let
                       dName = "mdict_" <> show i
-                      dTy = CFAdt sc.classFqn (map (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty) sc.args)
+                      dAnn =
+                        if ctx.skipExprTypes then emptyAnn impl.span
+                        else typedAnn impl.span (CFAdt sc.classFqn (map (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty) sc.args)) Nothing
                     in
                       { constraint: sc
-                      , expr: Var (typedAnn impl.span dTy Nothing) (Qualified Nothing dName)
+                      , expr: Var dAnn (Qualified Nothing dName)
                       }
                   )
                   expectedSc.constraints
               wrapped = wrapInstMethod impl
-            Tuple tExpr st2 <- checkExpr ctx impl.span wrapped expectedSc.ty emptyUnifyState
+            Tuple tExpr st2 <- checkExpr ctx impl.span wrapped expectedSc.ty (emptyUnifyStateWith ctx.groundMemo)
             let allMethodGivens = givens <> methodGivens
             st3 <- improveConstraints impl.span ctx.allClassesByFqn allMethodGivens ctx.instances (collectTExprConstraints st2.subst tExpr) st2
-            let methodMemo = ctx.perf.newPtrMemo 64
-            Tuple coreE0 c' <- zonkExpr (zctx { subst = st3.subst, nextMeta = st3.nextMeta, givens = allMethodGivens, tyMemo = methodMemo }) tExpr c
+            let methodMemo = if ctx.skipExprTypes then zctx.tyMemo else ctx.perf.newPtrMemo 64
+            let methodExpandedGivens = prepareExpandedGivens ctx.skipExprTypes ctx.newtypesCF impl.span st3.subst Map.empty ctx.allClassesByFqn allMethodGivens
+            Tuple coreE0 c' <- zonkExpr (zctx { subst = st3.subst, nextMeta = st3.nextMeta, givens = allMethodGivens, expandedGivens = methodExpandedGivens, tyMemo = methodMemo }) tExpr c
             let
-              innerCfTy = tyToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just methodMemo) ctx.newtypesCF st3.subst Map.empty expectedSc.ty
-              coreE = wrapConstraintLambdasNamed ctx.newtypesCF "mdict_" impl.span expectedSc.constraints innerCfTy coreE0
+              coreE =
+                wrapConstraintLambdasWith ctx.skipExprTypes ctx.newtypesCF "mdict_" impl.span expectedSc.constraints
+                  (\_ -> tyToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just methodMemo) ctx.newtypesCF st3.subst Map.empty expectedSc.ty)
+                  coreE0
             Right (Tuple (Tuple mName coreE) c')
       )
       cls.methods
@@ -2926,10 +3096,14 @@ checkInstanceDecl ctx localInstNames { raw, info, cls } cache0 = do
             Just s -> s
             Nothing -> "Super"
           fieldName = superShort <> show idx
-          superDictCfTy = CFAdt instSuper.classFqn (map (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty) instSuper.args)
-          thunkTy = CFFunc [ CFRecord (CFRow [] Nothing) ] superDictCfTy
+          thunkAnn =
+            if ctx.skipExprTypes then emptyAnn raw.span
+            else
+              let superDictCfTy = CFAdt instSuper.classFqn (map (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty) instSuper.args)
+                  thunkTy = CFFunc [ CFRecord (CFRow [] Nothing) ] superDictCfTy
+              in typedAnn raw.span thunkTy Nothing
         Tuple superExpr c' <- solveConstraintCached raw.span emptySubst Map.empty ctx.allClassesByFqn givens ctx.instances localInstNames instSuper c
-        let thunk = Abs (typedAnn raw.span thunkTy Nothing) "$__unused" superExpr
+        let thunk = Abs thunkAnn "$__unused" superExpr
         Right (Tuple (Tuple fieldName thunk) c')
       )
       (Array.mapWithIndex Tuple cls.superclasses)
@@ -2937,63 +3111,72 @@ checkInstanceDecl ctx localInstNames { raw, info, cls } cache0 = do
 
     -- Build `App (TypeApp... (Var Mod.Class$Dict) info.args...) (ObjectLiteral fields)`
     let
-      methodRowFields =
-        map (\(Tuple mName mRawTy) -> Tuple mName (tyToCoreFnMemoWithSize (Just ctx.sizeMemo) Nothing ctx.newtypesCF emptySubst Map.empty (substRigid varMap mRawTy))) cls.methods
-      superRowFields =
-        Array.mapWithIndex
-          (\idx sc ->
-            let
-              instSuper = substRigidConstraint varMap sc
-              sname = case Array.last sc.classFqn of
-                Just s -> s <> show idx
-                Nothing -> "Super" <> show idx
-              sTy = CFFunc [ CFRecord (CFRow [] Nothing) ] (CFAdt instSuper.classFqn (map (tyToCoreFnMemoWithSize (Just ctx.sizeMemo) Nothing ctx.newtypesCF emptySubst Map.empty) instSuper.args))
-            in
-              Tuple sname sTy
-          )
-          cls.superclasses
-      dictRecTy = CFRecord (CFRow (methodRowFields <> superRowFields) Nothing)
-      instHeadCfTy = tyToCoreFnMemoWithSize (Just ctx.sizeMemo) Nothing ctx.newtypesCF emptySubst Map.empty instHeadTy
-
-      dictCtorBaseTy =
-        let
-          rawMethodRows = map (\(Tuple mName mRawTy) -> Tuple mName (tyToCoreFnMemoWithSize (Just ctx.sizeMemo) Nothing ctx.newtypesCF emptySubst Map.empty mRawTy)) cls.methods
-          rawSuperRows =
-            Array.mapWithIndex
-              (\idx sc ->
-                let
-                  sname = case Array.last sc.classFqn of
-                    Just s -> s <> show idx
-                    Nothing -> "Super" <> show idx
-                  sTy = CFFunc [ CFRecord (CFRow [] Nothing) ] (CFAdt sc.classFqn (map (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty) sc.args))
-                in
-                  Tuple sname sTy
-              )
-              cls.superclasses
-          rawRec = CFRecord (CFRow (rawMethodRows <> rawSuperRows) Nothing)
-          rawAdt = CFAdt cls.fqn (map CFTypeVar cls.typeVars)
-          fn = CFFunc [ rawRec ] rawAdt
-        in
-          if Array.null cls.typeVars then fn else CFForAll cls.typeVars fn
-
-      dictCtorVar =
-        Var (typedAnn raw.span dictCtorBaseTy (Just IsNewtype)) (Qualified (Just cls.modName) cls.dictCtorName)
-
-      dictCtorApplied =
-        foldl
-          (\e argTy ->
-            let cfArg = tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty argTy
-            in TypeApp (typedAnn raw.span (CFFunc [ dictRecTy ] instHeadCfTy) Nothing) e cfArg
-          )
-          dictCtorVar
-          info.args
-
-      objLit = Literal (typedAnn raw.span dictRecTy Nothing) (ObjectLiteral (methodCoreFields <> superCoreFields))
-      dictExpr = App (typedAnn raw.span instHeadCfTy Nothing) dictCtorApplied objLit
+      dictExpr =
+        if ctx.skipExprTypes then
+          let
+            dictCtorVar = Var (metaAnn raw.span (Just IsNewtype)) (Qualified (Just cls.modName) cls.dictCtorName)
+            objLit = Literal (emptyAnn raw.span) (ObjectLiteral (methodCoreFields <> superCoreFields))
+          in
+            App (emptyAnn raw.span) dictCtorVar objLit
+        else
+          let
+            methodRowFields =
+              map (\(Tuple mName mRawTy) -> Tuple mName (tyToCoreFnMemoWithSize (Just ctx.sizeMemo) Nothing ctx.newtypesCF emptySubst Map.empty (substRigid varMap mRawTy))) cls.methods
+            superRowFields =
+              Array.mapWithIndex
+                (\idx sc ->
+                  let
+                    instSuper = substRigidConstraint varMap sc
+                    sname = case Array.last sc.classFqn of
+                      Just s -> s <> show idx
+                      Nothing -> "Super" <> show idx
+                    sTy = CFFunc [ CFRecord (CFRow [] Nothing) ] (CFAdt instSuper.classFqn (map (tyToCoreFnMemoWithSize (Just ctx.sizeMemo) Nothing ctx.newtypesCF emptySubst Map.empty) instSuper.args))
+                  in
+                    Tuple sname sTy
+                )
+                cls.superclasses
+            dictRecTy = CFRecord (CFRow (methodRowFields <> superRowFields) Nothing)
+            instHeadCfTy = tyToCoreFnMemoWithSize (Just ctx.sizeMemo) Nothing ctx.newtypesCF emptySubst Map.empty instHeadTy
+            dictCtorBaseTy =
+              let
+                rawMethodRows = map (\(Tuple mName mRawTy) -> Tuple mName (tyToCoreFnMemoWithSize (Just ctx.sizeMemo) Nothing ctx.newtypesCF emptySubst Map.empty mRawTy)) cls.methods
+                rawSuperRows =
+                  Array.mapWithIndex
+                    (\idx sc ->
+                      let
+                        sname = case Array.last sc.classFqn of
+                          Just s -> s <> show idx
+                          Nothing -> "Super" <> show idx
+                        sTy = CFFunc [ CFRecord (CFRow [] Nothing) ] (CFAdt sc.classFqn (map (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty) sc.args))
+                      in
+                        Tuple sname sTy
+                    )
+                    cls.superclasses
+                rawRec = CFRecord (CFRow (rawMethodRows <> rawSuperRows) Nothing)
+                rawAdt = CFAdt cls.fqn (map CFTypeVar cls.typeVars)
+                fn = CFFunc [ rawRec ] rawAdt
+              in
+                if Array.null cls.typeVars then fn else CFForAll cls.typeVars fn
+            dictCtorVar =
+              Var (typedAnn raw.span dictCtorBaseTy (Just IsNewtype)) (Qualified (Just cls.modName) cls.dictCtorName)
+            dictCtorApplied =
+              foldl
+                (\e argTy ->
+                  let cfArg = tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty argTy
+                  in TypeApp (typedAnn raw.span (CFFunc [ dictRecTy ] instHeadCfTy) Nothing) e cfArg
+                )
+                dictCtorVar
+                info.args
+            objLit = Literal (typedAnn raw.span dictRecTy Nothing) (ObjectLiteral (methodCoreFields <> superCoreFields))
+          in
+            App (typedAnn raw.span instHeadCfTy Nothing) dictCtorApplied objLit
 
       -- Wrap in leading dictionary lambdas `Abs "dict_0" ...`
-      fullExpr = wrapConstraintLambdas ctx.newtypesCF raw.span info.constraints instHeadCfTy dictExpr
-      bindAnn = typedAnn raw.span instCoreTy Nothing
+      fullExpr =
+        wrapConstraintLambdasWith ctx.skipExprTypes ctx.newtypesCF "dict_" raw.span info.constraints
+          (\_ -> tyToCoreFnMemoWithSize (Just ctx.sizeMemo) Nothing ctx.newtypesCF emptySubst Map.empty instHeadTy)
+          dictExpr
+      bindAnn = mkInstBindAnn unit
 
     -- Use `Rec` if the instance references itself (e.g. `Eq (List a)`), else `NonRec`
     if exprMentionsIdent ctx.modName raw.name fullExpr then
@@ -3054,14 +3237,33 @@ wrapInstMethod m =
     if Array.null m.params then withWhere
     else ExprLam m.span m.params withWhere
 
-wrapConstraintLambdas :: Map String (Array NewtypeCFInfo) -> SourceSpan -> Array TyConstraint -> CoreFnType -> Expr -> Expr
-wrapConstraintLambdas ntByLast = wrapConstraintLambdasNamed ntByLast "dict_"
-
-wrapConstraintLambdasNamed :: Map String (Array NewtypeCFInfo) -> String -> SourceSpan -> Array TyConstraint -> CoreFnType -> Expr -> Expr
-wrapConstraintLambdasNamed ntByLast prefix span cs bodyCfTy bodyExpr =
-  go 0 cs
+wrapConstraintLambdasWith
+  :: Boolean
+  -> Map String (Array NewtypeCFInfo)
+  -> String
+  -> SourceSpan
+  -> Array TyConstraint
+  -> (Unit -> CoreFnType)
+  -> Expr
+  -> Expr
+wrapConstraintLambdasWith skipExprTypes ntByLast prefix span cs mkBodyCfTy bodyExpr =
+  if Array.null cs then bodyExpr
+  else if skipExprTypes then
+    goUntyped 0 cs
+  else
+    let bodyCfTy = mkBodyCfTy unit
+    in goTyped bodyCfTy 0 cs
   where
-  go idx rem = case Array.uncons rem of
+  goUntyped idx rem = case Array.uncons rem of
+    Nothing -> bodyExpr
+    Just { head: _, tail: rest } ->
+      let
+        dName = prefix <> show idx
+        ann = { sourceSpan: span, meta: Nothing, typ: partialOnlyCfTy rem, usage: Nothing }
+      in
+        Abs ann dName (goUntyped (idx + 1) rest)
+
+  goTyped bodyCfTy idx rem = case Array.uncons rem of
     Nothing -> bodyExpr
     Just { head: _, tail: rest } ->
       let
@@ -3071,7 +3273,63 @@ wrapConstraintLambdasNamed ntByLast prefix span cs bodyCfTy bodyExpr =
             (map (\c -> Tuple c.classFqn (map (tyToCoreFnWith ntByLast emptySubst Map.empty) c.args)) rem)
             bodyCfTy
       in
-        Abs (typedAnn span stepTy Nothing) dName (go (idx + 1) rest)
+        Abs (typedAnn span stepTy Nothing) dName (goTyped bodyCfTy (idx + 1) rest)
+
+metaAnn :: SourceSpan -> Maybe Meta -> Ann
+metaAnn sp meta = { sourceSpan: sp, meta, typ: Nothing, usage: Nothing }
+
+partialOnlyCfTy :: Array TyConstraint -> Maybe CoreFnType
+partialOnlyCfTy cs =
+  if Array.any (\c -> c.classFqn == [ "Prim", "Partial" ]) cs then
+    Just (CFConstrainedType [ Tuple [ "Prim", "Partial" ] [] ] CFAny)
+  else
+    Nothing
+
+partialOnlySchemeCfTy :: Scheme -> Maybe CoreFnType
+partialOnlySchemeCfTy sc = partialOnlyCfTy sc.constraints
+
+partialOnlyTyCfTy :: Subst -> Ty -> Maybe CoreFnType
+partialOnlyTyCfTy subst ty =
+  case derefMeta subst ty of
+    TConstrained cs _ -> partialOnlyCfTy cs
+    TForall _ body -> partialOnlyTyCfTy subst body
+    _ -> Nothing
+
+texprTy :: TExpr -> Ty
+texprTy = case _ of
+  TVar ann _ -> ann.ty
+  TInstVar ann _ _ _ -> ann.ty
+  TDictApp ann _ _ -> ann.ty
+  TAbsDicts ann _ _ -> ann.ty
+  TLiteral ann _ -> ann.ty
+  TAccessor ann _ _ -> ann.ty
+  TObjectUpdate ann _ _ -> ann.ty
+  TAbs ann _ _ -> ann.ty
+  TAppExpr ann _ _ -> ann.ty
+  TCase ann _ _ -> ann.ty
+  TLet ann _ _ -> ann.ty
+
+scrutineeShallowCfTy :: Subst -> TExpr -> Maybe CoreFnType
+scrutineeShallowCfTy subst e =
+  case derefMeta subst (texprTy e) of
+    TBoolean -> Just CFBoolean
+    TAdt fqn _ -> Just (CFAdt fqn [])
+    _ -> Nothing
+
+setExprAnnTyp :: Maybe CoreFnType -> Expr -> Expr
+setExprAnnTyp mTy = case mTy of
+  Nothing -> identity
+  Just _ -> case _ of
+    Var ann q -> Var (ann { typ = mTy }) q
+    Literal ann l -> Literal (ann { typ = mTy }) l
+    Constructor ann tn cn fs -> Constructor (ann { typ = mTy }) tn cn fs
+    Accessor ann f e -> Accessor (ann { typ = mTy }) f e
+    ObjectUpdate ann e cp us -> ObjectUpdate (ann { typ = mTy }) e cp us
+    Abs ann p b -> Abs (ann { typ = mTy }) p b
+    App ann f a -> App (ann { typ = mTy }) f a
+    TypeApp ann e t -> TypeApp (ann { typ = mTy }) e t
+    Case ann scs alts -> Case (ann { typ = mTy }) scs alts
+    Let ann bs b -> Let (ann { typ = mTy }) bs b
 
 selectResidualConstraints
   :: SourceSpan
@@ -3085,7 +3343,7 @@ selectResidualConstraints
   -> Array TyConstraint
 selectResidualConstraints span subst metaNames classMap instances forbidNames quantSet cs =
   let
-    probeCache = emptyDictCacheWith purePerfOps [] Map.empty
+    probeCache = emptyDictCacheWithOpts true purePerfOps [] Map.empty
     mentionsQuant c =
       c.classFqn == [ "Prim", "Partial" ]
         || Array.any (\arg -> Array.any (\v -> Set.member v quantSet) (Array.fromFoldable (freeRigidVars arg))) c.args
@@ -3110,7 +3368,7 @@ simplifyConstraints span classMap cs0 =
         { seen: Set.empty, out: [] }
         cs0).out
     emptyInsts = indexInstances []
-    probeCache = emptyDictCacheWith purePerfOps [] Map.empty
+    probeCache = emptyDictCacheWithOpts true purePerfOps [] Map.empty
     entailedBy others c =
       if isPrimMagicConstraint c.classFqn then false
       else
@@ -3271,7 +3529,8 @@ collectSameModRefs :: ModuleName -> Expr -> Set String
 collectSameModRefs modName = go Set.empty
   where
   go s = case _ of
-    Var _ (Qualified (Just mn) n) | mn == modName -> Set.insert n s
+    Var _ (Qualified (Just mn) n) | mn == modName ->
+      if Set.member n s then s else Set.insert n s
     Var _ _ -> s
     Literal _ lit -> case lit of
       ArrayLiteral xs -> foldl go s xs
@@ -3351,17 +3610,21 @@ collectReferencedModules binds reExps =
         foldl addBinder s2 bs
 
 lowerForeign
-  :: Map String (Array NewtypeCFInfo)
+  :: Boolean
+  -> Map String (Array NewtypeCFInfo)
   -> TypeLowerCtx
   -> { span :: SourceSpan, name :: String, ty :: TypeExpr }
   -> Either String { name :: String, scheme :: Scheme, ann :: Ann }
-lowerForeign ntByLast tctx decl = do
+lowerForeign skipExprTypes ntByLast tctx decl = do
   scheme <- lowerTypeToScheme tctx decl.ty
-  let coreTy = schemeToCoreFnWith ntByLast emptySubst Map.empty scheme
+  let
+    ann =
+      if skipExprTypes then metaAnn decl.span (Just IsForeign)
+      else typedAnn decl.span (schemeToCoreFnWith ntByLast emptySubst Map.empty scheme) (Just IsForeign)
   Right
     { name: decl.name
     , scheme
-    , ann: typedAnn decl.span coreTy (Just IsForeign)
+    , ann
     }
 
 lowerSigMap :: TypeLowerCtx -> Map String TypeExpr -> Either String (Map String Scheme)
@@ -3415,6 +3678,88 @@ wrapDeclExpr v =
   in
     if Array.null v.params then withWhere
     else ExprLam v.span v.params withWhere
+
+splitRoundRobin :: forall a. Int -> Array a -> Array (Array a)
+splitRoundRobin numChunks xs =
+  let
+    n = Array.length xs
+    buildChunk ci = finishBuf (go ci emptyBuf)
+      where
+      go i buf =
+        if i >= n then buf
+        else case Array.index xs i of
+          Nothing -> buf
+          Just v -> go (i + numChunks) (pushBuf buf v)
+  in
+    Array.mapWithIndex (\ci _ -> buildChunk ci) (Array.replicate numChunks unit)
+
+checkAnnotatedChunk
+  :: CheckCtx
+  -> Array { decl :: ValueDeclInfo, scheme :: Scheme }
+  -> DictCache
+  -> Either String (Tuple (Array Bind) DictCache)
+checkAnnotatedChunk ctx items cache0 =
+  case foldl step (Right (Tuple emptyBuf cache0)) items of
+    Left err -> Left err
+    Right (Tuple buf cacheF) -> Right (Tuple (finishBuf buf) cacheF)
+  where
+  step acc item = case acc of
+    Left err -> Left err
+    Right (Tuple buf cache) -> do
+      Tuple declBind cache' <- checkOneAnnotatedDecl ctx item.decl item.scheme cache
+      Right (Tuple (pushBuf buf declBind) cache')
+
+checkOneAnnotatedDecl
+  :: CheckCtx
+  -> ValueDeclInfo
+  -> Scheme
+  -> DictCache
+  -> Either String (Tuple Bind DictCache)
+checkOneAnnotatedDecl ctx d explicitScheme cache0 = do
+  let surfaceExpr = wrapDeclExpr d
+  Tuple checkedExpr st2 <- checkExpr ctx d.span surfaceExpr explicitScheme.ty (emptyUnifyStateWith ctx.groundMemo)
+  let
+    givens =
+      Array.mapWithIndex
+        (\i c ->
+          let
+            dAnn =
+              if ctx.skipExprTypes then emptyAnn d.span
+              else typedAnn d.span (CFAdt c.classFqn (map (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty) c.args)) Nothing
+          in { constraint: c, expr: Var dAnn (Qualified Nothing ("dict_" <> show i)) }
+        )
+        explicitScheme.constraints
+  stImp <- improveConstraints d.span ctx.allClassesByFqn givens ctx.instances (collectTExprConstraints st2.subst checkedExpr) st2
+  let
+    mMemo = if ctx.skipExprTypes then ctx.sizeMemo else ctx.perf.newPtrMemo 128
+    expandedGivens = prepareExpandedGivens ctx.skipExprTypes ctx.newtypesCF d.span stImp.subst Map.empty ctx.allClassesByFqn givens
+    zctx =
+      { subst: stImp.subst
+      , nextMeta: stImp.nextMeta
+      , metaNames: Map.empty
+      , classMap: ctx.allClassesByFqn
+      , givens
+      , expandedGivens
+      , instances: ctx.instances
+      , forbidNames: Set.singleton d.name
+      , newtypesCF: ctx.newtypesCF
+      , newPtrMemo: ctx.perf.newPtrMemo
+      , tyMemo: mMemo
+      , sizeMemo: ctx.sizeMemo
+      , skipExprTypes: ctx.skipExprTypes
+      }
+  Tuple coreBody cache' <- zonkExpr zctx checkedExpr cache0
+  let
+    coreExpr =
+      wrapConstraintLambdasWith ctx.skipExprTypes ctx.newtypesCF "dict_" d.span explicitScheme.constraints
+        (\_ -> tyToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just mMemo) ctx.newtypesCF stImp.subst Map.empty explicitScheme.ty)
+        coreBody
+    ann =
+      if ctx.skipExprTypes then
+        { sourceSpan: d.span, meta: Nothing, typ: partialOnlySchemeCfTy explicitScheme, usage: Nothing }
+      else
+        typedAnn d.span (schemeToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just mMemo) ctx.newtypesCF stImp.subst Map.empty explicitScheme) Nothing
+  Right (Tuple (NonRec ann d.name coreExpr) cache')
 
 -- | Top-level SCC checking loop.
 checkTopSCCs
@@ -3481,7 +3826,7 @@ checkOneTopSCC ctx sigSchemes valMap scc cache0 = do
                 Tuple { env: env', localEnv: localEnv', metas: Map.insert d.name m metas } st'
 
     Tuple { env: sccEnv, localEnv: sccLocalEnv, metas: sccMetas } st1 =
-      foldl allocInit (Tuple { env: ctx.env, localEnv: Map.empty, metas: Map.empty } emptyUnifyState) decls
+      foldl allocInit (Tuple { env: ctx.env, localEnv: Map.empty, metas: Map.empty } (emptyUnifyStateWith ctx.groundMemo)) decls
     sccCtx = ctx { env = sccEnv, localEnv = sccLocalEnv }
 
   Tuple checkedItems st2 <- checkDeclGroup sccCtx sigSchemes sccMetas decls st1
@@ -3496,8 +3841,11 @@ checkOneTopSCC ctx sigSchemes valMap scc cache0 = do
               givens =
                 Array.mapWithIndex
                   (\i c ->
-                    let dTy = CFAdt c.classFqn (map (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty) c.args)
-                    in { constraint: c, expr: Var (typedAnn item.span dTy Nothing) (Qualified Nothing ("dict_" <> show i)) }
+                    let
+                      dAnn =
+                        if ctx.skipExprTypes then emptyAnn item.span
+                        else typedAnn item.span (CFAdt c.classFqn (map (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty) c.args)) Nothing
+                    in { constraint: c, expr: Var dAnn (Qualified Nothing ("dict_" <> show i)) }
                   )
                   explicitScheme.constraints
             stImp <- improveConstraints item.span ctx.allClassesByFqn givens ctx.instances (collectTExprConstraints st2.subst item.expr) st2
@@ -3513,27 +3861,35 @@ checkOneTopSCC ctx sigSchemes valMap scc cache0 = do
                     { scheme: explicitScheme { vars = explicitScheme.vars <> g.scheme.vars, ty = g.scheme.ty }
                     , metaNames: g.metaNames
                     }
-              mMemo = ctx.perf.newPtrMemo 128
+              mMemo = if ctx.skipExprTypes then ctx.sizeMemo else ctx.perf.newPtrMemo 128
+              expandedGivens = prepareExpandedGivens ctx.skipExprTypes ctx.newtypesCF item.span stImp.subst genWild.metaNames ctx.allClassesByFqn givens
               zctx =
                 { subst: stImp.subst
                 , nextMeta: stImp.nextMeta
                 , metaNames: genWild.metaNames
                 , classMap: ctx.allClassesByFqn
                 , givens
+                , expandedGivens
                 , instances: ctx.instances
                 , forbidNames: sccForbid
                 , newtypesCF: ctx.newtypesCF
                 , newPtrMemo: ctx.perf.newPtrMemo
                 , tyMemo: mMemo
                 , sizeMemo: ctx.sizeMemo
+                , skipExprTypes: ctx.skipExprTypes
                 }
             Tuple coreBody cache' <- zonkExpr zctx item.expr st.cache
             let
               finalScheme = genWild.scheme
-              bodyCfTy = tyToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just mMemo) ctx.newtypesCF stImp.subst genWild.metaNames finalScheme.ty
-              coreExpr = wrapConstraintLambdas ctx.newtypesCF item.span finalScheme.constraints bodyCfTy coreBody
-              coreTy = schemeToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just mMemo) ctx.newtypesCF stImp.subst genWild.metaNames finalScheme
-              ann = typedAnn item.span coreTy Nothing
+              coreExpr =
+                wrapConstraintLambdasWith ctx.skipExprTypes ctx.newtypesCF "dict_" item.span finalScheme.constraints
+                  (\_ -> tyToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just mMemo) ctx.newtypesCF stImp.subst genWild.metaNames finalScheme.ty)
+                  coreBody
+              ann =
+                if ctx.skipExprTypes then
+                  { sourceSpan: item.span, meta: Nothing, typ: partialOnlySchemeCfTy finalScheme, usage: Nothing }
+                else
+                  typedAnn item.span (schemeToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just mMemo) ctx.newtypesCF stImp.subst genWild.metaNames finalScheme) Nothing
               binding =
                 { scheme: finalScheme
                 , qualified: Qualified (Just ctx.modName) item.name
@@ -3554,32 +3910,38 @@ checkOneTopSCC ctx sigSchemes valMap scc cache0 = do
               residual0 =
                 selectResidualConstraints item.span stImp.subst gen.metaNames ctx.allClassesByFqn ctx.instances sccForbid quantSet csRigid
               residual1 = simplifyConstraints item.span ctx.allClassesByFqn residual0
-              mMemo = ctx.perf.newPtrMemo 128
+              mMemo = if ctx.skipExprTypes then ctx.sizeMemo else ctx.perf.newPtrMemo 128
               givens =
                 Array.mapWithIndex
                   (\i c ->
-                    let dTy = CFAdt c.classFqn (map (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty) c.args)
-                    in { constraint: c, expr: Var (typedAnn item.span dTy Nothing) (Qualified Nothing ("dict_" <> show i)) }
+                    let
+                      dAnn =
+                        if ctx.skipExprTypes then emptyAnn item.span
+                        else typedAnn item.span (CFAdt c.classFqn (map (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty) c.args)) Nothing
+                    in { constraint: c, expr: Var dAnn (Qualified Nothing ("dict_" <> show i)) }
                   )
                   residual1
+              expandedGivens = prepareExpandedGivens ctx.skipExprTypes ctx.newtypesCF item.span stImp.subst gen.metaNames ctx.allClassesByFqn givens
               zctx =
                 { subst: stImp.subst
                 , nextMeta: stImp.nextMeta
                 , metaNames: gen.metaNames
                 , classMap: ctx.allClassesByFqn
                 , givens
+                , expandedGivens
                 , instances: ctx.instances
                 , forbidNames: sccForbid
                 , newtypesCF: ctx.newtypesCF
                 , newPtrMemo: ctx.perf.newPtrMemo
                 , tyMemo: mMemo
                 , sizeMemo: ctx.sizeMemo
+                , skipExprTypes: ctx.skipExprTypes
                 }
             Tuple coreBody0 cache' <- zonkExpr zctx item.expr st.cache
             let
               needsPartial =
                 not (Array.any (\c -> c.classFqn == [ "Prim", "Partial" ]) residual1)
-                  && exprHasPartialCase ctx.ctorEnv coreBody0
+                  && ctx.checkPartialExpr coreBody0
               finalConstraints =
                 if needsPartial then
                   Array.snoc residual1 { classFqn: [ "Prim", "Partial" ], args: [] }
@@ -3589,8 +3951,11 @@ checkOneTopSCC ctx sigSchemes valMap scc cache0 = do
               dictVars =
                 Array.mapWithIndex
                   (\i c ->
-                    let dTy = CFAdt c.classFqn (map (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty) c.args)
-                    in Var (typedAnn item.span dTy Nothing) (Qualified Nothing ("dict_" <> show i))
+                    let
+                      dAnn =
+                        if ctx.skipExprTypes then emptyAnn item.span
+                        else typedAnn item.span (CFAdt c.classFqn (map (tyToCoreFnWith ctx.newtypesCF emptySubst Map.empty) c.args)) Nothing
+                    in Var dAnn (Qualified Nothing ("dict_" <> show i))
                   )
                   finalConstraints
               coreBody =
@@ -3598,10 +3963,15 @@ checkOneTopSCC ctx sigSchemes valMap scc cache0 = do
                   applyDictsToSelfRef ctx.modName item.name dictVars coreBody0
                 else
                   coreBody0
-              bodyCfTy = tyToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just mMemo) ctx.newtypesCF stImp.subst gen.metaNames finalScheme.ty
-              coreExpr = wrapConstraintLambdas ctx.newtypesCF item.span finalConstraints bodyCfTy coreBody
-              coreTy = schemeToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just mMemo) ctx.newtypesCF stImp.subst gen.metaNames finalScheme
-              ann = typedAnn item.span coreTy Nothing
+              coreExpr =
+                wrapConstraintLambdasWith ctx.skipExprTypes ctx.newtypesCF "dict_" item.span finalConstraints
+                  (\_ -> tyToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just mMemo) ctx.newtypesCF stImp.subst gen.metaNames finalScheme.ty)
+                  coreBody
+              ann =
+                if ctx.skipExprTypes then
+                  { sourceSpan: item.span, meta: Nothing, typ: partialOnlySchemeCfTy finalScheme, usage: Nothing }
+                else
+                  typedAnn item.span (schemeToCoreFnMemoWithSize (Just ctx.sizeMemo) (Just mMemo) ctx.newtypesCF stImp.subst gen.metaNames finalScheme) Nothing
               binding =
                 { scheme: finalScheme
                 , qualified: Qualified (Just ctx.modName) item.name
@@ -3749,12 +4119,14 @@ inferExpr ctx expr st0 = case expr of
   ExprApp span fnExpr argExpr -> do
     Tuple3 fnCore0 fnTy0 st1 <- inferExpr ctx fnExpr st0
     -- Instantiate any Rank-N leading `forall` / `C =>` on the callee expression itself
-    let Tuple3 fnCore fnTy st1b = instantiateRankN span fnCore0 (applySubst st1.subst fnTy0) st1
-    case applySubst st1b.subst fnTy of
+    let Tuple3 fnCore fnTy st1b = instantiateRankNWith span fnCore0 fnTy0 st1
+    case walk st1b.subst fnTy of
       TFunc expectedArgTy retTy ->
         let
-          expArg = applySubst st1b.subst expectedArgTy
-          expSc = flattenTopScheme expArg
+          expHead = walk st1b.subst expectedArgTy
+          expIsPoly = isPolyHead expHead
+          expArg = if expIsPoly then applySubst st1b.subst expHead else expHead
+          expSc = if expIsPoly then flattenTopScheme expArg else { vars: [], constraints: [], ty: expArg }
           isLamArg = case argExpr of
             ExprLam _ _ _ -> true
             _ -> false
@@ -3762,12 +4134,12 @@ inferExpr ctx expr st0 = case expr of
             TFunc _ _ -> true
             _ -> false
         in
-          if isLamArg && (not (Array.null expSc.vars) || not (Array.null expSc.constraints) || isFuncExp) then do
+          if isLamArg && (expIsPoly || isFuncExp) then do
             Tuple argCore st2 <- checkExpr ctx span argExpr expArg st1b
             Right (Tuple3 (TAppExpr { span, ty: retTy, meta: Nothing } fnCore argCore) retTy st2)
-          else if Array.null expSc.vars && Array.null expSc.constraints then do
+          else if not expIsPoly then do
             Tuple3 argCore0 argTy0 st2 <- inferExpr ctx argExpr st1b
-            let Tuple3 argCore argTy st2b = instantiateRankN span argCore0 (applySubst st2.subst argTy0) st2
+            let Tuple3 argCore argTy st2b = instantiateRankNWith span argCore0 argTy0 st2
             st3 <- unify span argTy expectedArgTy st2b
             Right (Tuple3 (TAppExpr { span, ty: retTy, meta: Nothing } fnCore argCore) retTy st3)
           else
@@ -3778,15 +4150,16 @@ inferExpr ctx expr st0 = case expr of
               _ -> do
                 Tuple3 argCore0 argTy0 st2 <- inferExpr ctx argExpr st1b
                 let
-                  argTy = applySubst st2.subst argTy0
-                  argSc = flattenTopScheme argTy
+                  argHead = walk st2.subst argTy0
+                  argIsPoly = isPolyHead argHead
+                  argTy = if argIsPoly then applySubst st2.subst argHead else argHead
                   isMeta = case argTy of
                     TMeta _ -> true
                     _ -> false
                   hasMatchingConstraint =
                     not (Array.null expSc.constraints)
                       && not (Array.null (collectTExprConstraints st2.subst argCore0))
-                if not (Array.null argSc.vars) || not (Array.null argSc.constraints) || (isMeta && not hasMatchingConstraint) then do
+                if argIsPoly || (isMeta && not hasMatchingConstraint) then do
                   st3 <- unify span argTy expectedArgTy st2
                   Right (Tuple3 (TAppExpr { span, ty: retTy, meta: Nothing } fnCore argCore0) retTy st3)
                 else do
@@ -3882,7 +4255,7 @@ inferExpr ctx expr st0 = case expr of
       _ -> do
         Tuple3 baseCore baseTy st1 <- inferExpr ctx baseFn st0b
         let
-          Tuple resTy st2 = case applySubst st1.subst baseTy of
+          Tuple resTy st2 = case walk st1.subst baseTy of
             TForall vars body ->
               let
                 Tuple inst stA = instantiateWithArgs { vars, constraints: [], ty: body } loweredTys st1
@@ -3973,6 +4346,26 @@ applyDictApps span finalTy baseNode constraints =
       in
         go (i + 1) (TDictApp stepAnn acc c)
 
+isPolyHead :: Ty -> Boolean
+isPolyHead = case _ of
+  TForall _ _ -> true
+  TConstrained _ _ -> true
+  _ -> false
+
+walkPolyHead :: Subst -> Ty -> Ty
+walkPolyHead subst ty0 =
+  let h = walk subst ty0
+  in if isPolyHead h then applySubst subst h else h
+
+instantiateRankNWith :: SourceSpan -> TExpr -> Ty -> UnifyState -> Tuple3 TExpr Ty UnifyState
+instantiateRankNWith span expr0 ty0 st0 =
+  let headTy = walk st0.subst ty0
+  in
+    if not (isPolyHead headTy) then
+      Tuple3 expr0 headTy st0
+    else
+      instantiateRankN span expr0 (applySubst st0.subst headTy) st0
+
 instantiateRankN :: SourceSpan -> TExpr -> Ty -> UnifyState -> Tuple3 TExpr Ty UnifyState
 instantiateRankN span expr0 ty0 st0 =
   let
@@ -3991,7 +4384,7 @@ instantiateRankN span expr0 ty0 st0 =
 checkExpr :: CheckCtx -> SourceSpan -> SurfaceExpr -> Ty -> UnifyState -> Either String (Tuple TExpr UnifyState)
 checkExpr ctx span expr expectedTy0 st0 =
   let
-    expectedTy = applySubst st0.subst expectedTy0
+    expectedTy = walkPolyHead st0.subst expectedTy0
   in
     case expr of
       ExprLam lamSp params body ->
@@ -4000,9 +4393,9 @@ checkExpr ctx span expr expectedTy0 st0 =
         checkLet ctx letSp binds body expectedTy st0
       _ ->
         let
-          expSc = flattenTopScheme expectedTy
+          expIsPoly = isPolyHead expectedTy
         in
-          if Array.null expSc.vars && Array.null expSc.constraints then
+          if not expIsPoly then
             case expr of
               ExprVar varSp mMod name ->
                 -- Match PureScript's `Subsumption.subsumes'`: checking a bare Var
@@ -4019,16 +4412,17 @@ checkExpr ctx span expr expectedTy0 st0 =
                       ann = { span: varSp, ty: baseTy, meta: info.meta }
                       baseNode = TVar ann info.qualified
                       withDicts = applyDictApps varSp inst.ty baseNode inst.constraints
-                      Tuple3 e1 t1 st1b = instantiateRankN span withDicts (applySubst st1.subst inst.ty) st1
+                      Tuple3 e1 t1 st1b = instantiateRankNWith span withDicts inst.ty st1
                     st2 <- unify span t1 expectedTy st1b
                     Right (Tuple e1 st2)
               _ -> do
                 Tuple3 e0 t0 st1 <- inferExpr ctx expr st0
-                let Tuple3 e1 t1 st1b = instantiateRankN span e0 (applySubst st1.subst t0) st1
+                let Tuple3 e1 t1 st1b = instantiateRankNWith span e0 t0 st1
                 st2 <- unify span t1 expectedTy st1b
                 Right (Tuple e1 st2)
           else do
             let
+              expSc = flattenTopScheme expectedTy
               Tuple { skSub, skBody, skCs } st0b =
                 if Array.null expSc.vars then Tuple { skSub: Map.empty, skBody: expSc.ty, skCs: expSc.constraints } st0
                 else
@@ -4049,13 +4443,13 @@ checkExpr ctx span expr expectedTy0 st0 =
                 else ctx { scopedTyVars = Map.union skSub ctx.scopedTyVars }
             Tuple3 e0 t0 st1 <- inferExpr ctxSk expr st0b
             let
-              t1 = applySubst st1.subst t0
-              tSc = flattenTopScheme t1
+              t1 = walkPolyHead st1.subst t0
+              tIsPoly = isPolyHead t1
               isMeta = case t1 of
                 TMeta _ -> true
                 _ -> false
               hasC = not (Array.null expSc.constraints) && not (Array.null (collectTExprConstraints st1.subst e0))
-            if not (Array.null tSc.vars) || not (Array.null tSc.constraints) || (isMeta && not hasC) then do
+            if tIsPoly || (isMeta && not hasC) then do
               st2 <- unify span t1 expectedTy st1
               Right (Tuple e0 st2)
             else do
@@ -4086,7 +4480,7 @@ checkLam
   -> Either String (Tuple TExpr UnifyState)
 checkLam ctx span params body expectedTy0 st0 =
   let
-    expectedTy = applySubst st0.subst expectedTy0
+    expectedTy = walkPolyHead st0.subst expectedTy0
   in
     case expectedTy of
       TForall vs innerTy ->
@@ -4118,7 +4512,7 @@ checkLamRun
   -> Either String (Tuple TExpr UnifyState)
 checkLamRun ctx span remParams body curTy0 absSteps scruts binders patBound st0 =
   let
-    curTy = applySubst st0.subst curTy0
+    curTy = walkPolyHead st0.subst curTy0
     wrapBody innerCore innerTy =
       let
         withCase =
@@ -4182,7 +4576,7 @@ checkLet
   -> Either String (Tuple TExpr UnifyState)
 checkLet ctx span binds body expectedTy0 st0 =
   let
-    expectedTy = applySubst st0.subst expectedTy0
+    expectedTy = walkPolyHead st0.subst expectedTy0
   in
     case expectedTy of
       TForall vs innerTy ->
@@ -4735,60 +5129,76 @@ metaNamesToRigid ns =
   foldl (\m (Tuple k v) -> Map.insert k (TRigid v) m) Map.empty (Map.toUnfoldable ns :: Array (Tuple Int String))
 
 collectTExprConstraints :: Subst -> TExpr -> Array TyConstraint
-collectTExprConstraints subst = go
+collectTExprConstraints subst expr0 = finishBuf (go emptyBuf expr0)
   where
-  go = case _ of
-    TVar _ _ -> []
-    TInstVar _ _ _ _ -> []
-    TDictApp _ inner c -> Array.cons c (go inner)
+  go acc = case _ of
+    TVar _ _ -> acc
+    TInstVar _ _ _ _ -> acc
+    TDictApp _ inner c -> go (pushBuf acc c) inner
     TAbsDicts _ absCs inner ->
       let
-        boundSet = Set.fromFoldable (map (showConstraint subst) absCs)
+        innerCs = finishBuf (go emptyBuf inner)
       in
-        Array.filter (\c -> not (Set.member (showConstraint subst c) boundSet)) (go inner)
+        if Array.null innerCs then acc
+        else
+          let boundSet = Set.fromFoldable (map (showConstraint subst) absCs)
+          in foldl (\b c -> if Set.member (showConstraint subst c) boundSet then b else pushBuf b c) acc innerCs
     TLiteral _ lit -> case lit of
-      ArrayLiteral xs -> Array.concatMap go xs
-      ObjectLiteral fs -> Array.concatMap (\(Tuple _ v) -> go v) fs
-      _ -> []
-    TAccessor _ _ e -> go e
-    TObjectUpdate _ e fs -> go e <> Array.concatMap (\(Tuple _ v) -> go v) fs
-    TAbs _ _ b -> go b
-    TAppExpr _ f x -> go f <> go x
-    TCase _ scs alts ->
-      Array.concatMap go scs <> Array.concatMap goAlt alts
-    TLet _ bs b ->
-      Array.concatMap goBind bs <> go b
-  goAlt = case _ of
-    TCaseAlt _ b -> go b
-    TCaseAltGuarded _ gs -> Array.concatMap (\(Tuple g e) -> go g <> go e) gs
-  goBind = case _ of
+      ArrayLiteral xs -> foldl go acc xs
+      ObjectLiteral fs -> foldl (\b (Tuple _ v) -> go b v) acc fs
+      _ -> acc
+    TAccessor _ _ e -> go acc e
+    TObjectUpdate _ e fs -> foldl (\b (Tuple _ v) -> go b v) (go acc e) fs
+    TAbs _ _ b -> go acc b
+    TAppExpr _ f x -> go (go acc f) x
+    TCase _ scs alts -> foldl goAlt (foldl go acc scs) alts
+    TLet _ bs b -> go (foldl goBind acc bs) b
+  goAlt acc = case _ of
+    TCaseAlt _ b -> go acc b
+    TCaseAltGuarded _ gs -> foldl (\b (Tuple g e) -> go (go b g) e) acc gs
+  goBind acc = case _ of
     TNonRec _ mScheme localMetas _ e ->
-      filterCaptured mScheme localMetas (go e)
+      appendFiltered mScheme localMetas acc e
     TRec xs ->
-      Array.concatMap (\x -> filterCaptured x.scheme x.metaNames (go x.expr)) xs
-  filterCaptured mScheme localMetas cs =
+      foldl (\b x -> appendFiltered x.scheme x.metaNames b x.expr) acc xs
+  appendFiltered mScheme localMetas acc e =
     let
       hasLocal = Map.size localMetas > 0
-      localVars = case mScheme of
-        Just sc -> Set.fromFoldable sc.vars
-        Nothing -> Set.empty
-      localCs = case mScheme of
-        Just sc -> Set.fromFoldable (map (showConstraint emptySubst) sc.constraints)
-        Nothing -> Set.empty
-      metaToRigid = metaNamesToRigid localMetas
-      isCaptured c =
-        let
-          subArgs = map (applySubst subst) c.args
-          rigidC = c { args = map (applySubst metaToRigid) subArgs }
-        in
-          Set.member (showConstraint emptySubst rigidC) localCs
-            || Array.any (\a ->
-                 (hasLocal && Array.any (\m -> Map.member m localMetas) (freeMetas subst a))
-                   || Array.any (\v -> Set.member v localVars) (Array.fromFoldable (freeRigidVars a))
-               ) subArgs
+      hasVars = case mScheme of
+        Just sc -> not (Array.null sc.vars)
+        Nothing -> false
+      hasCs = case mScheme of
+        Just sc -> not (Array.null sc.constraints)
+        Nothing -> false
     in
-      if not hasLocal && Set.isEmpty localVars && Set.isEmpty localCs then cs
-      else Array.filter (\c -> not (isCaptured c)) cs
+      if not hasLocal && not hasVars && not hasCs then
+        go acc e
+      else
+        let
+          cs = finishBuf (go emptyBuf e)
+        in
+          if Array.null cs then acc
+          else
+            let
+              localVars = case mScheme of
+                Just sc -> Set.fromFoldable sc.vars
+                Nothing -> Set.empty
+              localCs = case mScheme of
+                Just sc -> Set.fromFoldable (map (showConstraint emptySubst) sc.constraints)
+                Nothing -> Set.empty
+              metaToRigid = metaNamesToRigid localMetas
+              isCaptured c =
+                let
+                  subArgs = map (applySubst subst) c.args
+                  rigidC = c { args = map (applySubst metaToRigid) subArgs }
+                in
+                  Set.member (showConstraint emptySubst rigidC) localCs
+                    || Array.any (\a ->
+                         (hasLocal && Array.any (\m -> Map.member m localMetas) (freeMetas subst a))
+                           || Array.any (\v -> Set.member v localVars) (Array.fromFoldable (freeRigidVars a))
+                       ) subArgs
+            in
+              foldl (\b c -> if isCaptured c then b else pushBuf b c) acc cs
 
 collectTExprConstraintMetas :: Subst -> TExpr -> Set Int
 collectTExprConstraintMetas subst expr =
@@ -4956,6 +5366,11 @@ checkBinder ctx pat expectedTy env st0 = case pat of
     st1 <- unify sp expectedTy annTy st0b
     checkBinder ctx inner annTy env st1
 
+stripExprTypeApps :: Expr -> Expr
+stripExprTypeApps = case _ of
+  TypeApp _ e _ -> stripExprTypeApps e
+  other -> other
+
 -- | Zonking + Dictionary Resolution: converts `TExpr` into final `tcorefn` `Expr`,
 -- | threading `DictCache` to hoist and memoize reusable ground dictionaries.
 zonkExpr :: ZonkCtx -> TExpr -> DictCache -> Either String (Tuple Expr DictCache)
@@ -4965,7 +5380,9 @@ zonkExpr zctx = go
   tyConv = tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just zctx.tyMemo) zctx.newtypesCF zctx.subst zctx.metaNames
 
   zAnn :: TAnn -> Ann
-  zAnn a = typedAnn a.span (tyConv a.ty) a.meta
+  zAnn a =
+    if zctx.skipExprTypes then metaAnn a.span a.meta
+    else typedAnn a.span (tyConv a.ty) a.meta
 
   isPgFailIdent :: String -> Boolean
   isPgFailIdent name = SCU.take 8 name == "$pgfail_" || SCU.take 8 name == "$pgnext_"
@@ -4978,11 +5395,15 @@ zonkExpr zctx = go
     TInstVar ann q@(Qualified Nothing name) _ _ | isPgFailIdent name ->
       Right (Tuple (Var (emptyAnn ann.span) q) cache)
     TInstVar ann q scheme typeArgs ->
-      Right (Tuple (zonkInstVar tyConv zctx.subst ann q scheme typeArgs) cache)
+      if zctx.skipExprTypes then
+        Right (Tuple (Var (zAnn ann) q) cache)
+      else
+        Right (Tuple (zonkInstVar tyConv zctx.subst ann q scheme typeArgs) cache)
     TDictApp ann inner constraint -> do
       Tuple innerCore cache1 <- go inner cache
-      Tuple dictExpr cache2 <- solveConstraintCached ann.span zctx.subst zctx.metaNames zctx.classMap zctx.givens zctx.instances zctx.forbidNames constraint cache1
-      Right (Tuple (App (typedAnn ann.span (tyConv ann.ty) (Just IsSyntheticApp)) innerCore dictExpr) cache2)
+      Tuple dictExpr cache2 <- solveConstraintCachedExpanded ann.span zctx.subst zctx.metaNames zctx.classMap zctx.expandedGivens zctx.instances zctx.forbidNames constraint cache1
+      let appAnn = if zctx.skipExprTypes then metaAnn ann.span (Just IsSyntheticApp) else typedAnn ann.span (tyConv ann.ty) (Just IsSyntheticApp)
+      Right (Tuple (App appAnn innerCore dictExpr) cache2)
     TAbsDicts ann cs inner -> do
       let
         dictPrefix = "$rdict_" <> show (Array.length zctx.givens) <> "_"
@@ -4992,10 +5413,12 @@ zonkExpr zctx = go
             (\i c ->
               let
                 dName = dictPrefix <> show i
-                dTy = CFAdt c.classFqn (map tyConv c.args)
+                dAnn =
+                  if zctx.skipExprTypes then emptyAnn ann.span
+                  else typedAnn ann.span (CFAdt c.classFqn (map tyConv c.args)) Nothing
               in
                 { constraint: c
-                , expr: Var (typedAnn ann.span dTy Nothing) (Qualified Nothing dName)
+                , expr: Var dAnn (Qualified Nothing dName)
                 }
             )
             resolvedCs
@@ -5003,20 +5426,25 @@ zonkExpr zctx = go
         innerCs = collectTExprConstraints zctx.subst inner
       stImp <-
         if Array.null innerCs then
-          Right { subst: zctx.subst, nextMeta: zctx.nextMeta }
+          Right { subst: zctx.subst, nextMeta: zctx.nextMeta, groundMemo: purePtrMemo }
         else
-          improveConstraints ann.span zctx.classMap nextGivens zctx.instances innerCs { subst: zctx.subst, nextMeta: zctx.nextMeta }
+          improveConstraints ann.span zctx.classMap nextGivens zctx.instances innerCs { subst: zctx.subst, nextMeta: zctx.nextMeta, groundMemo: purePtrMemo }
       let
         substChanged = Map.size stImp.subst /= Map.size zctx.subst
-        nextMemo = if substChanged then zctx.newPtrMemo 64 else zctx.tyMemo
-      Tuple innerCore cache1 <- zonkExpr (zctx { subst = stImp.subst, nextMeta = stImp.nextMeta, givens = nextGivens, tyMemo = nextMemo }) inner cache
+        nextMemo = if substChanged && not zctx.skipExprTypes then zctx.newPtrMemo 64 else zctx.tyMemo
+        nextExpanded =
+          if substChanged then
+            prepareExpandedGivens zctx.skipExprTypes zctx.newtypesCF ann.span stImp.subst zctx.metaNames zctx.classMap nextGivens
+          else
+            prepareExpandedGivens zctx.skipExprTypes zctx.newtypesCF ann.span stImp.subst zctx.metaNames zctx.classMap localGivens <> zctx.expandedGivens
+      Tuple innerCore cache1 <- zonkExpr (zctx { subst = stImp.subst, nextMeta = stImp.nextMeta, givens = nextGivens, expandedGivens = nextExpanded, tyMemo = nextMemo }) inner cache
       let
-        innerCfTy =
+        mkInnerCfTy _ =
           if substChanged then
             tyToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF stImp.subst zctx.metaNames (flattenTopScheme ann.ty).ty
           else
             tyConv (flattenTopScheme ann.ty).ty
-      Right (Tuple (wrapConstraintLambdasNamed zctx.newtypesCF dictPrefix ann.span resolvedCs innerCfTy innerCore) cache1)
+      Right (Tuple (wrapConstraintLambdasWith zctx.skipExprTypes zctx.newtypesCF dictPrefix ann.span resolvedCs mkInnerCfTy innerCore) cache1)
     TLiteral ann lit -> do
       Tuple lit' cache1 <- traverseLitState go lit cache
       Right (Tuple (Literal (zAnn ann) lit') cache1)
@@ -5029,11 +5457,14 @@ zonkExpr zctx = go
         Tuple v' c' <- go v c
         Right (Tuple (Tuple k v') c')) updates cache1
       let
-        updatedKeys = Set.fromFoldable (map (\(Tuple k _) -> k) updates)
-        copyKeys = case applySubst zctx.subst ann.ty of
-          TRecord (TRow allFields Nothing) ->
-            Just (Array.mapMaybe (\(Tuple k _) -> if Set.member k updatedKeys then Nothing else Just k) allFields)
-          _ -> Nothing
+        copyKeys =
+          if zctx.skipExprTypes then Nothing
+          else
+            let updatedKeys = Set.fromFoldable (map (\(Tuple k _) -> k) updates)
+            in case applySubst zctx.subst ann.ty of
+              TRecord (TRow allFields Nothing) ->
+                Just (Array.mapMaybe (\(Tuple k _) -> if Set.member k updatedKeys then Nothing else Just k) allFields)
+              _ -> Nothing
       Right (Tuple (ObjectUpdate (zAnn ann) base' copyKeys updates') cache2)
     TAbs ann param body -> do
       Tuple body' cache1 <- go body cache
@@ -5041,11 +5472,25 @@ zonkExpr zctx = go
     TAppExpr ann fn arg -> do
       Tuple fn' cache1 <- go fn cache
       Tuple arg' cache2 <- go arg cache1
-      Right (Tuple (App (zAnn ann) fn' arg') cache2)
+      case fn' of
+        App _ innerFn x ->
+          case stripExprTypeApps innerFn of
+            Var _ (Qualified (Just [ "Data", "Function" ]) "apply") ->
+              Right (Tuple (App (zAnn ann) x arg') cache2)
+            Var _ (Qualified (Just [ "Data", "Function" ]) "applyFlipped") ->
+              Right (Tuple (App (zAnn ann) arg' x) cache2)
+            _ -> Right (Tuple (App (zAnn ann) fn' arg') cache2)
+        _ -> Right (Tuple (App (zAnn ann) fn' arg') cache2)
     TCase ann scs alts -> do
       Tuple scs' cache1 <- traverseStateEither go scs cache
       Tuple alts' cache2 <- traverseStateEither zonkAlt alts cache1
-      Right (Tuple (Case (zAnn ann) scs' alts') cache2)
+      let
+        scsFinal =
+          if zctx.skipExprTypes then
+            Array.zipWith (\orig scr -> setExprAnnTyp (scrutineeShallowCfTy zctx.subst orig) scr) scs scs'
+          else
+            scs'
+      Right (Tuple (Case (zAnn ann) scsFinal alts') cache2)
     TLet ann binds body -> do
       Tuple binds' cache1 <- traverseStateEither zonkBind binds cache
       Tuple body' cache2 <- go body cache1
@@ -5066,19 +5511,26 @@ zonkExpr zctx = go
         let bindCs = collectTExprConstraints zctx.subst e
         in
           if Array.null bindCs then
-            Right { subst: zctx.subst, nextMeta: zctx.nextMeta }
+            Right { subst: zctx.subst, nextMeta: zctx.nextMeta, groundMemo: purePtrMemo }
           else
-            improveConstraints ann.span zctx.classMap zctx.givens zctx.instances bindCs { subst: zctx.subst, nextMeta: zctx.nextMeta }
+            improveConstraints ann.span zctx.classMap zctx.givens zctx.instances bindCs { subst: zctx.subst, nextMeta: zctx.nextMeta, groundMemo: purePtrMemo }
       else
-        Right { subst: zctx.subst, nextMeta: zctx.nextMeta }
+        Right { subst: zctx.subst, nextMeta: zctx.nextMeta, groundMemo: purePtrMemo }
     let
       substChanged = Map.size stImp.subst /= Map.size zctx.subst
       needNewCtx = hasLocal || substChanged
       merged = if hasLocal then Map.union localMetas zctx.metaNames else zctx.metaNames
-      nextMemo = if needNewCtx then zctx.newPtrMemo 8 else zctx.tyMemo
+      nextMemo = if needNewCtx && not zctx.skipExprTypes then zctx.newPtrMemo 8 else zctx.tyMemo
       bindAnn =
         if isPgFail then
           emptyAnn ann.span
+        else if zctx.skipExprTypes then
+          let
+            mPartial = case mScheme of
+              Just sc -> partialOnlySchemeCfTy sc
+              Nothing -> partialOnlyTyCfTy stImp.subst ann.ty
+          in
+            { sourceSpan: ann.span, meta: ann.meta, typ: mPartial, usage: Nothing }
         else if needNewCtx then
           case mScheme of
             Just sc -> typedAnn ann.span (schemeToCoreFnMemoWithSize (Just zctx.sizeMemo) (Just nextMemo) zctx.newtypesCF stImp.subst merged sc) ann.meta
@@ -5089,7 +5541,12 @@ zonkExpr zctx = go
             Nothing -> typedAnn ann.span (tyConv ann.ty) ann.meta
     Tuple e' cache1 <-
       if needNewCtx then
-        zonkExpr (zctx { subst = stImp.subst, nextMeta = stImp.nextMeta, metaNames = merged, tyMemo = nextMemo }) e cache
+        let
+          nextExpanded =
+            if Array.null zctx.givens then []
+            else prepareExpandedGivens zctx.skipExprTypes zctx.newtypesCF ann.span stImp.subst merged zctx.classMap zctx.givens
+        in
+          zonkExpr (zctx { subst = stImp.subst, nextMeta = stImp.nextMeta, metaNames = merged, expandedGivens = nextExpanded, tyMemo = nextMemo }) e cache
       else
         go e cache
     Right (Tuple { bindAnn, expr: e' } cache1)

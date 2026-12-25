@@ -1329,5 +1329,76 @@ else
   ko "local-poly-improve fixture failed to compile"
 fi
 
+echo "=== 19. --skip-corefn-opt & --skip-expr-types diagnostics & exhaustivity parity ==="
+mkdir -p "$TMP/fast-opts/src" "$TMP/fast-opts-partial/src"
+cat > "$TMP/fast-opts/src/Main.purs" <<'EOF'
+module Main where
+
+foreign import addInt :: Int -> Int -> Int
+foreign import addNum :: Number -> Number -> Number
+
+data Color = Red | Green | Blue
+newtype Box a = Box a
+
+type Rec = { i :: Int, n :: Number, s :: String, b :: Boolean, c :: Color, bx :: Box Int }
+
+mkRec :: Int -> Number -> Rec
+mkRec x y = { i: addInt x 1, n: addNum y (-0.0), s: "ok", b: true, c: Red, bx: Box x }
+
+updRec :: Rec -> Rec
+updRec r = r { i = addInt r.i 2 }
+
+partialColorOk :: Partial => Color -> Int
+partialColorOk = case _ of
+  Red -> 1
+  Green -> 2
+
+redundantBool :: Boolean -> Int
+redundantBool = case _ of
+  true -> 1
+  false -> 2
+  _ -> 3
+EOF
+cat > "$TMP/fast-opts-partial/src/Main.purs" <<'EOF'
+module Main where
+
+data Color = Red | Green | Blue
+
+partialColorErr :: Color -> Int
+partialColorErr = case _ of
+  Red -> 1
+  Green -> 2
+EOF
+if "$MU_BIN" compile "$TMP/fast-opts/src/Main.purs" --no-corefn-json --json-errors -o "$TMP/fast-opts/out-full" >"$TMP/fast-opts/full.json" 2>/dev/null \
+  && "$MU_BIN" compile "$TMP/fast-opts/src/Main.purs" --no-corefn-json --skip-corefn-opt --skip-expr-types --json-errors -o "$TMP/fast-opts/out-fast" >"$TMP/fast-opts/fast.json" 2>/dev/null \
+  && ! "$MU_BIN" compile "$TMP/fast-opts-partial/src/Main.purs" --no-corefn-json --json-errors -o "$TMP/fast-opts-partial/out-full" >"$TMP/fast-opts-partial/full.json" 2>/dev/null \
+  && ! "$MU_BIN" compile "$TMP/fast-opts-partial/src/Main.purs" --no-corefn-json --skip-corefn-opt --skip-expr-types --json-errors -o "$TMP/fast-opts-partial/out-fast" >"$TMP/fast-opts-partial/fast.json" 2>/dev/null; then
+  if diff -u "$TMP/fast-opts/full.json" "$TMP/fast-opts/fast.json" >/dev/null 2>&1 \
+    && diff -u "$TMP/fast-opts-partial/full.json" "$TMP/fast-opts-partial/fast.json" >/dev/null 2>&1 \
+    && grep -q '"RedundantPattern"' "$TMP/fast-opts/fast.json" \
+    && grep -q '"PartialCase"' "$TMP/fast-opts-partial/fast.json"; then
+    ok "--skip-corefn-opt --skip-expr-types preserves exact diagnostics, PartialCase, and RedundantPattern"
+  else
+    ko "--skip-corefn-opt --skip-expr-types diagnostic mismatch vs full mode"
+  fi
+else
+  ko "fast-opts fixture failed unexpectedly"
+fi
+
+echo "=== 20. Lexer O(1)-stack TCO on huge punctuation-heavy modules ==="
+mkdir -p "$TMP/lex-tco/src"
+python3 - "$TMP/lex-tco/src/Main.purs" <<'PY'
+import sys
+# 10,000 record entries = 50,000+ single-char punctuation tokens ({ } , [ ])
+entries = [f"{{ a: {i}, b: [{i}, {i+1}] }}" for i in range(10000)]
+src = "module Main where\n\nbig :: Array { a :: Int, b :: Array Int }\nbig =\n  [ " + "\n  , ".join(entries) + "\n  ]\n"
+open(sys.argv[1], "w").write(src)
+PY
+if "$MU_BIN" compile "$TMP/lex-tco/src/Main.purs" --no-corefn-json -o "$TMP/lex-tco/out" >/dev/null 2>&1; then
+  ok "lexer O(1)-stack TCO handles 50,000+ punctuation tokens without stack overflow"
+else
+  ko "lexer failed on huge punctuation-heavy module (possible TCO stack overflow)"
+fi
+
 echo "=== Summary: $pass passed, $fail failed ==="
 [[ "$fail" -eq 0 ]]

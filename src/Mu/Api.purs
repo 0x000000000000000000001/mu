@@ -46,9 +46,13 @@ type CompileOptions =
   , cacheDir :: Maybe String
   , emitCoreFnJson :: Boolean
   , skipSourceUsage :: Boolean
+  , skipCoreFnOpt :: Boolean
+  , skipExprTypes :: Boolean
   , quiet :: Boolean
   , expandGlobs :: Boolean
   , forceAll :: Boolean
+  , skipCacheWrite :: Boolean
+  , onModuleCompiled :: Maybe (CompiledModuleMem -> String)
   , pruneFilter :: Maybe PruneFilter
   }
 
@@ -58,9 +62,13 @@ defaultCompileOptions outputDir =
   , cacheDir: Nothing
   , emitCoreFnJson: false
   , skipSourceUsage: false
+  , skipCoreFnOpt: false
+  , skipExprTypes: false
   , quiet: true
   , expandGlobs: false
   , forceAll: false
+  , skipCacheWrite: false
+  , onModuleCompiled: Nothing
   , pruneFilter: Nothing
   }
 
@@ -102,8 +110,12 @@ compileFilesStreamingWithHost host opts inputs onLevel = do
       , cacheDir
       , emitCoreFnJson: opts.emitCoreFnJson
       , skipSourceUsage: opts.skipSourceUsage
+      , skipCoreFnOpt: opts.skipCoreFnOpt
+      , skipExprTypes: opts.skipExprTypes
       , quiet: opts.quiet
       , forceAll: opts.forceAll
+      , skipCacheWrite: opts.skipCacheWrite
+      , onModuleCompiled: opts.onModuleCompiled
       , pruneFilter: opts.pruneFilter
       }
   res <- compileIncrementalWith host incOpts onLevel paths
@@ -137,8 +149,13 @@ openCacheSessionWithHost host opts =
     cacheDir = case opts.cacheDir of
       Just d -> d
       Nothing -> opts.outputDir <> "/.mu-cache"
+    checkOpts =
+      { skipSourceUsage: opts.skipSourceUsage
+      , skipCoreFnOpt: opts.skipCoreFnOpt
+      , skipExprTypes: opts.skipExprTypes
+      }
   in
-    Driver.openCacheSessionWithOpts host opts.skipSourceUsage cacheDir
+    Driver.openCacheSessionWithCheckOpts host checkOpts cacheDir
 
 -- | Parse a single module source text outside any session lock for parallel materialization.
 parseMaterializeSourceWithHost
@@ -177,8 +194,13 @@ compileModulesFromCacheWithHost host opts targetKeys =
     cacheDir = case opts.cacheDir of
       Just d -> d
       Nothing -> opts.outputDir <> "/.mu-cache"
+    checkOpts =
+      { skipSourceUsage: opts.skipSourceUsage
+      , skipCoreFnOpt: opts.skipCoreFnOpt
+      , skipExprTypes: opts.skipExprTypes
+      }
   in
-    Driver.compileModulesFromCacheWithOpts host opts.skipSourceUsage cacheDir targetKeys
+    Driver.compileModulesFromCacheWithCheckOpts host checkOpts cacheDir targetKeys
 
 -- | Re-materialize a single module from an alternate source text against cached deps in `externs.pack`.
 compileSourceFromCacheWithHost :: MuHost -> CompileOptions -> String -> String -> Effect (Either (Array Diagnostic) CompiledModuleMem)
@@ -187,5 +209,10 @@ compileSourceFromCacheWithHost host opts modKey sourceText =
     cacheDir = case opts.cacheDir of
       Just d -> d
       Nothing -> opts.outputDir <> "/.mu-cache"
+    checkOpts =
+      { skipSourceUsage: opts.skipSourceUsage
+      , skipCoreFnOpt: opts.skipCoreFnOpt
+      , skipExprTypes: opts.skipExprTypes
+      }
   in
-    Driver.compileSourceFromCacheWithOpts host opts.skipSourceUsage cacheDir modKey sourceText
+    Driver.compileSourceFromCacheWithCheckOpts host checkOpts cacheDir modKey sourceText

@@ -30,6 +30,18 @@ fi
 
 mkdir -p "$(dirname "$OUT_BIN")"
 OUT_ABS="$(cd "$(dirname "$OUT_BIN")" && pwd)/$(basename "$OUT_BIN")"
+LTO_MODE="${MU_RUST_LTO:-}"
+if [[ -z "$LTO_MODE" ]]; then
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    if [[ -x "$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/ld64.lld" ]]; then
+      LTO_MODE="thin"
+    else
+      LTO_MODE="off"
+    fi
+  else
+    LTO_MODE="thin"
+  fi
+fi
 
 rm -rf "$WORK"
 mkdir -p "$WORK/output"
@@ -58,7 +70,7 @@ cp "$ROOT/Cargo.toml" "$WORK/Cargo.toml"
   done
 } > "$WORK/spago.yaml"
 
-flags=(--output "$WORK/output" --main Mu.Cli -o "$OUT_ABS")
+flags=(--rust-only --no-auto-par --output "$WORK/output" --main Mu.Cli)
 if [[ -n "$PROFILE_FLAG" ]]; then
   flags=("$PROFILE_FLAG" "${flags[@]}")
 fi
@@ -67,6 +79,46 @@ fi
   cd "$WORK"
   "$PURUST_BIN" "${flags[@]}"
 )
+
+CARGO_ARGS=(build --manifest-path "$WORK/output/purust_output/Cargo.toml" --bin purust_output)
+BUILT_SUBDIR="release"
+if [[ -n "$PROFILE_FLAG" ]]; then
+  BUILT_SUBDIR="debug"
+else
+  CARGO_ARGS+=(--release)
+fi
+
+EXTRA_RUSTFLAGS=""
+TARGET=""
+if [[ "$(uname -s)" == "Darwin" && "$LTO_MODE" != "off" && -z "$PROFILE_FLAG" ]]; then
+  GCC_LD_DIR="$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld"
+  if [[ -x "$GCC_LD_DIR/ld64.lld" ]]; then
+    TARGET="aarch64-apple-darwin"
+    CARGO_ARGS+=(--target "$TARGET")
+    EXTRA_RUSTFLAGS="-C link-arg=-B$GCC_LD_DIR -C link-arg=-fuse-ld=lld"
+  fi
+fi
+if [[ -n "$TARGET" ]]; then
+  BUILT_BIN="$WORK/output/purust_output/target/$TARGET/$BUILT_SUBDIR/purust_output"
+else
+  BUILT_BIN="$WORK/output/purust_output/target/$BUILT_SUBDIR/purust_output"
+fi
+
+if [[ -n "$EXTRA_RUSTFLAGS" && "$TARGET" == "aarch64-apple-darwin" ]]; then
+  CARGO_PROFILE_RELEASE_LTO="$LTO_MODE" CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$EXTRA_RUSTFLAGS" cargo "${CARGO_ARGS[@]}"
+elif [[ -n "$EXTRA_RUSTFLAGS" ]]; then
+  CARGO_PROFILE_RELEASE_LTO="$LTO_MODE" RUSTFLAGS="$EXTRA_RUSTFLAGS" cargo "${CARGO_ARGS[@]}"
+else
+  CARGO_PROFILE_RELEASE_LTO="$LTO_MODE" cargo "${CARGO_ARGS[@]}"
+fi
+
+tmp_bin="$(mktemp "$(dirname "$OUT_ABS")/.mu.XXXXXX")"
+cp "$BUILT_BIN" "$tmp_bin"
+if [[ -z "$PROFILE_FLAG" ]] && command -v strip >/dev/null 2>&1; then
+  strip "$tmp_bin" || true
+fi
+chmod 0755 "$tmp_bin"
+mv -f "$tmp_bin" "$OUT_ABS"
 
 if [[ "$KEEP_WORKSPACE" != "1" ]]; then
   rm -rf "$WORK"

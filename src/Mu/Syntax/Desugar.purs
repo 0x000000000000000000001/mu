@@ -22,6 +22,17 @@ import Mu.Syntax.Ast (Associativity(..), BinderOpSegment, CaseBranch, DoStmt(..)
 
 type QOpMap = Map String (Map String OpInfo)
 
+data SList a
+  = SNil
+  | SCons a (SList a)
+
+slistToArray :: forall a. SList a -> Array a
+slistToArray xs = Pure.finishBuf (go xs Pure.emptyBuf)
+  where
+  go l buf = case l of
+    SNil -> buf
+    SCons h t -> go t (Pure.pushBuf buf h)
+
 modKeyFast :: Array String -> String
 modKeyFast = case _ of
   [ a ] -> a
@@ -50,7 +61,8 @@ desugarExpr ops qOps hasDiscard = go
           Right (ExprApp sp (ExprVar sp Nothing "negate") inner')
     ExprCtor sp m n -> Right (ExprCtor sp m n)
     ExprVar sp m n ->
-      case lookupOp ops qOps m n of
+      if isNonOpStart n then Right (ExprVar sp m n)
+      else case lookupOp ops qOps m n of
         Just info ->
           if isUpperStart info.targetName then
             Right (ExprCtor sp (Just info.targetMod) info.targetName)
@@ -166,26 +178,31 @@ desugarExpr ops qOps hasDiscard = go
         Nothing -> do
           e' <- go e
           Right (ExprAccess sp e' f)
-    ExprApp sp f x -> do
-      let
-        Tuple headE args = unwindAppExpr (ExprApp sp f x) []
-        Tuple { params: p0, headE': hE } idx0 = case headE of
-          ExprWildcard wsp -> Tuple { params: [ PatVar wsp "$w0" ], headE': ExprVar wsp Nothing "$w0" } 1
-          _ -> Tuple { params: [], headE': headE } 0
-        Tuple { params, args': aEs } _ =
-          foldl
-            (\(Tuple acc idx) a -> case a of
-              ExprWildcard wsp ->
-                let w = "$w" <> show idx
-                in Tuple { params: Array.snoc acc.params (PatVar wsp w), args': Array.snoc acc.args' (ExprVar wsp Nothing w) } (idx + 1)
-              _ -> Tuple { params: acc.params, args': Array.snoc acc.args' a } idx
-            )
-            (Tuple { params: p0, args': [] } idx0)
-            args
-      h' <- go hE
-      as' <- traverseEither go aEs
-      let appE = foldl (\acc a -> ExprApp sp acc a) h' as'
-      Right (if Array.null params then appE else ExprLam sp params appE)
+    ExprApp sp f x ->
+      if not (hasDirectAppWildcard f) && not (isWildcardExpr x) then do
+        f' <- go f
+        x' <- go x
+        Right (ExprApp sp f' x')
+      else do
+        let
+          Tuple headE args = unwindAppExpr (ExprApp sp f x) SNil
+          Tuple { params: p0, headE': hE } idx0 = case headE of
+            ExprWildcard wsp -> Tuple { params: [ PatVar wsp "$w0" ], headE': ExprVar wsp Nothing "$w0" } 1
+            _ -> Tuple { params: [], headE': headE } 0
+          Tuple { params, args': aEs } _ =
+            foldl
+              (\(Tuple acc idx) a -> case a of
+                ExprWildcard wsp ->
+                  let w = "$w" <> show idx
+                  in Tuple { params: Array.snoc acc.params (PatVar wsp w), args': Pure.pushBuf acc.args' (ExprVar wsp Nothing w) } (idx + 1)
+                _ -> Tuple { params: acc.params, args': Pure.pushBuf acc.args' a } idx
+              )
+              (Tuple { params: p0, args': Pure.emptyBuf } idx0)
+              args
+        h' <- go hE
+        as' <- traverseEither go (Pure.finishBuf aEs)
+        let appE = foldl (\acc a -> ExprApp sp acc a) h' as'
+        Right (if Array.null params then appE else ExprLam sp params appE)
     ExprLam sp ps body -> do
       ps' <- traverseEither (desugarBinder ops qOps) ps
       body' <- go body
@@ -194,57 +211,76 @@ desugarExpr ops qOps hasDiscard = go
       binds' <- traverseEither (desugarLetBinding ops qOps hasDiscard) binds
       body' <- go body
       Right (ExprLet sp binds' body')
-    ExprIf sp c t f -> do
-      let
-        stepW (Tuple { params, out } idx) e = case e of
-          ExprWildcard wsp ->
-            let w = "$w" <> show idx
-            in Tuple { params: Array.snoc params (PatVar wsp w), out: Array.snoc out (ExprVar wsp Nothing w) } (idx + 1)
-          _ -> Tuple { params, out: Array.snoc out e } idx
-        Tuple r _ = foldl stepW (Tuple { params: [], out: [] } 0) [ c, t, f ]
-      case r.out of
-        [ c0, t0, f0 ] -> do
-          c' <- go c0
-          t' <- go t0
-          f' <- go f0
-          let ifE = ExprIf sp c' t' f'
-          Right (if Array.null r.params then ifE else ExprLam sp r.params ifE)
-        _ -> do
-          c' <- go c
-          t' <- go t
-          f' <- go f
-          Right (ExprIf sp c' t' f')
+    ExprIf sp c t f ->
+      if not (isWildcardExpr c) && not (isWildcardExpr t) && not (isWildcardExpr f) then do
+        c' <- go c
+        t' <- go t
+        f' <- go f
+        Right (ExprIf sp c' t' f')
+      else do
+        let
+          stepW (Tuple { params, out } idx) e = case e of
+            ExprWildcard wsp ->
+              let w = "$w" <> show idx
+              in Tuple { params: Array.snoc params (PatVar wsp w), out: Array.snoc out (ExprVar wsp Nothing w) } (idx + 1)
+            _ -> Tuple { params, out: Array.snoc out e } idx
+          Tuple r _ = foldl stepW (Tuple { params: [], out: [] } 0) [ c, t, f ]
+        case r.out of
+          [ c0, t0, f0 ] -> do
+            c' <- go c0
+            t' <- go t0
+            f' <- go f0
+            let ifE = ExprIf sp c' t' f'
+            Right (if Array.null r.params then ifE else ExprLam sp r.params ifE)
+          _ -> do
+            c' <- go c
+            t' <- go t
+            f' <- go f
+            Right (ExprIf sp c' t' f')
     ExprCase sp scs branches -> do
       scs' <- traverseEither go scs
       branches' <- traverseEither desugarBranch branches
       Right (ExprCase sp scs' branches')
-    ExprOpChain sp first segs -> do
-      let
-        Tuple { params: p0, firstE } idx0 = case first of
-          ExprWildcard wsp -> Tuple { params: [ PatVar wsp "$w0" ], firstE: ExprVar wsp Nothing "$w0" } 1
-          _ -> Tuple { params: [], firstE: first } 0
-        Tuple { params, segsOut } _ =
-          foldl
-            (\(Tuple acc idx) s -> case s.rhs of
-              ExprWildcard wsp ->
-                let w = "$w" <> show idx
-                in Tuple { params: Array.snoc acc.params (PatVar wsp w), segsOut: Array.snoc acc.segsOut (s { rhs = ExprVar wsp Nothing w }) } (idx + 1)
-              _ -> Tuple { params: acc.params, segsOut: Array.snoc acc.segsOut s } idx
-            )
-            (Tuple { params: p0, segsOut: [] } idx0)
-            segs
-      first' <- go firstE
-      segs' <- traverseEither
-        (\s -> do
-          r <- go s.rhs
-          bt' <- case s.backtickExpr of
-            Nothing -> Right Nothing
-            Just be -> map Just (go be)
-          Right (s { rhs = r, backtickExpr = bt' })
-        )
-        segsOut
-      resolved <- resolveOpChain ops qOps first' segs'
-      Right (if Array.null params then resolved else ExprLam sp params resolved)
+    ExprOpChain sp first segs ->
+      if not (isWildcardExpr first) && not (Array.any (\s -> isWildcardExpr s.rhs) segs) then do
+        first' <- go first
+        segs' <- traverseEither
+          (\s -> do
+            r <- go s.rhs
+            bt' <- case s.backtickExpr of
+              Nothing -> Right Nothing
+              Just be -> map Just (go be)
+            Right (s { rhs = r, backtickExpr = bt' })
+          )
+          segs
+        resolveOpChain ops qOps first' segs'
+      else do
+        let
+          Tuple { params: p0, firstE } idx0 = case first of
+            ExprWildcard wsp -> Tuple { params: [ PatVar wsp "$w0" ], firstE: ExprVar wsp Nothing "$w0" } 1
+            _ -> Tuple { params: [], firstE: first } 0
+          Tuple { params, segsOut } _ =
+            foldl
+              (\(Tuple acc idx) s -> case s.rhs of
+                ExprWildcard wsp ->
+                  let w = "$w" <> show idx
+                  in Tuple { params: Array.snoc acc.params (PatVar wsp w), segsOut: Pure.pushBuf acc.segsOut (s { rhs = ExprVar wsp Nothing w }) } (idx + 1)
+                _ -> Tuple { params: acc.params, segsOut: Pure.pushBuf acc.segsOut s } idx
+              )
+              (Tuple { params: p0, segsOut: Pure.emptyBuf } idx0)
+              segs
+        first' <- go firstE
+        segs' <- traverseEither
+          (\s -> do
+            r <- go s.rhs
+            bt' <- case s.backtickExpr of
+              Nothing -> Right Nothing
+              Just be -> map Just (go be)
+            Right (s { rhs = r, backtickExpr = bt' })
+          )
+          (Pure.finishBuf segsOut)
+        resolved <- resolveOpChain ops qOps first' segs'
+        Right (if Array.null params then resolved else ExprLam sp params resolved)
     ExprDo sp mQual stmts -> do
       stmts' <- traverseEither desugarDoStmt stmts
       desugarDoBlock sp mQual hasDiscard stmts'
@@ -476,7 +512,7 @@ type PendingOp =
 
 resolveOpChain :: Map String OpInfo -> QOpMap -> SurfaceExpr -> Array OpSegment -> Either String SurfaceExpr
 resolveOpChain ops qOps first segs = do
-  res <- foldl step (Right { vals: [ first ], opStack: [] }) segs
+  res <- foldl step (Right { vals: SCons first SNil, opStack: SNil }) segs
   drainAll res.vals res.opStack
   where
   step acc seg = case acc of
@@ -497,8 +533,8 @@ resolveOpChain ops qOps first segs = do
             }
         popped <- popHigher incoming st.vals st.opStack
         Right
-          { vals: Array.snoc popped.vals seg.rhs
-          , opStack: Array.snoc popped.opStack incoming
+          { vals: SCons seg.rhs popped.vals
+          , opStack: SCons incoming popped.opStack
           }
       else
         case lookupOp ops qOps seg.modName seg.op of
@@ -519,14 +555,14 @@ resolveOpChain ops qOps first segs = do
                 }
             popped <- popHigher incoming st.vals st.opStack
             Right
-              { vals: Array.snoc popped.vals seg.rhs
-              , opStack: Array.snoc popped.opStack incoming
+              { vals: SCons seg.rhs popped.vals
+              , opStack: SCons incoming popped.opStack
               }
 
-  popHigher :: PendingOp -> Array SurfaceExpr -> Array PendingOp -> Either String { vals :: Array SurfaceExpr, opStack :: Array PendingOp }
-  popHigher inc vals stack = case Array.unsnoc stack of
-    Nothing -> Right { vals, opStack: stack }
-    Just { init, last: top } ->
+  popHigher :: PendingOp -> SList SurfaceExpr -> SList PendingOp -> Either String { vals :: SList SurfaceExpr, opStack :: SList PendingOp }
+  popHigher inc vals stack = case stack of
+    SNil -> Right { vals, opStack: stack }
+    SCons top init ->
       if top.prec > inc.prec then do
         vals' <- applyTopOp top vals
         popHigher inc vals' init
@@ -542,32 +578,49 @@ resolveOpChain ops qOps first segs = do
       else
         Right { vals, opStack: stack }
 
-  drainAll :: Array SurfaceExpr -> Array PendingOp -> Either String SurfaceExpr
-  drainAll vals stack = case Array.unsnoc stack of
-    Nothing -> case vals of
-      [ single ] -> Right single
+  drainAll :: SList SurfaceExpr -> SList PendingOp -> Either String SurfaceExpr
+  drainAll vals stack = case stack of
+    SNil -> case vals of
+      SCons single SNil -> Right single
       _ -> Left "internal operator resolution error"
-    Just { init, last: top } -> do
+    SCons top init -> do
       vals' <- applyTopOp top vals
       drainAll vals' init
 
-  applyTopOp :: PendingOp -> Array SurfaceExpr -> Either String (Array SurfaceExpr)
-  applyTopOp top vals = case Array.unsnoc vals of
-    Nothing -> Left (spanErr top.span "missing right operand")
-    Just { init: rest1, last: rhs } -> case Array.unsnoc rest1 of
-      Nothing -> Left (spanErr top.span "missing left operand")
-      Just { init: rest2, last: lhs } ->
-        let
-          opVar = case top.backtickExpr of
-            Just be -> be
-            Nothing ->
-              if isUpperStart top.targetName then
-                ExprCtor top.span top.targetMod top.targetName
-              else
-                ExprVar top.span top.targetMod top.targetName
-          applied = ExprApp top.span (ExprApp top.span opVar lhs) rhs
-        in
-          Right (Array.snoc rest2 applied)
+  applyTopOp :: PendingOp -> SList SurfaceExpr -> Either String (SList SurfaceExpr)
+  applyTopOp top = case _ of
+    SCons rhs (SCons lhs rest2) ->
+      let
+        opVar = case top.backtickExpr of
+          Just be -> be
+          Nothing ->
+            if isUpperStart top.targetName then
+              ExprCtor top.span top.targetMod top.targetName
+            else
+              ExprVar top.span top.targetMod top.targetName
+        applied = ExprApp top.span (ExprApp top.span opVar lhs) rhs
+      in
+        Right (SCons applied rest2)
+    SCons _ SNil -> Left (spanErr top.span "missing left operand")
+    SNil -> Left (spanErr top.span "missing right operand")
+
+isNonOpStart :: String -> Boolean
+isNonOpStart s = case SCU.charAt 0 s of
+  Just c ->
+    let code = toCharCode c
+    in (code >= 97 && code <= 122) || (code >= 65 && code <= 90) || code == 95
+  Nothing -> true
+
+isWildcardExpr :: SurfaceExpr -> Boolean
+isWildcardExpr = case _ of
+  ExprWildcard _ -> true
+  _ -> false
+
+hasDirectAppWildcard :: SurfaceExpr -> Boolean
+hasDirectAppWildcard = case _ of
+  ExprWildcard _ -> true
+  ExprApp _ f x -> isWildcardExpr x || hasDirectAppWildcard f
+  _ -> false
 
 isUpperStart :: String -> Boolean
 isUpperStart s = case SCU.charAt 0 s of
@@ -586,10 +639,10 @@ unwindWildcardAccess expr acc = case expr of
   ExprWildcard wsp -> Just { wsp, fields: acc }
   _ -> Nothing
 
-unwindAppExpr :: SurfaceExpr -> Array SurfaceExpr -> Tuple SurfaceExpr (Array SurfaceExpr)
+unwindAppExpr :: SurfaceExpr -> SList SurfaceExpr -> Tuple SurfaceExpr (Array SurfaceExpr)
 unwindAppExpr expr acc = case expr of
-  ExprApp _ f x -> unwindAppExpr f (Array.cons x acc)
-  _ -> Tuple expr acc
+  ExprApp _ f x -> unwindAppExpr f (SCons x acc)
+  _ -> Tuple expr (slistToArray acc)
 
 traverseEither :: forall e a b. (a -> Either e b) -> Array a -> Either e (Array b)
 traverseEither f xs =
