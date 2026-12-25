@@ -37,7 +37,7 @@ import Mu.Syntax.Ast (Associativity(..), CaseBranch, ClassMemberDecl, Constraint
 import Mu.Syntax.Desugar (desugarBinder, desugarExpr, desugarLetBinding)
 import Mu.Type.Entailment (DictCache, GivenDict, InstanceIndex, appendInstances, emptyDictCacheWithOpts, emptyDictCacheWithPrefix, finishDictCache, improveConstraints, indexInstances, isPrimMagicConstraint, prepareExpandedGivens, prependInstances, solveConstraintCached, solveConstraintCachedExpanded, sortFieldsByName)
 import Mu.Type.Types (TyConstraint, Scheme, Subst, Ty(..), applySubst, derefMeta, emptySubst, freeMetas, freeRigidVars, mkAdtApp, monoScheme, schemeHasAny, schemeToCoreFnMemoWithSize, schemeToCoreFnWith, showConstraint, substRigid, substRigidConstraint, tyToCoreFn, tyToCoreFnMemoWithSize, tyToCoreFnWith)
-import Mu.Type.Unify (UnifyState, emptyUnifyStateWith, freshMeta, freshName, generalizeLocal, generalizeLocalWithConstraints, generalizeWithConstraints, instantiate, instantiateWithArgs, unify, walk)
+import Mu.Type.Unify (UnifyState, checkSkolemEscapeWith, emptyUnifyStateWith, freshMeta, freshName, generalizeLocalWithConstraints, generalizeWithConstraints, instantiate, instantiateWithArgs, unify, unifyWithSkip, walk)
 
 type CheckOutput =
   { coreModule :: Module
@@ -830,6 +830,23 @@ checkModuleCore (ParMapFn parMapSub) checkOpts perf depIfaces globalEnv modulePa
         localInstances
         localOps
 
+  _ <-
+    case surf.exports of
+      Nothing -> Right unit
+      Just _ ->
+        checkTransitiveExports
+          surf.span
+          surf.name
+          localTypesPre
+          localSyns0
+          synDeclsRaw
+          localClassInfos
+          localValueBindings
+          localCtorMap
+          exported.interface
+
+  let
+
     sortedValInstBinds = topoSortCoreBinds surf.name (extraDictBinds <> finishDictCache cacheFinal <> instBinds <> valueBinds)
     allDecls =
       if checkOpts.skipCoreFnOpt then
@@ -1407,6 +1424,278 @@ buildExports modName mExports modImports depIfaces vals ctors types typeCtors sy
               , operators: res.operators
               }
           }
+
+-- | Verify PureScript's transitive export rule (`TransitiveExportError`):
+-- | when a module specifies an explicit export list, no exported local value,
+-- | exported data/newtype constructor, exported type synonym, or exported type
+-- | class may reference an unexported type, type synonym (from another exported
+-- | synonym), or type class defined in the same module.
+checkTransitiveExports
+  :: SourceSpan
+  -> ModuleName
+  -> Map String (Array String)
+  -> Map String TypeSynInfo
+  -> Array { name :: String, vars :: Array String, body :: TypeExpr }
+  -> Array ClassInfo
+  -> Map String VarBinding
+  -> Map String CtorInfo
+  -> ModuleInterface
+  -> Either String Unit
+checkTransitiveExports modSpan modName localTypesPre localSyns0 synDeclsRaw localClassInfos localValueBindings localCtorMap iface =
+  let
+    localTypeFqnToName :: Map String String
+    localTypeFqnToName =
+      foldl
+        (\m (Tuple nm fqn) -> Map.insert (modNameKey fqn) nm m)
+        Map.empty
+        (Map.toUnfoldable localTypesPre :: Array (Tuple String (Array String)))
+
+    localClassFqnToName :: Map String String
+    localClassFqnToName =
+      foldl
+        (\m cls -> Map.insert (modNameKey cls.fqn) cls.name m)
+        Map.empty
+        localClassInfos
+
+    localClassNameToFqn :: Map String String
+    localClassNameToFqn =
+      foldl
+        (\m cls -> Map.insert cls.name (modNameKey cls.fqn) m)
+        Map.empty
+        localClassInfos
+
+    localSynNames :: Set String
+    localSynNames = Set.fromFoldable (Array.fromFoldable (Map.keys localSyns0))
+
+    exportedTypeFqns :: Set String
+    exportedTypeFqns =
+      Set.fromFoldable (map modNameKey (Array.fromFoldable (Map.values iface.types)))
+
+    exportedSynNames :: Set String
+    exportedSynNames = Set.fromFoldable (Array.fromFoldable (Map.keys iface.syns))
+
+    exportedClassFqns :: Set String
+    exportedClassFqns =
+      Set.fromFoldable (map (\c -> modNameKey c.fqn) (Array.fromFoldable (Map.values iface.classes)))
+
+    exportedValNames :: Set String
+    exportedValNames = Set.fromFoldable (Array.fromFoldable (Map.keys iface.values))
+
+    collectTyRefs :: Ty -> { adts :: Set String, classes :: Set String } -> { adts :: Set String, classes :: Set String }
+    collectTyRefs ty acc = case ty of
+      TAdt fqn args ->
+        foldl (\a x -> collectTyRefs x a) (acc { adts = Set.insert (modNameKey fqn) acc.adts }) args
+      TArray e -> collectTyRefs e acc
+      TApp c args -> foldl (\a x -> collectTyRefs x a) (collectTyRefs c acc) args
+      TFunc a b -> collectTyRefs b (collectTyRefs a acc)
+      TRecord r -> collectTyRefs r acc
+      TRow fs mTail ->
+        let acc1 = foldl (\a (Tuple _ t) -> collectTyRefs t a) acc fs
+        in case mTail of
+          Nothing -> acc1
+          Just tl -> collectTyRefs tl acc1
+      TForall _ b -> collectTyRefs b acc
+      TConstrained cs b ->
+        let
+          acc1 =
+            foldl
+              (\a c ->
+                foldl (\a2 x -> collectTyRefs x a2) (a { classes = Set.insert (modNameKey c.classFqn) a.classes }) c.args
+              )
+              acc
+              cs
+        in
+          collectTyRefs b acc1
+      _ -> acc
+
+    emptyRefs = { adts: Set.empty, classes: Set.empty }
+
+    collectSchemeRefs :: Scheme -> { adts :: Set String, classes :: Set String }
+    collectSchemeRefs sc =
+      let
+        acc1 =
+          foldl
+            (\a c ->
+              foldl (\a2 x -> collectTyRefs x a2) (a { classes = Set.insert (modNameKey c.classFqn) a.classes }) c.args
+            )
+            emptyRefs
+            sc.constraints
+      in
+        collectTyRefs sc.ty acc1
+
+    missingFromRefs :: { adts :: Set String, classes :: Set String } -> Array String
+    missingFromRefs refs =
+      let
+        missTypes =
+          Array.mapMaybe
+            (\k ->
+              if Set.member k exportedTypeFqns then Nothing
+              else Map.lookup k localTypeFqnToName
+            )
+            (Array.fromFoldable refs.adts)
+        missClasses =
+          Array.mapMaybe
+            (\k ->
+              if Set.member k exportedClassFqns then Nothing
+              else map (\nm -> "class " <> nm) (Map.lookup k localClassFqnToName)
+            )
+            (Array.fromFoldable refs.classes)
+      in
+        nubStrings (missTypes <> missClasses)
+
+    collectTypeExprMissing :: TypeExpr -> Array String -> Array String
+    collectTypeExprMissing te acc = case te of
+      TyCon _ mMod nm ->
+        if mMod == Nothing || mMod == Just modName then
+          let
+            acc1 = case Map.lookup nm localTypesPre of
+              Just fqn | not (Set.member (modNameKey fqn) exportedTypeFqns) -> Array.snoc acc nm
+              _ -> acc
+            acc2 =
+              if Set.member nm localSynNames && not (Set.member nm exportedSynNames) then
+                Array.snoc acc1 nm
+              else
+                acc1
+          in
+            acc2
+        else
+          acc
+      TyApp _ f x -> collectTypeExprMissing x (collectTypeExprMissing f acc)
+      TyOp _ l mMod op r ->
+        let
+          acc0 = collectTypeExprMissing r (collectTypeExprMissing l acc)
+        in
+          if mMod == Nothing || mMod == Just modName then
+            if Set.member op localSynNames && not (Set.member op exportedSynNames) then
+              Array.snoc acc0 op
+            else
+              acc0
+          else
+            acc0
+      TyKinded _ a b -> collectTypeExprMissing b (collectTypeExprMissing a acc)
+      TyArrow _ a b -> collectTypeExprMissing b (collectTypeExprMissing a acc)
+      TyForall _ _ b -> collectTypeExprMissing b acc
+      TyConstrained _ cs b ->
+        let
+          acc1 =
+            foldl
+              (\a c ->
+                let
+                  a1 =
+                    if c.classMod == Nothing || c.classMod == Just modName then
+                      case Map.lookup c.className localClassNameToFqn of
+                        Just fqnKey | not (Set.member fqnKey exportedClassFqns) -> Array.snoc a ("class " <> c.className)
+                        _ -> a
+                    else
+                      a
+                in
+                  foldl (\a2 arg -> collectTypeExprMissing arg a2) a1 c.args
+              )
+              acc
+              cs
+        in
+          collectTypeExprMissing b acc1
+      TyRecord _ fs mTl ->
+        let acc1 = foldl (\a (Tuple _ t) -> collectTypeExprMissing t a) acc fs
+        in case mTl of
+          Nothing -> acc1
+          Just tl -> collectTypeExprMissing tl acc1
+      TyRow _ fs mTl ->
+        let acc1 = foldl (\a (Tuple _ t) -> collectTypeExprMissing t a) acc fs
+        in case mTl of
+          Nothing -> acc1
+          Just tl -> collectTypeExprMissing tl acc1
+      _ -> acc
+
+    reportIfMissing :: String -> Array String -> Either String Unit
+    reportIfMissing subject miss0 =
+      let miss = nubStrings miss0
+      in
+        if Array.null miss then Right unit
+        else
+          Left
+            (typeErr modSpan
+              ("An export for " <> subject <> " requires the following to also be exported: " <> intercalate ", " miss))
+
+    checkValues :: Either String Unit
+    checkValues =
+      foldl
+        (\acc (Tuple valName b) -> case acc of
+          Left err -> Left err
+          Right _ ->
+            if not (Map.member valName localValueBindings) then Right unit
+            else reportIfMissing valName (missingFromRefs (collectSchemeRefs b.scheme))
+        )
+        (Right unit)
+        (Map.toUnfoldable iface.values :: Array (Tuple String VarBinding))
+
+    checkCtors :: Either String Unit
+    checkCtors =
+      foldl
+        (\acc (Tuple ctorName ci) -> case acc of
+          Left err -> Left err
+          Right _ ->
+            if not (Map.member ctorName localCtorMap) then Right unit
+            else
+              let
+                refs = foldl (\a ft -> collectTyRefs ft a) (collectSchemeRefs ci.scheme) ci.fieldTypes
+              in
+                reportIfMissing (qualifiedIdent ci.typeName) (missingFromRefs refs)
+        )
+        (Right unit)
+        (Map.toUnfoldable iface.ctors :: Array (Tuple String CtorInfo))
+
+    checkSyns :: Either String Unit
+    checkSyns =
+      foldl
+        (\acc sd -> case acc of
+          Left err -> Left err
+          Right _ ->
+            if not (Set.member sd.name exportedSynNames) then Right unit
+            else
+              let
+                rawMiss = collectTypeExprMissing sd.body []
+                tyMiss = case Map.lookup sd.name localSyns0 of
+                  Just synInfo -> missingFromRefs (collectTyRefs synInfo.bodyTy emptyRefs)
+                  Nothing -> []
+              in
+                reportIfMissing sd.name (rawMiss <> tyMiss)
+        )
+        (Right unit)
+        synDeclsRaw
+
+    checkClasses :: Either String Unit
+    checkClasses =
+      foldl
+        (\acc cls -> case acc of
+          Left err -> Left err
+          Right _ ->
+            if not (Set.member (modNameKey cls.fqn) exportedClassFqns) then Right unit
+            else
+              let
+                missMethods =
+                  Array.mapMaybe
+                    (\(Tuple mName _) -> if Set.member mName exportedValNames then Nothing else Just mName)
+                    cls.methods
+                supRefs =
+                  foldl
+                    (\a c ->
+                      foldl (\a2 x -> collectTyRefs x a2) (a { classes = Set.insert (modNameKey c.classFqn) a.classes }) c.args
+                    )
+                    emptyRefs
+                    cls.superclasses
+                allRefs =
+                  foldl (\a (Tuple _ mTy) -> collectTyRefs mTy a) supRefs cls.methods
+              in
+                reportIfMissing ("class " <> cls.name) (missMethods <> missingFromRefs allRefs)
+        )
+        (Right unit)
+        localClassInfos
+  in do
+    _ <- checkValues
+    _ <- checkCtors
+    _ <- checkSyns
+    checkClasses
 
 -- | Declaration extractors.
 
@@ -4117,6 +4406,7 @@ inferExpr ctx expr st0 = case expr of
         in
           Right (Tuple3 node inst.ty st1)
   ExprApp span fnExpr argExpr -> do
+    let preFnMeta = st0.nextMeta
     Tuple3 fnCore0 fnTy0 st1 <- inferExpr ctx fnExpr st0
     -- Instantiate any Rank-N leading `forall` / `C =>` on the callee expression itself
     let Tuple3 fnCore fnTy st1b = instantiateRankNWith span fnCore0 fnTy0 st1
@@ -4126,49 +4416,46 @@ inferExpr ctx expr st0 = case expr of
           expHead = walk st1b.subst expectedArgTy
           expIsPoly = isPolyHead expHead
           expArg = if expIsPoly then applySubst st1b.subst expHead else expHead
-          expSc = if expIsPoly then flattenTopScheme expArg else { vars: [], constraints: [], ty: expArg }
           isLamArg = case argExpr of
             ExprLam _ _ _ -> true
             _ -> false
           isFuncExp = case expArg of
             TFunc _ _ -> true
             _ -> false
+          -- Metas created solely while instantiating `fnExpr` that do not appear
+          -- in `retTy`, `fnCore`'s constraints, or prior argument expressions
+          -- (e.g. `b` in `mutate :: forall a b. (forall r. STObject r a -> ST r b) -> Object a -> Object a`)
+          -- are existentially confined to this rank-N argument and cannot escape.
+          phantomFnMetas =
+            if not expIsPoly || st1b.nextMeta <= preFnMeta then Set.empty
+            else
+              let
+                retMs = Set.fromFoldable (freeMetas st1b.subst retTy)
+                csMs =
+                  foldl
+                    (\s c -> foldl (\s2 a -> Set.union s2 (Set.fromFoldable (freeMetas st1b.subst a))) s c.args)
+                    retMs
+                    (collectTExprConstraints st1b.subst fnCore)
+                liveMs = collectFnAppArgMetas st1b.subst fnCore csMs
+                go m acc =
+                  if m >= st1b.nextMeta then acc
+                  else
+                    let acc' = if Set.member m liveMs then acc else Set.insert m acc
+                    in go (m + 1) acc'
+              in
+                go preFnMeta Set.empty
         in
           if isLamArg && (expIsPoly || isFuncExp) then do
-            Tuple argCore st2 <- checkExpr ctx span argExpr expArg st1b
+            Tuple argCore st2 <- checkExprWithSkip phantomFnMetas ctx span argExpr expArg st1b
             Right (Tuple3 (TAppExpr { span, ty: retTy, meta: Nothing } fnCore argCore) retTy st2)
           else if not expIsPoly then do
             Tuple3 argCore0 argTy0 st2 <- inferExpr ctx argExpr st1b
             let Tuple3 argCore argTy st2b = instantiateRankNWith span argCore0 argTy0 st2
             st3 <- unify span argTy expectedArgTy st2b
             Right (Tuple3 (TAppExpr { span, ty: retTy, meta: Nothing } fnCore argCore) retTy st3)
-          else
-            case argExpr of
-              ExprLam _ _ _ -> do
-                Tuple argCore st2 <- checkExpr ctx span argExpr expArg st1b
-                Right (Tuple3 (TAppExpr { span, ty: retTy, meta: Nothing } fnCore argCore) retTy st2)
-              _ -> do
-                Tuple3 argCore0 argTy0 st2 <- inferExpr ctx argExpr st1b
-                let
-                  argHead = walk st2.subst argTy0
-                  argIsPoly = isPolyHead argHead
-                  argTy = if argIsPoly then applySubst st2.subst argHead else argHead
-                  isMeta = case argTy of
-                    TMeta _ -> true
-                    _ -> false
-                  hasMatchingConstraint =
-                    not (Array.null expSc.constraints)
-                      && not (Array.null (collectTExprConstraints st2.subst argCore0))
-                if argIsPoly || (isMeta && not hasMatchingConstraint) then do
-                  st3 <- unify span argTy expectedArgTy st2
-                  Right (Tuple3 (TAppExpr { span, ty: retTy, meta: Nothing } fnCore argCore0) retTy st3)
-                else do
-                  st3 <- unify span argTy expSc.ty st2
-                  let
-                    argCore =
-                      if Array.null expSc.constraints then argCore0
-                      else TAbsDicts { span, ty: expectedArgTy, meta: Nothing } expSc.constraints argCore0
-                  Right (Tuple3 (TAppExpr { span, ty: retTy, meta: Nothing } fnCore argCore) retTy st3)
+          else do
+            Tuple argCore st2 <- checkExprWithSkip phantomFnMetas ctx span argExpr expArg st1b
+            Right (Tuple3 (TAppExpr { span, ty: retTy, meta: Nothing } fnCore argCore) retTy st2)
       _ -> do
         Tuple3 argCore argTy st2 <- inferExpr ctx argExpr st1b
         let Tuple retTy st3 = freshMeta st2
@@ -4380,17 +4667,30 @@ instantiateRankN span expr0 ty0 st0 =
       in
         Tuple3 withDicts inst.ty st1
 
+-- | Collect meta variables appearing in prior argument sub-expressions of a
+-- | callee spine `fnCore` (excluding the callee's own function type).
+collectFnAppArgMetas :: Subst -> TExpr -> Set Int -> Set Int
+collectFnAppArgMetas subst e acc = case e of
+  TAppExpr _ f a ->
+    collectFnAppArgMetas subst f (Set.union acc (Set.fromFoldable (freeMetas subst (texprTy a))))
+  TAbsDicts _ _ inner -> collectFnAppArgMetas subst inner acc
+  TDictApp _ inner _ -> collectFnAppArgMetas subst inner acc
+  _ -> acc
+
 -- | Bidirectional type checking: pushes expected Rank-N / function types into lambdas and `let` bodies.
 checkExpr :: CheckCtx -> SourceSpan -> SurfaceExpr -> Ty -> UnifyState -> Either String (Tuple TExpr UnifyState)
-checkExpr ctx span expr expectedTy0 st0 =
+checkExpr ctx span expr expectedTy0 st0 = checkExprWithSkip Set.empty ctx span expr expectedTy0 st0
+
+checkExprWithSkip :: Set Int -> CheckCtx -> SourceSpan -> SurfaceExpr -> Ty -> UnifyState -> Either String (Tuple TExpr UnifyState)
+checkExprWithSkip skipMetas ctx span expr expectedTy0 st0 =
   let
     expectedTy = walkPolyHead st0.subst expectedTy0
   in
     case expr of
       ExprLam lamSp params body ->
-        checkLam ctx lamSp params body expectedTy st0
+        checkLamWithSkip skipMetas ctx lamSp params body expectedTy st0
       ExprLet letSp binds body ->
-        checkLet ctx letSp binds body expectedTy st0
+        checkLetWithSkip skipMetas ctx letSp binds body expectedTy st0
       _ ->
         let
           expIsPoly = isPolyHead expectedTy
@@ -4422,20 +4722,27 @@ checkExpr ctx span expr expectedTy0 st0 =
                 Right (Tuple e1 st2)
           else do
             let
+              metaCutoff = st0.nextMeta
               expSc = flattenTopScheme expectedTy
-              Tuple { skSub, skBody, skCs } st0b =
-                if Array.null expSc.vars then Tuple { skSub: Map.empty, skBody: expSc.ty, skCs: expSc.constraints } st0
+              Tuple { skSub, skToOrig, skBody, skCs } st0b =
+                if Array.null expSc.vars then Tuple { skSub: Map.empty, skToOrig: Map.empty, skBody: expSc.ty, skCs: expSc.constraints } st0
                 else
                   let
-                    step (Tuple m st) v =
+                    step (Tuple acc st) v =
                       case freshName (v <> "$sk") st of
-                        Tuple sk st' -> Tuple (Map.insert v (TRigid sk) m) st'
-                    Tuple sub st' = foldl step (Tuple Map.empty st0) expSc.vars
+                        Tuple sk st' ->
+                          Tuple
+                            { sub: Map.insert v (TRigid sk) acc.sub
+                            , orig: Map.insert sk v acc.orig
+                            }
+                            st'
+                    Tuple res st' = foldl step (Tuple { sub: Map.empty, orig: Map.empty } st0) expSc.vars
                   in
                     Tuple
-                      { skSub: sub
-                      , skBody: substRigid sub expSc.ty
-                      , skCs: map (substRigidConstraint sub) expSc.constraints
+                      { skSub: res.sub
+                      , skToOrig: res.orig
+                      , skBody: substRigid res.sub expSc.ty
+                      , skCs: map (substRigidConstraint res.sub) expSc.constraints
                       }
                       st'
               ctxSk =
@@ -4450,10 +4757,12 @@ checkExpr ctx span expr expectedTy0 st0 =
                 _ -> false
               hasC = not (Array.null expSc.constraints) && not (Array.null (collectTExprConstraints st1.subst e0))
             if tIsPoly || (isMeta && not hasC) then do
-              st2 <- unify span t1 expectedTy st1
+              st2 <- unifyWithSkip span skipMetas t1 expectedTy st1
+              _ <- checkSkolemEscapeWith span skToOrig metaCutoff skipMetas st0.subst st2.subst
               Right (Tuple e0 st2)
             else do
               st2 <- unify span t1 skBody st1
+              _ <- checkSkolemEscapeWith span skToOrig metaCutoff skipMetas st0.subst st2.subst
               let
                 eOut =
                   if Array.null skCs then e0
@@ -4470,6 +4779,16 @@ skolemizeWithMap vs body st0 =
   in
     Tuple3 sub (substRigid sub body) st1
 
+skMapToOrig :: Map String Ty -> Map String String
+skMapToOrig sub =
+  foldl
+    (\acc (Tuple orig ty) -> case ty of
+      TRigid sk -> Map.insert sk orig acc
+      _ -> acc
+    )
+    Map.empty
+    (Map.toUnfoldable sub :: Array (Tuple String Ty))
+
 checkLam
   :: CheckCtx
   -> SourceSpan
@@ -4478,19 +4797,33 @@ checkLam
   -> Ty
   -> UnifyState
   -> Either String (Tuple TExpr UnifyState)
-checkLam ctx span params body expectedTy0 st0 =
+checkLam ctx span params body expectedTy0 st0 = checkLamWithSkip Set.empty ctx span params body expectedTy0 st0
+
+checkLamWithSkip
+  :: Set Int
+  -> CheckCtx
+  -> SourceSpan
+  -> Array SurfaceBinder
+  -> SurfaceExpr
+  -> Ty
+  -> UnifyState
+  -> Either String (Tuple TExpr UnifyState)
+checkLamWithSkip skipMetas ctx span params body expectedTy0 st0 =
   let
     expectedTy = walkPolyHead st0.subst expectedTy0
   in
     case expectedTy of
       TForall vs innerTy ->
         let
+          metaCutoff = st0.nextMeta
           Tuple3 sub skInner st1 = skolemizeWithMap vs innerTy st0
           ctx' = ctx { scopedTyVars = Map.union sub ctx.scopedTyVars }
-        in
-          checkLam ctx' span params body skInner st1
+        in do
+          Tuple res st2 <- checkLamWithSkip Set.empty ctx' span params body skInner st1
+          _ <- checkSkolemEscapeWith span (skMapToOrig sub) metaCutoff skipMetas st0.subst st2.subst
+          Right (Tuple res st2)
       TConstrained cs innerTy -> do
-        Tuple innerCore st1 <- checkLam ctx span params body innerTy st0
+        Tuple innerCore st1 <- checkLamWithSkip skipMetas ctx span params body innerTy st0
         Right (Tuple (TAbsDicts { span, ty: expectedTy, meta: Nothing } cs innerCore) st1)
       _ ->
         if Array.null params then
@@ -4566,27 +4899,31 @@ checkLamRun ctx span remParams body curTy0 absSteps scruts binders patBound st0 
             st2 <- unify span lamTy curTy st1
             Right (Tuple (wrapBody lamCore curTy) st2)
 
-checkLet
-  :: CheckCtx
+checkLetWithSkip
+  :: Set Int
+  -> CheckCtx
   -> SourceSpan
   -> Array LetBinding
   -> SurfaceExpr
   -> Ty
   -> UnifyState
   -> Either String (Tuple TExpr UnifyState)
-checkLet ctx span binds body expectedTy0 st0 =
+checkLetWithSkip skipMetas ctx span binds body expectedTy0 st0 =
   let
     expectedTy = walkPolyHead st0.subst expectedTy0
   in
     case expectedTy of
       TForall vs innerTy ->
         let
+          metaCutoff = st0.nextMeta
           Tuple3 sub skInner st1 = skolemizeWithMap vs innerTy st0
           ctx' = ctx { scopedTyVars = Map.union sub ctx.scopedTyVars }
-        in
-          checkLet ctx' span binds body skInner st1
+        in do
+          Tuple res st2 <- checkLetWithSkip Set.empty ctx' span binds body skInner st1
+          _ <- checkSkolemEscapeWith span (skMapToOrig sub) metaCutoff skipMetas st0.subst st2.subst
+          Right (Tuple res st2)
       TConstrained cs innerTy -> do
-        Tuple innerCore st1 <- checkLet ctx span binds body innerTy st0
+        Tuple innerCore st1 <- checkLetWithSkip skipMetas ctx span binds body innerTy st0
         Right (Tuple (TAbsDicts { span, ty: expectedTy, meta: Nothing } cs innerCore) st1)
       _ ->
         let chunks = groupLetChunks binds
@@ -5019,7 +5356,7 @@ checkOneLocalSCC ctx bindMap scc st0 = do
       Array.any
         (\it -> case Map.lookup it.lb.name localSigs of
           Just explicitSc -> not (Array.null (freeMetas st2.subst explicitSc.ty))
-          Nothing -> not (Array.null (freeMetas st2.subst it.ty))
+          Nothing -> false
         )
         items
     applyExplicitSc envMetas sc =
@@ -5036,40 +5373,24 @@ checkOneLocalSCC ctx bindMap scc st0 = do
             { scheme: sc { vars = sc.vars <> g.scheme.vars, ty = g.scheme.ty, constraints = solvedCs }
             , metaNames: g.metaNames
             }
+    -- Match PureScript (`purs` / MonoLocalBinds): unannotated local `let`/`where`
+    -- bindings are NOT generalized (except bare polymorphic variable aliases), so
+    -- their unification metas remain bound in the enclosing scope and any rank-N
+    -- skolem (such as an `ST` region) unifying with them is caught as an escape.
+    envMetasForWild = if itemsNeedGen then collectEnvMetas st2.subst ctx.localEnv else Set.empty
     genItems =
-      if not itemsNeedGen then
-        map
-          (\item ->
-            case Map.lookup item.lb.name localSigs of
-              Just explicitSc ->
-                let r = applyExplicitSc Set.empty explicitSc
-                in { item, scheme: r.scheme, metaNames: r.metaNames }
-              Nothing ->
-                case item.aliasSc of
-                  Just sc -> { item, scheme: sc, metaNames: Map.empty }
-                  Nothing -> { item, scheme: monoScheme (applySubst st2.subst item.ty), metaNames: Map.empty }
-          )
-          items
-      else
-        let
-          envMetas = collectEnvMetas st2.subst ctx.localEnv
-          constrainedMetas = foldl (\s it -> Set.union s (collectTExprConstraintMetas st2.subst it.expr)) Set.empty items
-          noGenMetas = Set.union envMetas constrainedMetas
-        in
-          map
-            (\item ->
-              case Map.lookup item.lb.name localSigs of
-                Just explicitSc ->
-                  let r = applyExplicitSc envMetas explicitSc
-                  in { item, scheme: r.scheme, metaNames: r.metaNames }
-                Nothing ->
-                  case item.aliasSc of
-                    Just sc -> { item, scheme: sc, metaNames: Map.empty }
-                    Nothing ->
-                      let g = generalizeLocal noGenMetas st2.subst item.ty
-                      in { item, scheme: g.scheme, metaNames: g.metaNames }
-            )
-            items
+      map
+        (\item ->
+          case Map.lookup item.lb.name localSigs of
+            Just explicitSc ->
+              let r = applyExplicitSc envMetasForWild explicitSc
+              in { item, scheme: r.scheme, metaNames: r.metaNames }
+            Nothing ->
+              case item.aliasSc of
+                Just sc -> { item, scheme: sc, metaNames: Map.empty }
+                Nothing -> { item, scheme: monoScheme (applySubst st2.subst item.ty), metaNames: Map.empty }
+        )
+        items
     outCtx =
       foldl
         (\c gi ->
@@ -5199,13 +5520,6 @@ collectTExprConstraints subst expr0 = finishBuf (go emptyBuf expr0)
                        ) subArgs
             in
               foldl (\b c -> if isCaptured c then b else pushBuf b c) acc cs
-
-collectTExprConstraintMetas :: Subst -> TExpr -> Set Int
-collectTExprConstraintMetas subst expr =
-  foldl
-    (\s c -> foldl (\s2 a -> Set.union s2 (Set.fromFoldable (freeMetas subst a))) s c.args)
-    Set.empty
-    (collectTExprConstraints subst expr)
 
 inferCase
   :: CheckCtx

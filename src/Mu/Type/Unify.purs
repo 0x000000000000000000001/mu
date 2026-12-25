@@ -8,6 +8,9 @@ module Mu.Type.Unify
   , instantiateWithArgs
   , walk
   , unify
+  , unifyWithSkip
+  , checkSkolemEscape
+  , checkSkolemEscapeWith
   , generalize
   , generalizeWithConstraints
   , generalizeLocal
@@ -254,7 +257,10 @@ walk s = case _ of
 
 -- | Hindley-Milner + Row Polymorphism unification.
 unify :: SourceSpan -> Ty -> Ty -> UnifyState -> Either String UnifyState
-unify span t1Raw t2Raw st0 =
+unify span t1Raw t2Raw st0 = unifyWithSkip span Set.empty t1Raw t2Raw st0
+
+unifyWithSkip :: SourceSpan -> Set Int -> Ty -> Ty -> UnifyState -> Either String UnifyState
+unifyWithSkip span skipMetas t1Raw t2Raw st0 =
   let
     t1 = walk st0.subst t1Raw
     t2 = walk st0.subst t2Raw
@@ -361,9 +367,22 @@ unify span t1Raw t2Raw st0 =
         unifyRows span fs1 tail1 fs2 tail2 st0
       TForall vs1 b1, TForall vs2 b2 | Array.length vs1 == Array.length vs2 ->
         let
-          rename = foldl (\m (Tuple v2 v1) -> Map.insert v2 (TRigid v1) m) Map.empty (Array.zip vs2 vs1)
-        in
-          unify span b1 (substRigid rename b2) st0
+          metaCutoff = st0.nextMeta
+          step (Tuple acc st) (Tuple v1 v2) =
+            case freshName (v1 <> "$sk") st of
+              Tuple sk st' ->
+                Tuple
+                  { sub1: Map.insert v1 (TRigid sk) acc.sub1
+                  , sub2: Map.insert v2 (TRigid sk) acc.sub2
+                  , orig: Map.insert sk v1 acc.orig
+                  }
+                  st'
+          Tuple res st1 =
+            foldl step (Tuple { sub1: Map.empty, sub2: Map.empty, orig: Map.empty } st0) (Array.zip vs1 vs2)
+        in do
+          st2 <- unify span (substRigid res.sub1 b1) (substRigid res.sub2 b2) st1
+          _ <- checkSkolemEscapeWith span res.orig metaCutoff skipMetas st0.subst st2.subst
+          Right st2
       TForall vs b1, other ->
         let
           Tuple inst st1 = instantiate { vars: vs, constraints: [], ty: b1 } st0
@@ -582,3 +601,39 @@ unifyErr span subst t1 t2 =
 spanPrefix :: SourceSpan -> String
 spanPrefix sp =
   sp.name <> ":" <> show sp.start.line <> ":" <> show sp.start.column <> ": type error: "
+
+checkSkolemEscape :: SourceSpan -> Map String String -> Int -> Subst -> Subst -> Either String Unit
+checkSkolemEscape span skToOrig metaCutoff substBefore substAfter =
+  checkSkolemEscapeWith span skToOrig metaCutoff Set.empty substBefore substAfter
+
+checkSkolemEscapeWith :: SourceSpan -> Map String String -> Int -> Set Int -> Subst -> Subst -> Either String Unit
+checkSkolemEscapeWith span skToOrig metaCutoff skipMetas substBefore substAfter =
+  if Map.size skToOrig == 0 || Map.size substAfter == Map.size substBefore then
+    Right unit
+  else
+    foldl checkEntry (Right unit) (Map.toUnfoldable substAfter :: Array (Tuple Int Ty))
+  where
+  checkEntry acc (Tuple m rhs) = case acc of
+    Left err -> Left err
+    Right _ ->
+      if m >= metaCutoff || Set.member m skipMetas || Map.member m substBefore then
+        Right unit
+      else
+        let
+          zonked = applySubst substAfter rhs
+          rigids = freeRigidVars zonked
+          escapedOrig =
+            foldl
+              (\found r -> case found of
+                Just _ -> found
+                Nothing -> Map.lookup r skToOrig
+              )
+              Nothing
+              (Array.fromFoldable rigids :: Array String)
+        in
+          case escapedOrig of
+            Nothing -> Right unit
+            Just origVar ->
+              Left
+                (spanPrefix span
+                  <> "type variable " <> origVar <> " has escaped its scope, appearing in " <> showTy substAfter zonked)

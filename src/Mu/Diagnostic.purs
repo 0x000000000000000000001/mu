@@ -130,6 +130,10 @@ classifyErrorCode msg =
     "IncorrectConstructorArity"
   else if containsSub "PartialCase" msg || containsSub "cover all inputs" msg then
     "PartialCase"
+  else if containsSub "has escaped its scope" msg then
+    "EscapedSkolem"
+  else if containsSub "requires the following to also be exported" msg then
+    "TransitiveExportError"
   else
     "MuError"
 

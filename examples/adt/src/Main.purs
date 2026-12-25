@@ -89,6 +89,7 @@ sumList xs = foldList addInt 0 xs
 demo :: String
 demo =
   let
+    idLocal :: forall a. a -> a
     idLocal x = x
     p = swap (Pair "ok" (idLocal 42))
     pt = { x: 10, y: 20 }

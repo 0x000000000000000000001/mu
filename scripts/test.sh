@@ -1400,5 +1400,164 @@ else
   ko "lexer failed on huge punctuation-heavy module (possible TCO stack overflow)"
 fi
 
+echo "=== 21. EscapedSkolem (rank-N / ST region) & TransitiveExportError parity with purs ==="
+mkdir -p "$TMP/skolem-exp/src"
+cat > "$TMP/skolem-exp/src/ST.purs" <<'EOF'
+module ST where
+foreign import data Region :: Type
+foreign import data ST :: Region -> Type -> Type
+foreign import data STArr :: Region -> Type -> Type
+foreign import run :: forall a. (forall r. ST r a) -> a
+foreign import new_ :: forall r a. ST r (STArr r a)
+foreign import push :: forall r a. a -> STArr r a -> ST r Int
+foreign import bindST :: forall r a b. ST r a -> (a -> ST r b) -> ST r b
+foreign import pureST :: forall r a. a -> ST r a
+EOF
+cat > "$TMP/skolem-exp/src/Dep.purs" <<'EOF'
+module Dep (DepTy(..)) where
+data DepTy = DepTy Int
+EOF
+
+check_sk_exp_reject() {
+  local label="$1"
+  local expected_code="$2"
+  local body="$3"
+  printf '%s\n' "$body" > "$TMP/skolem-exp/src/Test.purs"
+  local out
+  if out="$("$MU_BIN" compile "$TMP/skolem-exp/src/ST.purs" "$TMP/skolem-exp/src/Dep.purs" "$TMP/skolem-exp/src/Test.purs" --no-corefn-json --json-errors -o "$TMP/skolem-exp/out" 2>&1)"; then
+    ko "$label: expected reject [$expected_code], but mu accepted"
+  elif echo "$out" | grep -q "\"$expected_code\""; then
+    ok "$label rejected [$expected_code]"
+  else
+    ko "$label: expected [$expected_code], got: $out"
+  fi
+}
+
+check_sk_exp_accept() {
+  local label="$1"
+  local body="$2"
+  printf '%s\n' "$body" > "$TMP/skolem-exp/src/Test.purs"
+  local out
+  if out="$("$MU_BIN" compile "$TMP/skolem-exp/src/ST.purs" "$TMP/skolem-exp/src/Dep.purs" "$TMP/skolem-exp/src/Test.purs" --no-corefn-json -o "$TMP/skolem-exp/out" 2>&1)"; then
+    ok "$label accepted"
+  else
+    ko "$label: expected accept, got: $out"
+  fi
+}
+
+check_sk_exp_reject "skolem: returning STArr from ST.run" "EscapedSkolem" 'module Test where
+import ST
+bad = run (bindST new_ (\arr -> pureST arr))'
+
+check_sk_exp_reject "skolem: returning closure capturing STArr" "EscapedSkolem" 'module Test where
+import ST
+bad = run (bindST new_ (\arr -> pureST (\x -> push x arr)))'
+
+check_sk_exp_reject "skolem: outer unannotated let unifying with STArr" "EscapedSkolem" 'module Test where
+import ST
+bad :: Int -> Int
+bad _ =
+  let helper x = x
+      _ = run (bindST new_ (\arr -> let _ = helper arr in pureST 0))
+  in 0'
+
+check_sk_exp_reject "skolem: outer unannotated where helper called inside ST.run" "EscapedSkolem" 'module Test where
+import ST
+bad :: Int
+bad = run (bindST new_ (\arr -> go arr))
+  where
+  go a = bindST (push 1 a) (\n -> pureST n)'
+
+check_sk_exp_reject "skolem: polymorphic ST action returning STArr" "EscapedSkolem" 'module Test where
+import ST
+mkArr :: forall r. ST r (STArr r Int)
+mkArr = new_
+bad = run mkArr'
+
+check_sk_exp_accept "skolem: local let inside ST.run" 'module Test where
+import ST
+good :: Int
+good = run (bindST new_ (\arr ->
+  let f x = push x arr
+  in bindST (f 1) (\n -> pureST n)))'
+
+check_sk_exp_accept "skolem: outer where helper with explicit forall r signature" 'module Test where
+import ST
+good :: Int
+good = run (bindST new_ (\arr -> go arr))
+  where
+  go :: forall r. STArr r Int -> ST r Int
+  go a = bindST (push 1 a) (\n -> pureST n)'
+
+check_sk_exp_reject "export: unexported data in exported value" "TransitiveExportError" 'module Test (bar) where
+data Hidden = Hidden Int
+bar :: Hidden -> Int
+bar (Hidden n) = n'
+
+check_sk_exp_reject "export: unexported newtype in exported value" "TransitiveExportError" 'module Test (bar) where
+newtype Hidden = Hidden Int
+bar :: Hidden -> Int
+bar (Hidden n) = n'
+
+check_sk_exp_reject "export: unexported data in inferred exported value" "TransitiveExportError" 'module Test (bar) where
+data Hidden = Hidden Int
+bar x = case x of Hidden n -> n'
+
+check_sk_exp_reject "export: unexported data in exported data constructors" "TransitiveExportError" 'module Test (Public(..)) where
+data Hidden = Hidden Int
+data Public = Public Hidden'
+
+check_sk_exp_reject "export: unexported syn in exported syn" "TransitiveExportError" 'module Test (Public) where
+type Hidden = { x :: Int }
+type Public = Hidden'
+
+check_sk_exp_reject "export: unexported foreign data in exported value" "TransitiveExportError" 'module Test (bar) where
+foreign import data Hidden :: Type
+bar :: Hidden -> Int
+bar _ = 1'
+
+check_sk_exp_reject "export: exported class missing method and local type" "TransitiveExportError" 'module Test (class C) where
+data Hidden = Hidden Int
+class C a where
+  foo :: a -> Hidden'
+
+check_sk_exp_accept "export: opaque exported data with private field type" 'module Test (Public) where
+data Hidden = Hidden Int
+data Public = Public Hidden'
+
+check_sk_exp_accept "export: unexported type syn expanded in exported value" 'module Test (bar) where
+type Hidden = { x :: Int }
+bar :: Hidden -> Int
+bar r = r.x'
+
+check_sk_exp_accept "export: imported type used without re-exporting" 'module Test (bar) where
+import Dep (DepTy(..))
+bar :: DepTy -> Int
+bar (DepTy n) = n'
+
+check_sk_exp_accept "skolem: Foreign.Object.mutate discarded existential b" 'module Test where
+import ST
+foreign import data Obj :: Type -> Type
+foreign import poke :: forall r a. a -> STArr r a -> ST r (STArr r a)
+foreign import mutate :: forall a b. (forall r. STArr r a -> ST r b) -> Obj a -> Obj a
+ok1 :: Obj Int -> Obj Int
+ok1 = mutate (poke 1)
+ok2 :: Obj Int -> Obj Int
+ok2 = mutate (\s -> poke 1 s)'
+
+check_sk_exp_reject "skolem: mutateRet returning b leaks r" "EscapedSkolem" 'module Test where
+import ST
+foreign import data Obj :: Type -> Type
+foreign import poke :: forall r a. a -> STArr r a -> ST r (STArr r a)
+foreign import mutateRet :: forall a b. (forall r. STArr r a -> ST r b) -> Obj a -> b
+bad1 o = mutateRet (poke 1) o'
+
+check_sk_exp_reject "skolem: nested runST leaking into mutate discarded b" "EscapedSkolem" 'module Test where
+import ST
+foreign import data Obj :: Type -> Type
+foreign import mutate :: forall a b. (forall r. STArr r a -> ST r b) -> Obj a -> Obj a
+badNested :: Obj Int -> Obj Int
+badNested = mutate (\_ -> pureST (run new_))'
+
 echo "=== Summary: $pass passed, $fail failed ==="
 [[ "$fail" -eq 0 ]]
