@@ -560,11 +560,14 @@ parseNumber s =
                     eVal = if expNeg then 0 - pe.val else pe.val
                     scaled = scalePow10 p2.val (eVal - p2.fCount)
                   in
-                    Just (if isNeg then (0.0 - 1.0) * scaled else scaled)
+                    if scaled - scaled /= 0.0 then Nothing
+                    else Just (if isNeg then (0.0 - 1.0) * scaled else scaled)
             else if p2.idx /= n then Nothing
             else
               let scaled = scalePow10 p2.val (0 - p2.fCount)
-              in Just (if isNeg then (0.0 - 1.0) * scaled else scaled)
+              in
+                if scaled - scaled /= 0.0 then Nothing
+                else Just (if isNeg then (0.0 - 1.0) * scaled else scaled)
 
 --------------------------------------------------------------------------------
 -- Pure CodePoints & Character Classification

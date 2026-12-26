@@ -608,7 +608,7 @@ collectSurfaceAndDeclWarnings modKey filePath surf =
         in st { usage = u1 }
       else st
     ExprNumber _ x ->
-      if x < 0.0 then
+      if x < 0.0 || (x == 0.0 && (1.0 / x) < 0.0) then
         let u1 = useValU Nothing "negate" (st.usage { hasImplicitPrelude = true })
         in st { usage = u1 }
       else st

@@ -486,8 +486,8 @@ main :: Effect Unit
 main = do
   let
     memRes = compileSourcesInMemory
-      [ { path: "B.purs", source: "module B where\nimport A (Box(..), x, f, h, msg)\ny = case Box x of\n  Box n -> n\n" }
-      , { path: "A.purs", source: "module A where\ndata Box = Box Int\nx = 1\nf = 3.25e1\nh = 0x2a\nmsg = \"hi\\nμ→ok\"\n" }
+      [ { path: "B.purs", source: "module B where\nimport A (Box(..), x, f, h, nz, pz, msg)\ny = case Box x of\n  Box n -> n\n" }
+      , { path: "A.purs", source: "module A where\ndata Box = Box Int\nx = 1\nf = 3.25e1\nh = 0x2a\nnz = -0.0\npz = 0.0\nmsg = \"hi\\nμ→ok\"\n" }
       ]
   case memRes of
     Left errs -> do
@@ -1925,6 +1925,120 @@ PY
   fi
 else
   ko "backtick infix precedence fixture failed to compile"
+fi
+
+echo "=== 24. IEEE-754 -0.0 sign bit preservation in tcorefn JSON & negate warning parity ==="
+mkdir -p "$TMP/neg-zero/src"
+cat > "$TMP/neg-zero/src/RingStub.purs" <<'EOF'
+module RingStub (negate, addNum, (+)) where
+foreign import negate :: Number -> Number
+foreign import addNum :: Number -> Number -> Number
+infixl 6 addNum as +
+EOF
+cat > "$TMP/neg-zero/src/Main.purs" <<'EOF'
+module Main where
+
+import RingStub (negate, (+))
+
+data Box = Box Number
+
+nzLit :: Number
+nzLit = -0.0
+
+pzLit :: Number
+pzLit = 0.0
+
+nzParen :: Number
+nzParen = (-0.0)
+
+nzRec :: { a :: Number, b :: Number }
+nzRec = { a: -0.0, b: 0.0 }
+
+nzArr :: Array Number
+nzArr = [-0.0, 0.0, (-0.0)]
+
+nzCtor :: Box
+nzCtor = Box (-0.0)
+
+nzSci1 :: Number
+nzSci1 = -0.0e0
+
+nzSci2 :: Number
+nzSci2 = -0.0e-5
+
+nzSci3 :: Number
+nzSci3 = -0.0e+5
+
+nzAdd :: Number
+nzAdd = 1.0 + -0.0
+
+nzNegate :: Number
+nzNegate = negate 0.0
+
+nzCase :: Number -> Int
+nzCase x = case x of
+  -0.0 -> 1
+  _ -> 2
+EOF
+cat > "$TMP/neg-zero/src/WarnOnly.purs" <<'EOF'
+module WarnOnly where
+import RingStub (negate)
+x :: Number
+x = -0.0
+EOF
+if "$MU_BIN" compile "$TMP/neg-zero/src/RingStub.purs" "$TMP/neg-zero/src/Main.purs" "$TMP/neg-zero/src/WarnOnly.purs" --json-errors -o "$TMP/neg-zero/out" >"$TMP/neg-zero/diag.json" 2>/dev/null; then
+  if python3 - "$TMP/neg-zero/out/Main/corefn.json" "$TMP/neg-zero/diag.json" <<'PY'
+import json, math, sys
+
+raw = open(sys.argv[1]).read()
+doc = json.loads(raw)
+diag = json.loads(open(sys.argv[2]).read())
+
+assert diag["errors"] == [], f"unexpected errors: {diag['errors']}"
+warn_only_warns = [w for w in diag["warnings"] if w.get("moduleName") == "WarnOnly"]
+assert warn_only_warns == [], f"spurious warning on -0.0 with negate import: {warn_only_warns}"
+
+decls = {d["identifier"]: d["expression"] for d in doc["decls"] if d.get("bindType") == "NonRec"}
+
+def assert_neg_zero(expr, label):
+    assert expr["type"] == "Literal" and expr["value"]["literalType"] == "NumberLiteral", f"{label}: not NumberLiteral: {expr}"
+    v = expr["value"]["value"]
+    assert v == 0.0 and math.copysign(1.0, v) == -1.0, f"{label}: expected -0.0, got {v!r}"
+
+def assert_pos_zero(expr, label):
+    assert expr["type"] == "Literal" and expr["value"]["literalType"] == "NumberLiteral", f"{label}: not NumberLiteral: {expr}"
+    v = expr["value"]["value"]
+    assert v == 0.0 and math.copysign(1.0, v) == 1.0, f"{label}: expected +0.0, got {v!r}"
+
+for name in ("nzLit", "nzParen", "nzSci1", "nzSci2", "nzSci3"):
+    assert_neg_zero(decls[name], name)
+assert_pos_zero(decls["pzLit"], "pzLit")
+
+rec_fields = dict(decls["nzRec"]["value"]["value"])
+assert_neg_zero(rec_fields["a"], "nzRec.a")
+assert_pos_zero(rec_fields["b"], "nzRec.b")
+
+arr_vals = decls["nzArr"]["value"]["value"]
+assert_neg_zero(arr_vals[0], "nzArr[0]")
+assert_pos_zero(arr_vals[1], "nzArr[1]")
+assert_neg_zero(arr_vals[2], "nzArr[2]")
+
+assert_neg_zero(decls["nzCtor"]["argument"], "nzCtor")
+assert_neg_zero(decls["nzAdd"]["argument"], "nzAdd")
+assert_pos_zero(decls["nzNegate"]["argument"], "nzNegate")
+
+pat_lit = decls["nzCase"]["body"]["caseAlternatives"][0]["binders"][0]["literal"]
+assert pat_lit["literalType"] == "NumberLiteral" and pat_lit["value"] == 0.0 and math.copysign(1.0, pat_lit["value"]) == -1.0
+
+assert '"literalType":"NumberLiteral","value":-0.0' in raw, "raw JSON missing -0.0 token"
+PY
+  then
+    ok "IEEE-754 -0.0 preserved bit-for-bit across literals, records, arrays, ctors, scientific, patterns, and negate warning check"
+  else
+    ko "IEEE-754 -0.0 verification failed"
+  fi
+else
+  ko "IEEE-754 -0.0 fixture failed to compile"
 fi
 
 echo "=== Summary: $pass passed, $fail failed ==="
