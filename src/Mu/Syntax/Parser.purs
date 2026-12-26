@@ -1395,7 +1395,10 @@ pExpr minCol st = do
     Right (Tuple e st1)
 
 pOpChain :: Int -> P SurfaceExpr
-pOpChain minCol st0 = do
+pOpChain minCol st0 = pOpChainWith true minCol st0
+
+pOpChainWith :: Boolean -> Int -> P SurfaceExpr
+pOpChainWith allowBacktick minCol st0 = do
   Tuple first st1 <- pApp minCol st0
   Tuple segs st2 <- loop [] st1
   if Array.null segs then
@@ -1411,20 +1414,23 @@ pOpChain minCol st0 = do
   loop acc st =
     if peekCol st >= minCol then
       case peekKind st of
-        TokBacktick -> do
-          Tuple btTok st1 <- expect TokBacktick st
-          Tuple fnExpr st2 <- pApp 1 st1
-          Tuple endBt st3 <- expect TokBacktick st2
-          Tuple rhs st4 <- pOpRhs minCol st3
-          let
-            seg = case fnExpr of
-              ExprVar _ m n ->
-                { span: mergeSpan (tokenSpan btTok) (tokenSpan endBt), modName: m, op: n, isBacktick: true, backtickExpr: Nothing, rhs }
-              ExprCtor _ m n ->
-                { span: mergeSpan (tokenSpan btTok) (tokenSpan endBt), modName: m, op: n, isBacktick: true, backtickExpr: Nothing, rhs }
-              _ ->
-                { span: mergeSpan (tokenSpan btTok) (tokenSpan endBt), modName: Nothing, op: "<backtick>", isBacktick: true, backtickExpr: Just fnExpr, rhs }
-          loop (Array.snoc acc seg) st4
+        TokBacktick ->
+          if not allowBacktick then
+            Right (Tuple acc st)
+          else do
+            Tuple btTok st1 <- expect TokBacktick st
+            Tuple fnExpr st2 <- pOpChainWith false 1 st1
+            Tuple endBt st3 <- expect TokBacktick st2
+            Tuple rhs st4 <- pOpRhs minCol st3
+            let
+              seg = case fnExpr of
+                ExprVar _ m n ->
+                  { span: mergeSpan (tokenSpan btTok) (tokenSpan endBt), modName: m, op: n, isBacktick: true, backtickExpr: Nothing, rhs }
+                ExprCtor _ m n ->
+                  { span: mergeSpan (tokenSpan btTok) (tokenSpan endBt), modName: m, op: n, isBacktick: true, backtickExpr: Nothing, rhs }
+                _ ->
+                  { span: mergeSpan (tokenSpan btTok) (tokenSpan endBt), modName: Nothing, op: "<backtick>", isBacktick: true, backtickExpr: Just fnExpr, rhs }
+            loop (Array.snoc acc seg) st4
         _ ->
           case peekOpToken st of
             Just { op, span } -> do

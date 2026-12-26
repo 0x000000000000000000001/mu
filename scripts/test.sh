@@ -1762,5 +1762,170 @@ import RowOps (merge)
 bad :: forall r. Record r -> Record r
 bad r = merge {} r'
 
+echo "=== 23. Backtick infix operator precedence parity with purs 0.15 ==="
+mkdir -p "$TMP/bt-prec/src"
+cat > "$TMP/bt-prec/src/Helper.purs" <<'EOF'
+module Helper where
+foreign import qf :: Int -> Int -> Int
+EOF
+cat > "$TMP/bt-prec/src/Main.purs" <<'EOF'
+module Main where
+
+import Helper as H
+
+foreign import f :: Int -> Int -> Int
+foreign import g :: Int -> Int -> Int
+foreign import h :: Int -> Int -> Int
+foreign import neg :: Int -> Int
+foreign import addI :: Int -> Int -> Int
+foreign import mulI :: Int -> Int -> Int
+foreign import eqI :: Int -> Int -> Boolean
+foreign import andB :: Boolean -> Boolean -> Boolean
+foreign import concatS :: String -> String -> String
+foreign import applyFn :: forall a b. (a -> b) -> a -> b
+foreign import mkOp :: Int -> Int -> Int -> Int
+foreign import inc :: Int -> Int
+foreign import comp :: forall a b c. (b -> c) -> (a -> b) -> a -> c
+foreign import cmp10 :: Int -> Int -> Int
+foreign import shl :: Int -> Int -> Int
+foreign import orBits :: Int -> Int -> Int
+foreign import joinS :: String -> String -> String
+
+infixr 0 applyFn as $
+infixr 3 andB as &&
+infix 4 eqI as ==
+infixr 5 concatS as <>
+infixl 6 addI as +
+infixl 7 mulI as *
+infixr 9 comp as <<<
+infixl 10 g as .|.
+infixr 10 h as .&.
+infix 10 cmp10 as ===
+infixl 100 g as .+.
+infixl 10 orBits as .||.
+
+negate :: Int -> Int
+negate = neg
+
+t01 :: Int -> Int -> Int
+t01 a b = a `f` 4 .|. b
+
+t02 :: Int -> Int -> Int
+t02 a b = a .|. 4 `f` b
+
+t03 :: Int -> Int -> Int
+t03 a b = a `f` 4 .&. b
+
+t04 :: Int -> Int -> Int
+t04 a b = a .&. 4 `f` b
+
+t05 :: Int -> Int -> Int -> Int
+t05 a b c = a `f` b === b `f` c
+
+t06 :: Int -> Int -> Int
+t06 a b = a `f` 4 .+. b
+
+t07 :: Int -> Int -> Int -> Int
+t07 a b c = a `f` b `g` c
+
+t08 :: Int -> Int -> Int
+t08 a b = -a `f` b
+
+t09 :: Int -> Int -> Int
+t09 a b = a `f` -b
+
+t10 :: Int -> Int -> Int -> Int
+t10 a b c = a + b `f` c * 2 .|. 1
+
+t11 :: Int -> Int -> Int -> Boolean
+t11 a b c = a `f` b == b `f` c && c `g` a == a
+
+t12 :: String -> String -> String -> String
+t12 a b c = a <> b `joinS` c <> a
+
+t13 :: Int -> Int -> Int
+t13 a b = inc $ a `f` b .|. 3
+
+t14 :: Int -> Int -> Int
+t14 a b = a `H.qf` b .|. 1
+
+t15 :: Int -> Int -> Int
+t15 a b = a `mkOp 7` b .|. 9
+
+t16 :: Int -> Int -> Int
+t16 a b = a `(\x y -> x + y)` b .|. 1
+
+t17 :: Int -> Int -> Int
+t17 a b = a `f <<< inc` b .|. 1
+
+t18 :: Int -> Int -> Int
+t18 a b = a `(+)` b .|. 1
+
+t19 :: Int -> Int -> Int -> Int
+t19 a b c = a .|. b `f` c `g` 5 .|. 6
+
+tHex4 :: Int -> Int -> Int -> Int -> Int
+tHex4 d0 d1 d2 d3 = ((d0 `shl` 4 .||. d1) `shl` 4 .||. d2) `shl` 4 .||. d3
+EOF
+if "$MU_BIN" compile "$TMP/bt-prec/src/Helper.purs" "$TMP/bt-prec/src/Main.purs" -o "$TMP/bt-prec/out" >/dev/null 2>&1; then
+  if python3 - "$TMP/bt-prec/out/Main/corefn.json" <<'PY'
+import json, sys
+
+def norm_ast(e, env=None):
+    if env is None: env = {}
+    t = e["type"]
+    if t == "TypeApp": return norm_ast(e["expression"], env)
+    if t == "Abs":
+        v = f"v{len(env)}"
+        env2 = dict(env); env2[e["argument"]] = v
+        return f"(\\{v} -> {norm_ast(e['body'], env2)})"
+    if t == "App":
+        return f"({norm_ast(e['abstraction'], env)} {norm_ast(e['argument'], env)})"
+    if t == "Var":
+        ident = e["value"]["identifier"]
+        mn = e["value"].get("moduleName")
+        if not mn and ident in env: return env[ident]
+        return f"{'.'.join(mn)}.{ident}" if mn else ident
+    if t == "Literal": return str(e["value"]["value"])
+    return t
+
+doc = json.loads(open(sys.argv[1]).read())
+decls = {d["identifier"]: norm_ast(d["expression"]) for d in doc["decls"] if d.get("bindType") == "NonRec"}
+
+expected = {
+    "t01": "(\\v0 -> (\\v1 -> ((Main.g ((Main.f v0) 4)) v1)))",
+    "t02": "(\\v0 -> (\\v1 -> ((Main.g v0) ((Main.f 4) v1))))",
+    "t03": "(\\v0 -> (\\v1 -> ((Main.h ((Main.f v0) 4)) v1)))",
+    "t04": "(\\v0 -> (\\v1 -> ((Main.h v0) ((Main.f 4) v1))))",
+    "t05": "(\\v0 -> (\\v1 -> (\\v2 -> ((Main.cmp10 ((Main.f v0) v1)) ((Main.f v1) v2)))))",
+    "t06": "(\\v0 -> (\\v1 -> ((Main.g ((Main.f v0) 4)) v1)))",
+    "t07": "(\\v0 -> (\\v1 -> (\\v2 -> ((Main.g ((Main.f v0) v1)) v2))))",
+    "t08": "(\\v0 -> (\\v1 -> ((Main.f (Main.negate v0)) v1)))",
+    "t09": "(\\v0 -> (\\v1 -> ((Main.f v0) (Main.negate v1))))",
+    "t10": "(\\v0 -> (\\v1 -> (\\v2 -> ((Main.addI v0) ((Main.mulI ((Main.f v1) v2)) ((Main.g 2) 1))))))",
+    "t11": "(\\v0 -> (\\v1 -> (\\v2 -> ((Main.andB ((Main.eqI ((Main.f v0) v1)) ((Main.f v1) v2))) ((Main.eqI ((Main.g v2) v0)) v0)))))",
+    "t12": "(\\v0 -> (\\v1 -> (\\v2 -> ((Main.concatS v0) ((Main.concatS ((Main.joinS v1) v2)) v0)))))",
+    "t13": "(\\v0 -> (\\v1 -> ((Main.applyFn Main.inc) ((Main.g ((Main.f v0) v1)) 3))))",
+    "t14": "(\\v0 -> (\\v1 -> ((Main.g ((Helper.qf v0) v1)) 1)))",
+    "t15": "(\\v0 -> (\\v1 -> ((Main.g (((Main.mkOp 7) v0) v1)) 9)))",
+    "t16": "(\\v0 -> (\\v1 -> ((Main.g (((\\v2 -> (\\v3 -> ((Main.addI v2) v3))) v0) v1)) 1)))",
+    "t17": "(\\v0 -> (\\v1 -> ((Main.g ((((Main.comp Main.f) Main.inc) v0) v1)) 1)))",
+    "t18": "(\\v0 -> (\\v1 -> ((Main.g ((Main.addI v0) v1)) 1)))",
+    "t19": "(\\v0 -> (\\v1 -> (\\v2 -> ((Main.g ((Main.g v0) ((Main.g ((Main.f v1) v2)) 5))) 6))))",
+    "tHex4": "(\\v0 -> (\\v1 -> (\\v2 -> (\\v3 -> ((Main.orBits ((Main.shl ((Main.orBits ((Main.shl ((Main.orBits ((Main.shl v0) 4)) v1)) 4)) v2)) 4)) v3)))))",
+}
+for k, exp in expected.items():
+    got = decls.get(k)
+    assert got == exp, f"{k} mismatch:\n  exp: {exp}\n  got: {got}"
+PY
+  then
+    ok "backtick infix precedence matches purs 0.15 across 20 cases (infixl/infixr/infix 10, 100, chained, unary, op-in-backtick, parseHex4)"
+  else
+    ko "backtick infix precedence CoreFn AST mismatch"
+  fi
+else
+  ko "backtick infix precedence fixture failed to compile"
+fi
+
 echo "=== Summary: $pass passed, $fail failed ==="
 [[ "$fail" -eq 0 ]]

@@ -520,16 +520,23 @@ resolveOpChain ops qOps first segs = do
     Right st ->
       if seg.isBacktick then do
         let
+          Tuple resolvedMod resolvedName =
+            case seg.backtickExpr of
+              Nothing | not (isNonOpStart seg.op) ->
+                case lookupOp ops qOps seg.modName seg.op of
+                  Just info -> Tuple (Just info.targetMod) info.targetName
+                  Nothing -> Tuple seg.modName seg.op
+              _ -> Tuple seg.modName seg.op
           incoming =
             { span: seg.span
             , op: seg.op
             , isBacktick: true
             , backtickMod: seg.modName
             , backtickExpr: seg.backtickExpr
-            , prec: 9
+            , prec: 0
             , assoc: InfixLeft
-            , targetMod: seg.modName
-            , targetName: seg.op
+            , targetMod: resolvedMod
+            , targetName: resolvedName
             }
         popped <- popHigher incoming st.vals st.opStack
         Right
@@ -563,7 +570,17 @@ resolveOpChain ops qOps first segs = do
   popHigher inc vals stack = case stack of
     SNil -> Right { vals, opStack: stack }
     SCons top init ->
-      if top.prec > inc.prec then do
+      if top.isBacktick && not inc.isBacktick then do
+        -- PureScript 0.15 CST parses backtick infix tighter than every symbolic operator.
+        vals' <- applyTopOp top vals
+        popHigher inc vals' init
+      else if not top.isBacktick && inc.isBacktick then
+        Right { vals, opStack: stack }
+      else if top.isBacktick && inc.isBacktick then do
+        -- Chained backtick expressions are strictly left-associative.
+        vals' <- applyTopOp top vals
+        popHigher inc vals' init
+      else if top.prec > inc.prec then do
         vals' <- applyTopOp top vals
         popHigher inc vals' init
       else if top.prec == inc.prec then
