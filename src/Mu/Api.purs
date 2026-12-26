@@ -28,8 +28,8 @@ import Mu.CoreFn.ToJson (moduleToJson, moduleToJsonWith) as ReExport
 import Mu.CoreFn.Types (ModuleName)
 import Mu.Diagnostic (Diagnostic, DiagnosticSeverity(..), diagnosticsToPursJson, formatDiagnosticText, mkError) as ReExport
 import Mu.Diagnostic (Diagnostic, mkError)
-import Mu.Driver (CacheSession, CompiledModuleMem, ModuleManifestEntry, PreparedMaterializeEnv, PreparedSource, PruneFilter, SourceInput) as ReExport
-import Mu.Driver (CacheSession, CompiledModuleMem, ModuleManifestEntry, PreparedMaterializeEnv, PreparedSource, PruneFilter, SourceInput, compileIncrementalWith, compileModulesMem, compileModulesMemWith)
+import Mu.Driver (CacheSession, CompiledModuleMem, ModuleManifestEntry, PreparedMaterializeEnv, PreparedSource, PruneFilter, SourceInput, WarmMuCache, emptyWarmMuCache) as ReExport
+import Mu.Driver (CacheSession, CompiledModuleMem, ModuleManifestEntry, PreparedMaterializeEnv, PreparedSource, PruneFilter, SourceInput, WarmMuCache, compileIncrementalWith, compileModulesMem, compileModulesMemWith)
 import Mu.Driver as Driver
 import Mu.Host (CodePointSource, DagPlan, MuHost, MuMinimalHost, MuPerfOps, PtrMemo(..), ReadFileItem, ReadResult, StatItem, StrInterner(..), WriteFileItem, WriteOutputItem, WriteResult, internStr, mkMuHost, ptrMemoApply, purePerfOps, purePtrMemo, pureStrInterner, runDagPure) as ReExport
 import Mu.Host (MuHost, MuPerfOps)
@@ -54,6 +54,7 @@ type CompileOptions =
   , skipCacheWrite :: Boolean
   , onModuleCompiled :: Maybe (CompiledModuleMem -> String)
   , pruneFilter :: Maybe PruneFilter
+  , warmCache :: Maybe WarmMuCache
   }
 
 defaultCompileOptions :: String -> CompileOptions
@@ -70,6 +71,7 @@ defaultCompileOptions outputDir =
   , skipCacheWrite: false
   , onModuleCompiled: Nothing
   , pruneFilter: Nothing
+  , warmCache: Nothing
   }
 
 type CompileResult =
@@ -79,6 +81,7 @@ type CompileResult =
   , moduleEntries :: Array ModuleManifestEntry
   , interfaces :: Map ModuleName ModuleInterface
   , warnings :: Array Diagnostic
+  , warmCache :: Maybe WarmMuCache
   }
 
 -- | Incremental + DAG-parallel compilation from file paths (or globs when `expandGlobs` is true)
@@ -117,6 +120,7 @@ compileFilesStreamingWithHost host opts inputs onLevel = do
       , skipCacheWrite: opts.skipCacheWrite
       , onModuleCompiled: opts.onModuleCompiled
       , pruneFilter: opts.pruneFilter
+      , warmCache: opts.warmCache
       }
   res <- compileIncrementalWith host incOpts onLevel paths
   pure case res of
@@ -129,6 +133,7 @@ compileFilesStreamingWithHost host opts inputs onLevel = do
         , moduleEntries: r.moduleEntries
         , interfaces: r.interfaces
         , warnings: r.warnings
+        , warmCache: r.warmCache
         }
 
 -- | 100% pure PureScript in-memory multi-module compilation from `(path, source)` pairs
