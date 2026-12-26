@@ -558,8 +558,14 @@ main = do
               pr4 <- compileFilesWithHost customHost (pOpts { pruneFilter = mkPrune "TMain" (selectRoot "TMain") }) [ "proj/A.purs", "proj-test/TMain.purs" ]
               pr5 <- compileFilesWithHost customHost (pOpts { pruneFilter = mkPrune "B" (selectRoot "B") }) [ "proj/A.purs", "proj/B.purs" ]
               pr6 <- compileFilesWithHost customHost (pOpts { pruneFilter = mkPrune "B" selectAll }) [ "proj/A.purs", "proj/B.purs", "proj-test/TMain.purs" ]
-              case pr1, pr2, pr3, pr4, pr5, pr6 of
-                Right a1, Right a2, Right a3, Right a4, Right a5, Right a6 ->
+              -- Test explicit Just { scopeKey: "", select } never conflates with Nothing fast-exit or samePruneScope
+              let ekOpts = (defaultCompileOptions "empty-key-out") { emitCoreFnJson = false, quiet = true }
+              ek1 <- compileFilesWithHost customHost ekOpts [ "proj/A.purs", "proj/B.purs" ]
+              ek2 <- compileFilesWithHost customHost (ekOpts { pruneFilter = mkPrune "" (\_ -> pure (Set.singleton "A")) }) [ "proj/A.purs", "proj/B.purs" ]
+              ek3 <- compileFilesWithHost customHost (ekOpts { pruneFilter = mkPrune "" (selectRoot "B") }) [ "proj/A.purs", "proj/B.purs" ]
+              ek4 <- compileFilesWithHost customHost (ekOpts { pruneFilter = mkPrune "" (\_ -> pure (Set.singleton "A")) }) [ "proj/A.purs", "proj/B.purs" ]
+              case pr1, pr2, pr3, pr4, pr5, pr6, ek1, ek2, ek3, ek4 of
+                Right a1, Right a2, Right a3, Right a4, Right a5, Right a6, Right e1, Right e2, Right e3, Right e4 ->
                   Host.printLine
                     ( "mem=" <> show (Array.length memMods)
                       <> "|parity=" <> show jsonParity
@@ -573,8 +579,12 @@ main = do
                       <> "|p4=" <> show (Array.length a4.compiled) <> ":" <> show (Array.length a4.cachedKeys)
                       <> "|p5=" <> show (Array.length a5.compiled) <> ":" <> show (Array.length a5.cachedKeys)
                       <> "|p6=" <> show (Array.any (\e -> e.name == "TMain") a6.moduleEntries)
+                      <> "|ek=" <> show (Array.length e1.moduleEntries)
+                        <> ":" <> Host.joinStrings "," (map (\e -> e.name) e2.moduleEntries)
+                        <> ":" <> show (Array.length e3.moduleEntries)
+                        <> ":" <> Host.joinStrings "," (map (\e -> e.name) e4.moduleEntries)
                     )
-                _, _, _, _, _, _ -> do
+                _, _, _, _, _, _, _, _, _, _ -> do
                   Host.printErrLine "prune-scope check failed"
                   Host.exitCode 1
 EOF
@@ -588,7 +598,7 @@ API_SRCS+=("src/Main.purs")
 (cd "$TMP/api-consumer/output" && GOWORK=off GOPROXY=off GOTOOLCHAIN=local go build -o "$TMP/api-consumer/app" ./main)
 api_out="$(cd "$TMP/api-consumer" && "$TMP/api-consumer/app")"
 json_count="$(find "$TMP/api-consumer/api-out" -name 'corefn.json' 2>/dev/null | wc -l | tr -d ' ')"
-expected_api=$'level:A\nlevel:B\nmem=2|parity=true|c1=2|k1=0|c2=0|k2=2|p1=2:2|p2=1:1:true|p3=0:2|p4=0:2|p5=1:1|p6=true'
+expected_api=$'level:A\nlevel:B\nmem=2|parity=true|c1=2|k1=0|c2=0|k2=2|p1=2:2|p2=1:1:true|p3=0:2|p4=0:2|p5=1:1|p6=true|ek=2:A:2:A'
 if [[ "$api_out" == "$expected_api" && "$json_count" == "0" ]]; then
   ok "Mu.Api pure in-memory + pure/fast ToJson bit-for-bit parity + custom mkMuHost streaming + .mu-cache prune-scope invalidation"
 else
@@ -1617,6 +1627,15 @@ merge = unsafeMerge
 disjointUnion :: forall r1 r2 r3. Union r1 r2 r3 => Nub r3 r3 => Record r1 -> Record r2 -> Record r3
 disjointUnion = unsafeMerge
 
+unionRec :: forall r1 r2 r3. Union r1 r2 r3 => Record r1 -> Record r2 -> Record r3
+unionRec = unsafeMerge
+
+unionLeft :: forall l r u. Union l r u => Record r -> Record u -> Record l
+unionLeft = unsafeMerge
+
+unionRight :: forall l r u. Union l r u => Record l -> Record u -> Record r
+unionRight = unsafeMerge
+
 class MyShow a where
   myShow :: a -> String
 
@@ -1643,7 +1662,7 @@ cat > "$TMP/row-nub/src/Main.purs" <<'EOF'
 module Main where
 
 import Prim.Row (class Nub, class Union)
-import RowOps (class MyShow, disjointUnion, merge, myShow, (<>))
+import RowOps (class MyShow, disjointUnion, merge, myShow, unionLeft, unionRight, (<>))
 
 data Tag = TagInt Int | TagStr String
 
@@ -1718,6 +1737,16 @@ disjointOk :: String
 disjointOk =
   let m = disjointUnion { x: 1 } { y: "ok" }
   in myShow m.x <> m.y
+
+-- Valid backwards Union fundeps (matching tails for right-union -> left; closed left for left-union -> right)
+unionLeftClosed :: Int
+unionLeftClosed = (unionLeft { y: "hi" } { x: 42, y: "hi" }).x
+
+unionLeftSameTail :: forall r. Record r -> Record (x :: Int | r) -> { x :: Int }
+unionLeftSameTail r u = unionLeft r u
+
+unionRightOpen :: forall r. Record (x :: Int | r) -> Record r
+unionRightOpen rec = unionRight { x: 1 } rec
 EOF
 
 if "$MU_BIN" compile "$TMP/row-nub/src/RowOps.purs" "$TMP/row-nub/src/Main.purs" -o "$TMP/row-nub/out" >/dev/null 2>&1; then
@@ -1804,6 +1833,52 @@ check_nub_reject "empty-left-missing-nub-given" 'module Bad where
 import RowOps (merge)
 bad :: forall r. Record r -> Record r
 bad r = merge {} r'
+
+check_nub_reject "disjointUnion-overlap-closed-same" 'module Bad where
+import RowOps (disjointUnion)
+bad :: { x :: Int }
+bad = disjointUnion { x: 1 } { x: 2 }'
+
+check_nub_reject "disjointUnion-overlap-closed-type-confusion" 'module Bad where
+import RowOps (disjointUnion)
+bad :: { x :: Int }
+bad = disjointUnion { x: "NOT_AN_INT" } { x: 1 }'
+
+check_nub_reject "unionRec-overlap-closed-type-confusion" 'module Bad where
+import RowOps (unionRec)
+bad :: { x :: Int }
+bad = unionRec { x: "NOT_AN_INT" } { x: 1 }'
+
+check_nub_reject "unionRec-dup-reversed-order" 'module Bad where
+import RowOps (unionRec)
+bad :: { x :: Int, x :: String }
+bad = unionRec { x: "left" } { x: 1 }'
+
+check_nub_reject "open-left-merge-soundness" 'module Bad where
+import Prim.Row (class Nub)
+import RowOps (merge)
+bad :: forall r1 r2. Nub (x :: Int | r1) r2 => Record r1 -> Record r2
+bad r = merge r { x: 1 }'
+
+check_nub_reject "open-left-merge-empty-right" 'module Bad where
+import Prim.Row (class Nub)
+import RowOps (merge)
+idRight :: forall r. Nub r r => Record r -> Record r
+idRight r = merge r {}'
+
+check_nub_reject "open-left-union-empty-right" 'module Bad where
+import RowOps (unionRec)
+bad :: forall r. Record r -> Record r
+bad r = unionRec r {}'
+
+check_nub_reject "backwards-ru-open-union-mismatch-tail" 'module Bad where
+import RowOps (unionLeft)
+bad :: forall r. Record (x :: Int | r) -> Record r
+bad rec = unionLeft { x: 1 } rec'
+
+check_nub_reject "backwards-lu-missing-label" 'module Bad where
+import RowOps (unionRight)
+bad = unionRight { x: 1, z: "missing" } { x: 1 }'
 
 echo "=== 23. Backtick infix operator precedence parity with purs 0.15 ==="
 mkdir -p "$TMP/bt-prec/src"

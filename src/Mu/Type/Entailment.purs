@@ -1477,6 +1477,8 @@ tyEqWild a b = case Tuple a b of
   Tuple _ TAny -> true
   Tuple (TRow [] (Just tl)) y -> tyEqWild tl y
   Tuple x (TRow [] (Just tl)) -> tyEqWild x tl
+  Tuple (TRow _ (Just (TRow _ _))) _ -> tyEqWild (flattenRow a) b
+  Tuple _ (TRow _ (Just (TRow _ _))) -> tyEqWild a (flattenRow b)
   Tuple (TArray x) (TArray y) -> tyEqWild x y
   Tuple (TFunc a1 r1) (TFunc a2 r2) -> tyEqWild a1 a2 && tyEqWild r1 r2
   Tuple (TRecord x) (TRecord y) -> tyEqWild x y
@@ -1820,52 +1822,58 @@ improvePrimConstraint span expGivens w st = case w.classFqn of
   [ "Prim", "Row", "Union" ] -> case w.args of
     [ lArg, rArg, uArg ] ->
       let
-        unifyUnion expected =
-          if expected == uArg then Right (Tuple false st)
+        l = flattenRow lArg
+        r = flattenRow rArg
+        u = flattenRow uArg
+        didChange st' =
+          applySubst st'.subst lArg /= lArg
+            || applySubst st'.subst rArg /= rArg
+            || applySubst st'.subst uArg /= uArg
+        unifyTarget target expected =
+          if expected == target then Right (Tuple false st)
           else do
-            st' <- unify span uArg expected st
-            let
-              changed =
-                applySubst st'.subst lArg /= lArg
-                  || applySubst st'.subst rArg /= rArg
-                  || applySubst st'.subst uArg /= uArg
-            Right (Tuple changed st')
-      in case Tuple lArg (Tuple rArg uArg) of
-        Tuple (TRow fs1 Nothing) (Tuple (TRow fs2 mTl) (TMeta _)) -> do
-          st' <- unify span uArg (TRow (fs1 <> fs2) mTl) st
-          Right (Tuple true st')
-        Tuple (TRow fs1 Nothing) (Tuple (TRow fs2 mTl) (TRow _ _)) ->
-          unifyUnion (TRow (fs1 <> fs2) mTl)
-        Tuple (TRow fs1 Nothing) (Tuple (TRigid _) (TMeta _)) -> do
-          let expected = if Array.null fs1 then rArg else TRow fs1 (Just rArg)
-          st' <- unify span uArg expected st
-          Right (Tuple true st')
-        Tuple (TRow fs1 Nothing) (Tuple (TRigid _) (TRow _ _)) ->
-          unifyUnion (if Array.null fs1 then rArg else TRow fs1 (Just rArg))
-        Tuple (TRigid _) (Tuple (TRow fs2 Nothing) (TMeta _)) -> do
-          let expected = if Array.null fs2 then lArg else TRow fs2 (Just lArg)
-          st' <- unify span uArg expected st
-          Right (Tuple true st')
-        Tuple (TRigid _) (Tuple (TRow fs2 Nothing) (TRow _ _)) ->
-          unifyUnion (if Array.null fs2 then lArg else TRow fs2 (Just lArg))
-        Tuple (TRow fs1 Nothing) (Tuple _ (TRow fsU mTl)) -> do
-          Tuple removed st1 <- subtractAndUnifyFields span fs1 fsU st
-          st' <- unify span rArg (TRow removed mTl) st1
-          let
-            changed =
-              applySubst st'.subst lArg /= lArg
-                || applySubst st'.subst rArg /= rArg
-                || applySubst st'.subst uArg /= uArg
-          Right (Tuple changed st')
-        Tuple _ (Tuple (TRow fs2 Nothing) (TRow fsU mTl)) -> do
-          Tuple removed st1 <- subtractAndUnifyFieldsRight span fs2 fsU st
-          st' <- unify span lArg (TRow removed mTl) st1
-          let
-            changed =
-              applySubst st'.subst lArg /= lArg
-                || applySubst st'.subst rArg /= rArg
-                || applySubst st'.subst uArg /= uArg
-          Right (Tuple changed st')
+            st' <- unify span target expected st
+            Right (Tuple (didChange st') st')
+        leftCanBeClosed = case l of
+          TMeta _ -> true
+          TRow _ (Just (TMeta _)) -> true
+          _ -> false
+      in case Tuple l (Tuple r u) of
+        -- 1. Left-right -> union (only when left is a closed row, preserving left-to-right duplicate label order)
+        Tuple (TRow fs1 Nothing) (Tuple (TRow fs2 mTl) _) ->
+          unifyTarget uArg (flattenRow (TRow (fs1 <> fs2) mTl))
+        Tuple (TRow fs1 Nothing) (Tuple (TRigid _) _) ->
+          unifyTarget uArg (flattenRow (TRow fs1 (Just r)))
+        -- 2. Left-union -> right (only when left is a closed row and right is a meta)
+        Tuple (TRow fs1 Nothing) (Tuple (TMeta _) (TRow fsU mTl)) ->
+          if Array.null fs1 then
+            unifyTarget rArg u
+          else case subtractAndUnifyFieldsStrict span fs1 fsU st of
+            Left err -> Left err
+            Right (Just (Tuple removed st1)) -> do
+              st' <- unify span rArg (flattenRow (TRow removed mTl)) st1
+              Right (Tuple (didChange st') st')
+            Right Nothing ->
+              case mTl of
+                Just (TMeta _) -> Right (Tuple false st)
+                _ -> Left (spanPrefix span <> "cannot solve Prim.Row.Union: missing left row labels in union row")
+        Tuple (TRow fs1 Nothing) (Tuple (TMeta _) (TRigid _)) ->
+          if Array.null fs1 then
+            unifyTarget rArg u
+          else
+            Left (spanPrefix span <> "cannot solve Prim.Row.Union: non-empty left row cannot union to rigid row")
+        -- 3. Right-union -> left (only when right and union have matching tails, yielding a closed left row)
+        _ | leftCanBeClosed ->
+          case rowTailParts r, rowTailParts u of
+            Just rp, Just up | rowTailsMatch st.subst rp.tail up.tail ->
+              case subtractAndUnifyFieldsRightStrict span rp.fs up.fs st of
+                Left err -> Left err
+                Right (Just (Tuple removed st1)) -> do
+                  st' <- unify span lArg (TRow removed Nothing) st1
+                  Right (Tuple (didChange st') st')
+                Right Nothing ->
+                  Right (Tuple false st)
+            _, _ -> Right (Tuple false st)
         _ -> Right (Tuple false st)
     _ -> Right (Tuple false st)
   [ "Prim", "Symbol", "Cons" ] -> case w.args of
@@ -2027,45 +2035,94 @@ improvePrimConstraint span expGivens w st = case w.classFqn of
     _ -> Right (Tuple false st)
   _ -> Right (Tuple false st)
 
-subtractAndUnifyFields
+subtractAndUnifyFieldsStrict
   :: SourceSpan
   -> Array (Tuple String Ty)
   -> Array (Tuple String Ty)
   -> UnifyState
-  -> Either String (Tuple (Array (Tuple String Ty)) UnifyState)
-subtractAndUnifyFields span toRemove fields st0 =
+  -> Either String (Maybe (Tuple (Array (Tuple String Ty)) UnifyState))
+subtractAndUnifyFieldsStrict span toRemove fields st0 =
   foldl
     (\acc (Tuple k v) -> case acc of
       Left err -> Left err
-      Right (Tuple rem st) -> case extractField k rem of
+      Right Nothing -> Right Nothing
+      Right (Just (Tuple rem st)) -> case extractField k rem of
         Just r -> do
           st' <- unify span v r.val st
-          Right (Tuple r.rest st')
-        Nothing -> Right (Tuple rem st)
+          Right (Just (Tuple r.rest st'))
+        Nothing -> Right Nothing
     )
-    (Right (Tuple fields st0))
+    (Right (Just (Tuple fields st0)))
     toRemove
 
 -- | Subtract right-hand union fields from `fields` matching from the right,
 -- | preserving PureScript's left-biased duplicate-label order (`u = l <> r`).
-subtractAndUnifyFieldsRight
+subtractAndUnifyFieldsRightStrict
   :: SourceSpan
   -> Array (Tuple String Ty)
   -> Array (Tuple String Ty)
   -> UnifyState
-  -> Either String (Tuple (Array (Tuple String Ty)) UnifyState)
-subtractAndUnifyFieldsRight span toRemove fields st0 =
+  -> Either String (Maybe (Tuple (Array (Tuple String Ty)) UnifyState))
+subtractAndUnifyFieldsRightStrict span toRemove fields st0 =
   foldl
     (\acc (Tuple k v) -> case acc of
       Left err -> Left err
-      Right (Tuple rem st) -> case extractFieldLast k rem of
+      Right Nothing -> Right Nothing
+      Right (Just (Tuple rem st)) -> case extractFieldLast k rem of
         Just r -> do
           st' <- unify span v r.val st
-          Right (Tuple r.rest st')
-        Nothing -> Right (Tuple rem st)
+          Right (Just (Tuple r.rest st'))
+        Nothing -> Right Nothing
     )
-    (Right (Tuple fields st0))
+    (Right (Just (Tuple fields st0)))
     (Array.reverse toRemove)
+
+rowTailParts :: Ty -> Maybe { fs :: Array (Tuple String Ty), tail :: Maybe Ty }
+rowTailParts = case _ of
+  TRow fs mTl -> Just { fs, tail: mTl }
+  TRigid v -> Just { fs: [], tail: Just (TRigid v) }
+  _ -> Nothing
+
+rowTailsMatch :: Subst -> Maybe Ty -> Maybe Ty -> Boolean
+rowTailsMatch subst t1 t2 = case t1, t2 of
+  Nothing, Nothing -> true
+  Just a, Just b ->
+    case a, b of
+      TMeta m1, TMeta m2 -> m1 == m2
+      _, _ -> not (hasFreeMeta subst a) && not (hasFreeMeta subst b) && tyEqRow a b
+  _, _ -> false
+
+subtractFieldsLeftExact :: Array (Tuple String Ty) -> Array (Tuple String Ty) -> Maybe (Array (Tuple String Ty))
+subtractFieldsLeftExact toRemove fields =
+  foldl
+    (\acc (Tuple k v) -> case acc of
+      Nothing -> Nothing
+      Just rem -> case extractField k rem of
+        Just r | tyEqRow v r.val -> Just r.rest
+        _ -> Nothing
+    )
+    (Just fields)
+    toRemove
+
+validateRowUnion :: Array GivenDict -> Ty -> Ty -> Ty -> Boolean
+validateRowUnion givens l r u = case l, r, u of
+  TAny, _, _ -> true
+  _, TAny, _ -> true
+  _, _, TAny -> true
+  TRow fs1 Nothing, _, _ ->
+    tyEqRow (flattenRow (TRow fs1 (Just r))) u
+  TRow fsL (Just tlL), _, TRow fsU mTlU | not (Array.null fsL) ->
+    case subtractFieldsLeftExact fsL fsU of
+      Nothing -> false
+      Just remU ->
+        let
+          reduced =
+            { classFqn: [ "Prim", "Row", "Union" ]
+            , args: [ tlL, r, flattenRow (TRow remU mTlU) ]
+            }
+        in
+          Array.any (\g -> constraintEqRow g.constraint reduced) givens
+  _, _, _ -> false
 
 sortFieldsByName :: Array (Tuple String Ty) -> Array (Tuple String Ty)
 sortFieldsByName xs =
@@ -2604,6 +2661,10 @@ varKindsMatch varKinds varMap =
 
 validatePrimMagic :: Array GivenDict -> TyConstraint -> Boolean
 validatePrimMagic givens wanted = case wanted.classFqn of
+  [ "Prim", "Row", "Union" ] -> case wanted.args of
+    [ lRaw, rRaw, uRaw ] ->
+      validateRowUnion givens (flattenRow lRaw) (flattenRow rRaw) (flattenRow uRaw)
+    _ -> true
   [ "Prim", "Row", "Nub" ] -> case wanted.args of
     [ origRaw, nubbedRaw ] ->
       let

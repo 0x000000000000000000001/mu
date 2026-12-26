@@ -344,6 +344,7 @@ compileIncrementalWith host opts onLevel rawPaths = do
       case opts.pruneFilter of
         Just pf ->
           not isColdManifest
+            && pf.scopeKey /= ""
             && scopeRes.ok
             && scopeRes.value == pf.scopeKey
             && allManifestPresent
@@ -564,12 +565,18 @@ compileIncrementalWith host opts onLevel rawPaths = do
                 { cleanNodes: emptyBuf, toReadStats: emptyBuf }
                 srcStats
             toReadStatsArr = finishBuf partitioned.toReadStats
+            fastExitScopeOk = case opts.pruneFilter of
+              Nothing -> not scopeRes.ok || scopeRes.value == ""
+              Just pf ->
+                pf.scopeKey /= ""
+                  && scopeRes.ok
+                  && scopeRes.value == pf.scopeKey
+                  && (sourcesScopeMatches || inputPathsMatchManifest)
 
           -- Fast no-op exit: every source file matches manifest mtime+size, all outputs & cache entries exist, and no files were removed.
           if Array.null toReadStatsArr
             && partitioned.cleanNodes.len == Map.size manifestByPath
-            && desiredScopeKey == (if scopeRes.ok then scopeRes.value else "")
-            && (desiredScopeKey == "" || sourcesScopeMatches || inputPathsMatchManifest) then do
+            && fastExitScopeOk then do
             writeScopeIfNeeded (desiredScopeKey /= "") false
             let
               cleanNodes = finishBuf partitioned.cleanNodes
