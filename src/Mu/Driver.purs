@@ -1096,18 +1096,25 @@ runColdDag host opts onLevel outputDir manifestPath packPath orderedNodes depOff
                       (\w r ->
                         let
                           ifaces' = Map.insert r.modKey { hash: r.ifaceHash, iface: r.interface } w.ifaces
+                          instHash = r.ifaceHash <> ":" <> r.transInstHash
                           insts' =
                             if r.hasInsts then
                               Map.insert r.modKey
-                                { hash: r.ifaceHash <> ":" <> r.transInstHash
+                                { hash: instHash
                                 , insts: { localClasses: r.localClasses, localInstances: r.localInstances, localNewtypes: r.localNewtypes }
                                 }
                                 w.insts
                             else w.insts
+                          globalKeyHashes' =
+                            if r.hasInsts then Map.insert r.modKey instHash w.globalKeyHashes
+                            else w.globalKeyHashes
+                          globalEnv' =
+                            if r.hasInsts then extendGlobalEnv r.localClasses r.localInstances r.localNewtypes w.globalEnv
+                            else w.globalEnv
                         in
-                          w { ifaces = ifaces', insts = insts' }
+                          w { ifaces = ifaces', insts = insts', globalKeyHashes = globalKeyHashes', globalEnv = globalEnv' }
                       )
-                      w0
+                      (w0 { globalKeyHashes = Map.empty, globalEnv = emptyGlobalEnv })
                       compiledArr
                     )
             if not (Array.null compiledMemArr) then onLevel compiledMemArr else pure unit
