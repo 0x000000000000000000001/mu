@@ -4,6 +4,7 @@ module Mu.Check.Exhaustivity
   , ExhaustivityResult
   , buildCtorEnv
   , checkModuleExhaustivity
+  , checkModuleExhaustivityWithPar
   , exprHasPartialCase
   , checkExprPartialWithIfaces
   ) where
@@ -87,7 +88,31 @@ checkModuleExhaustivity
   -> Map String ModuleInterface
   -> Array Bind
   -> ExhaustivityResult
-checkModuleExhaustivity modName filePath _importedMods localDataDecls localCtors ifaces decls =
+checkModuleExhaustivity = checkModuleExhaustivityWithPar map
+
+chunkBinds :: Int -> Array Bind -> Array (Array Bind)
+chunkBinds chunkSize xs =
+  let
+    n = Array.length xs
+    go i acc =
+      if i >= n then finishBuf acc
+      else
+        let end = if i + chunkSize > n then n else i + chunkSize
+        in go end (pushBuf acc (Array.slice i end xs))
+  in
+    go 0 emptyBuf
+
+checkModuleExhaustivityWithPar
+  :: (forall a b. (a -> b) -> Array a -> Array b)
+  -> ModuleName
+  -> String
+  -> Array ModuleName
+  -> Array DataDecl
+  -> Map String CtorInfo
+  -> Map String ModuleInterface
+  -> Array Bind
+  -> ExhaustivityResult
+checkModuleExhaustivityWithPar parMapFn modName filePath _importedMods localDataDecls localCtors ifaces decls =
   let
     modKey = modKeyFast modName
     localEnv = buildLocalCtorEnv modKey localDataDecls localCtors
@@ -99,11 +124,28 @@ checkModuleExhaustivity modName filePath _importedMods localDataDecls localCtors
       , prebuilt: Nothing
       , onlyPartial: false
       }
-    stFinal = foldl (checkBind ctx false) emptyCheckSt decls
+    nDecls = Array.length decls
   in
-    { errors: finishBuf stFinal.errors
-    , warnings: finishBuf stFinal.warnings
-    }
+    if nDecls < 64 then
+      let stFinal = foldl (checkBind ctx false) emptyCheckSt decls
+      in { errors: finishBuf stFinal.errors, warnings: finishBuf stFinal.warnings }
+    else
+      let
+        chunkSize =
+          let c = (nDecls + 7) / 8
+          in if c < 8 then 8 else c
+        chunks = chunkBinds chunkSize decls
+        results =
+          parMapFn
+            (\chunk ->
+              let stC = foldl (checkBind ctx false) emptyCheckSt chunk
+              in { errors: finishBuf stC.errors, warnings: finishBuf stC.warnings }
+            )
+            chunks
+      in
+        { errors: Array.concatMap (\r -> r.errors) results
+        , warnings: Array.concatMap (\r -> r.warnings) results
+        }
 
 exprHasPartialCase :: CtorEnv -> Expr -> Boolean
 exprHasPartialCase ctorEnv expr =

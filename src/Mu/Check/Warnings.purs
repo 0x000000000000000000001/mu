@@ -1,5 +1,6 @@
 module Mu.Check.Warnings
   ( checkModuleWarnings
+  , checkModuleWarningsWithPar
   ) where
 
 import Prelude
@@ -73,12 +74,22 @@ checkModuleWarnings
   -> CoreFn.Module
   -> Map String ModuleInterface
   -> Array Diagnostic
-checkModuleWarnings modName filePath surf coreMod depIfaces =
+checkModuleWarnings = checkModuleWarningsWithPar map
+
+checkModuleWarningsWithPar
+  :: (forall a b. (a -> b) -> Array a -> Array b)
+  -> ModuleName
+  -> String
+  -> SurfaceModule
+  -> CoreFn.Module
+  -> Map String ModuleInterface
+  -> Array Diagnostic
+checkModuleWarningsWithPar parMapFn modName filePath surf coreMod depIfaces =
   let
     modKey = modKeyFast modName
     -- Single fused Surface AST pass: collects import usage refs AND local declaration warnings
     -- (WildcardInferredType, ShadowedName, UnusedName) in O(N) with zero wasted array allocations.
-    surfPass = collectSurfaceAndDeclWarnings modKey filePath surf
+    surfPass = collectSurfaceAndDeclWarningsWithPar parMapFn modKey filePath surf
     surfRefs = surfPass.usage
     declWarns = surfPass.declWarns
     -- Determine ONLY the imports not already proven used by `surfRefs` so `collectCoreRefs`
@@ -272,20 +283,74 @@ isIgnoredBinderName name =
     Nothing -> true
     _ -> false
 
-collectSurfaceAndDeclWarnings
-  :: String
+mergeQualNames :: Map String (Set String) -> Map String (Set String) -> Map String (Set String)
+mergeQualNames a b =
+  foldl
+    (\acc (Tuple k vs) -> case Map.lookup k acc of
+      Nothing -> Map.insert k vs acc
+      Just cur -> Map.insert k (Set.union cur vs) acc
+    )
+    a
+    (Map.toUnfoldable b :: Array (Tuple String (Set String)))
+
+mergeUsageAcc :: UsageAcc -> UsageAcc -> UsageAcc
+mergeUsageAcc a b =
+  { unqualVals: Set.union a.unqualVals b.unqualVals
+  , unqualTypes: Set.union a.unqualTypes b.unqualTypes
+  , qualMods: Set.union a.qualMods b.qualMods
+  , qualNames: mergeQualNames a.qualNames b.qualNames
+  , reExportMods: Set.union a.reExportMods b.reExportMods
+  , hasImplicitPrelude: a.hasImplicitPrelude || b.hasImplicitPrelude
+  }
+
+chunkArray :: forall a. Int -> Array a -> Array (Array a)
+chunkArray chunkSize xs =
+  let
+    n = Array.length xs
+    go i acc =
+      if i >= n then finishBuf acc
+      else
+        let end = if i + chunkSize > n then n else i + chunkSize
+        in go end (pushBuf acc (Array.slice i end xs))
+  in
+    go 0 emptyBuf
+
+collectSurfaceAndDeclWarningsWithPar
+  :: (forall a b. (a -> b) -> Array a -> Array b)
+  -> String
   -> String
   -> SurfaceModule
   -> { usage :: UsageAcc, declWarns :: Array Diagnostic }
-collectSurfaceAndDeclWarnings modKey filePath surf =
+collectSurfaceAndDeclWarningsWithPar parMapFn modKey filePath surf =
   let
     u0 = case surf.exports of
       Nothing -> emptyUsage
       Just exps -> foldl goExport emptyUsage exps
-    st0 = { usage: u0, warns: emptyBuf, found: Set.empty }
-    stFinal = foldl goDecl st0 surf.decls
+    nDecls = Array.length surf.decls
   in
-    { usage: stFinal.usage, declWarns: finishBuf stFinal.warns }
+    if nDecls < 64 then
+      let
+        st0 = { usage: u0, warns: emptyBuf, found: Set.empty }
+        stFinal = foldl goDecl st0 surf.decls
+      in
+        { usage: stFinal.usage, declWarns: finishBuf stFinal.warns }
+    else
+      let
+        chunkSize =
+          let c = (nDecls + 7) / 8
+          in if c < 8 then 8 else c
+        chunks = chunkArray chunkSize surf.decls
+        chunkResults =
+          parMapFn
+            (\chunk ->
+              let stC = foldl goDecl { usage: emptyUsage, warns: emptyBuf, found: Set.empty } chunk
+              in { usage: stC.usage, declWarns: finishBuf stC.warns }
+            )
+            chunks
+        usageFinal = foldl (\u r -> mergeUsageAcc u r.usage) u0 chunkResults
+        warnsFinal = Array.concatMap (\r -> r.declWarns) chunkResults
+      in
+        { usage: usageFinal, declWarns: warnsFinal }
   where
   useValU :: Maybe ModuleName -> String -> UsageAcc -> UsageAcc
   useValU mMod name u = case mMod of
@@ -305,42 +370,84 @@ collectSurfaceAndDeclWarnings modKey filePath surf =
             , qualNames = if needName then qSetInsert mk name u.qualNames else u.qualNames
             }
 
-  useTypeU :: Maybe ModuleName -> String -> UsageAcc -> UsageAcc
-  useTypeU mMod name u = case mMod of
+  useValSt :: Maybe ModuleName -> String -> SurfPassSt -> SurfPassSt
+  useValSt mMod name st = case mMod of
     Nothing ->
-      if Set.member name u.unqualTypes then u
-      else u { unqualTypes = Set.insert name u.unqualTypes }
+      if Set.member name st.usage.unqualVals then st
+      else st { usage = st.usage { unqualVals = Set.insert name st.usage.unqualVals } }
     Just m ->
       let
         mk = modKeyFast m
+        u = st.usage
         needMod = not (Set.member mk u.qualMods)
         needName = not (qSetMember mk name u.qualNames)
       in
-        if not needMod && not needName then u
+        if not needMod && not needName then st
         else
-          u
-            { qualMods = if needMod then Set.insert mk u.qualMods else u.qualMods
-            , qualNames = if needName then qSetInsert mk name u.qualNames else u.qualNames
+          st
+            { usage =
+                u
+                  { qualMods = if needMod then Set.insert mk u.qualMods else u.qualMods
+                  , qualNames = if needName then qSetInsert mk name u.qualNames else u.qualNames
+                  }
             }
 
-  useValSt :: Maybe ModuleName -> String -> SurfPassSt -> SurfPassSt
-  useValSt mMod name st =
-    st { usage = useValU mMod name st.usage }
-
   useExprValSt :: Set String -> Set String -> Maybe ModuleName -> String -> SurfPassSt -> SurfPassSt
-  useExprValSt watched selfStack mMod name st =
-    let
-      u1 = useValU mMod name st.usage
-      f1 = case mMod of
-        Nothing | not (Set.isEmpty watched) && Set.member name watched && not (Set.member name selfStack) ->
-          if Set.member name st.found then st.found else Set.insert name st.found
-        _ -> st.found
-    in
-      st { usage = u1, found = f1 }
+  useExprValSt watched selfStack mMod name st = case mMod of
+    Nothing ->
+      let
+        u = st.usage
+        needU = not (Set.member name u.unqualVals)
+        needF =
+          not (Set.isEmpty watched)
+            && Set.member name watched
+            && not (Set.member name selfStack)
+            && not (Set.member name st.found)
+      in
+        if not needU && not needF then st
+        else
+          { usage: if needU then u { unqualVals = Set.insert name u.unqualVals } else u
+          , warns: st.warns
+          , found: if needF then Set.insert name st.found else st.found
+          }
+    Just m ->
+      let
+        mk = modKeyFast m
+        u = st.usage
+        needMod = not (Set.member mk u.qualMods)
+        needName = not (qSetMember mk name u.qualNames)
+      in
+        if not needMod && not needName then st
+        else
+          st
+            { usage =
+                u
+                  { qualMods = if needMod then Set.insert mk u.qualMods else u.qualMods
+                  , qualNames = if needName then qSetInsert mk name u.qualNames else u.qualNames
+                  }
+            }
 
   useTypeSt :: Maybe ModuleName -> String -> SurfPassSt -> SurfPassSt
-  useTypeSt mMod name st =
-    st { usage = useTypeU mMod name st.usage }
+  useTypeSt mMod name st = case mMod of
+    Nothing ->
+      if Set.member name st.usage.unqualTypes then st
+      else st { usage = st.usage { unqualTypes = Set.insert name st.usage.unqualTypes } }
+    Just m ->
+      let
+        mk = modKeyFast m
+        u = st.usage
+        needMod = not (Set.member mk u.qualMods)
+        needName = not (qSetMember mk name u.qualNames)
+      in
+        if not needMod && not needName then st
+        else
+          st
+            { usage =
+                u
+                  { qualMods = if needMod then Set.insert mk u.qualMods else u.qualMods
+                  , qualNames = if needName then qSetInsert mk name u.qualNames else u.qualNames
+                  }
+            }
 
   goExport u = case _ of
     ExportValue v -> u { unqualVals = setInsert v u.unqualVals }
@@ -567,28 +674,32 @@ collectSurfaceAndDeclWarnings modKey filePath surf =
           in
             st3 { warns = warnsFinal }
         else
-          -- Exact fallback for the rare (<0.01%) case of a LetVal shadowing an outer/sibling LetVal
+          -- Exact fallback for a LetVal shadowing an outer/sibling LetVal (O(N) precomputed refs)
           let
             bodyRefs = freeUnqualValsExpr body
+            bindRefs =
+              map
+                (\other -> case other of
+                  LetVal lv2 -> Tuple (Just lv2.name) (freeUnqualValsExpr lv2.value)
+                  LetPat _ _ e -> Tuple Nothing (freeUnqualValsExpr e)
+                )
+                binds
             warnsFinal =
               foldl
                 (\ws b -> case b of
                   LetVal lv ->
-                    if isIgnoredBinderName lv.name then ws
+                    if isIgnoredBinderName lv.name || Set.member lv.name bodyRefs then ws
                     else
                       let
-                        usedInBody = Set.member lv.name bodyRefs
                         usedInSiblings =
                           Array.any
-                            (\other -> case other of
-                              LetVal lv2 ->
-                                if lv2.name == lv.name then false
-                                else Set.member lv.name (freeUnqualValsExpr lv2.value)
-                              LetPat _ _ e -> Set.member lv.name (freeUnqualValsExpr e)
+                            (\(Tuple mOther refs) -> case mOther of
+                              Just otherName | otherName == lv.name -> false
+                              _ -> Set.member lv.name refs
                             )
-                            binds
+                            bindRefs
                       in
-                        if usedInBody || usedInSiblings then ws
+                        if usedInSiblings then ws
                         else
                           pushBuf ws
                             (mkWarningAt "UnusedName" modKey filePath lv.span
@@ -600,25 +711,25 @@ collectSurfaceAndDeclWarnings modKey filePath surf =
           in
             st3 { warns = warnsFinal }
 
+  markImplicitPrelude :: SurfPassSt -> SurfPassSt
+  markImplicitPrelude st =
+    if st.usage.hasImplicitPrelude then st
+    else st { usage = st.usage { hasImplicitPrelude = true } }
+
   goExpr :: Set String -> Set String -> Set String -> SurfPassSt -> SurfaceExpr -> SurfPassSt
   goExpr sc watched selfStack st = case _ of
     ExprInt _ n ->
-      if n < 0 then
-        let u1 = useValU Nothing "negate" (st.usage { hasImplicitPrelude = true })
-        in st { usage = u1 }
+      if n < 0 then useValSt Nothing "negate" (markImplicitPrelude st)
       else st
     ExprNumber _ x ->
-      if x < 0.0 then
-        let u1 = useValU Nothing "negate" (st.usage { hasImplicitPrelude = true })
-        in st { usage = u1 }
+      if x < 0.0 then useValSt Nothing "negate" (markImplicitPrelude st)
       else st
     ExprString _ _ -> st
     ExprChar _ _ -> st
     ExprBool _ _ -> st
     ExprWildcard _ -> st
     ExprNegate _ e ->
-      let u1 = useValU Nothing "negate" (st.usage { hasImplicitPrelude = true })
-      in goExpr sc watched selfStack (st { usage = u1 }) e
+      goExpr sc watched selfStack (useValSt Nothing "negate" (markImplicitPrelude st)) e
     ExprArray _ xs -> foldl (goExpr sc watched selfStack) st xs
     ExprRecord _ kvs -> foldl (\a (Tuple _ e) -> goExpr sc watched selfStack a e) st kvs
     ExprRecordUpdate _ e kvs ->
@@ -645,11 +756,14 @@ collectSurfaceAndDeclWarnings modKey filePath surf =
     ExprLet _ bs body -> checkLetGroup sc watched selfStack st bs body
     ExprDo _ mMod stmts ->
       let
-        u1 = case mMod of
-          Nothing -> st.usage { hasImplicitPrelude = true }
-          Just m -> st.usage { qualMods = setInsert (modKeyFast m) st.usage.qualMods }
+        st1 = case mMod of
+          Nothing -> markImplicitPrelude st
+          Just m ->
+            let mk = modKeyFast m
+            in if Set.member mk st.usage.qualMods then st
+               else st { usage = st.usage { qualMods = Set.insert mk st.usage.qualMods } }
       in
-        goDoStmts sc watched selfStack (st { usage = u1 }) mMod true stmts Nothing
+        goDoStmts sc watched selfStack st1 mMod true stmts Nothing
     ExprAdo _ mMod stmts body ->
       let
         u1 = case mMod of

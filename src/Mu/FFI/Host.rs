@@ -487,6 +487,44 @@ fn read_file_fast(path: &str) -> std::io::Result<String> {
     let mut f = std::fs::File::open(path)?;
     let len = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
     if len > 0 {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            const PROT_READ: i32 = 1;
+            const MAP_PRIVATE: i32 = 2;
+            const MAP_FAILED: *mut std::ffi::c_void = !0usize as *mut std::ffi::c_void;
+            unsafe extern "C" {
+                fn mmap(
+                    addr: *mut std::ffi::c_void,
+                    length: usize,
+                    prot: i32,
+                    flags: i32,
+                    fd: i32,
+                    offset: i64,
+                ) -> *mut std::ffi::c_void;
+                fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
+            }
+            let ptr = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    PROT_READ,
+                    MAP_PRIVATE,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr != MAP_FAILED {
+                let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+                let res = std::str::from_utf8(slice)
+                    .map(|s| s.to_owned())
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+                unsafe {
+                    munmap(ptr, len);
+                }
+                return res;
+            }
+        }
         let mut buf = vec![0u8; len];
         if f.read_exact(&mut buf).is_ok() {
             return String::from_utf8(buf)
@@ -511,7 +549,7 @@ pub fn readTextFile(path: &str) -> ReadResult {
 
 pub fn readTextFilesPar(paths: &[String]) -> Vec<ReadFileItem> {
     let t0 = Instant::now();
-    let res = parallel_map_idx(paths.len(), 4, 8, None, |i| {
+    let res = parallel_map_idx(paths.len(), 4, perf_core_count().clamp(2, 4), None, |i| {
         let p = &paths[i];
         match read_file_fast(p) {
             Ok(value) => ReadFileItem { path: p.clone(), ok: true, value, error: String::new() },
@@ -523,7 +561,7 @@ pub fn readTextFilesPar(paths: &[String]) -> Vec<ReadFileItem> {
 }
 
 pub fn statFilesPar(paths: &[String]) -> Vec<StatItem> {
-    parallel_map_idx(paths.len(), 8, 8, None, |i| {
+    parallel_map_idx(paths.len(), 8, perf_core_count().clamp(2, 4), None, |i| {
         let p = &paths[i];
         match std::fs::metadata(p) {
             Ok(info) => {
@@ -1463,18 +1501,21 @@ pub fn ptrMemoApply(m: &PtrMemo, f: Func1<Value, Value>, v: Value) -> Value {
 }
 
 pub struct StrInterner {
-    by_str: SpinLock<FxHashMap<String, String>>,
+    by_str: SpinLock<Option<FxHashMap<String, String>>>,
+    cap_hint: usize,
 }
 
 pub fn newStrInterner(cap_hint: i64) -> StrInterner {
     let cap = cap_hint.max(16) as usize;
     StrInterner {
-        by_str: SpinLock::new(FxHashMap::with_capacity_and_hasher(cap, Default::default())),
+        by_str: SpinLock::new(None),
+        cap_hint: cap,
     }
 }
 
 pub fn strIntern(m: &StrInterner, s: &str) -> String {
-    let mut map = m.by_str.lock();
+    let mut slot = m.by_str.lock();
+    let map = slot.get_or_insert_with(|| FxHashMap::with_capacity_and_hasher(m.cap_hint, Default::default()));
     if let Some(id) = map.get(s) {
         return id.clone();
     }

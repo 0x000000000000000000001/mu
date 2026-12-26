@@ -36,7 +36,7 @@ import Data.Set as Set
 import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (Bind(..), Binder(..), CaseAlternative(..), ConstructorType(..), CoreFnType(..), Expr(..), Literal(..), Meta(..), ModuleName, NewtypeCFInfo, Qualified(..), SourceSpan, emptyAnn, typedAnn)
-import Mu.Pure (ChunkBuf, MuPerfOps, PtrMemo, StrInterner, emptyBuf, finishBuf, internStr, ptrMemoApply, purePerfOps, pushBuf)
+import Mu.Pure (ChunkBuf, MuPerfOps, PtrMemo, StrInterner, emptyBuf, finishBuf, internStr, ptrMemoApply, purePerfOps, purePtrMemo, pushBuf)
 import Mu.Pure as Pure
 import Mu.Module.Interface (ClassInfo, InstanceInfo)
 import Mu.Type.Types (TyConstraint, Subst, Ty(..), applySubst, emptySubst, hasFreeMeta, hasOuterFreeMeta, mkAdtApp, showConstraint, showTy, substRigid, substRigidConstraint, tyToCoreFnMemoWithSize, tyToCoreFnWith)
@@ -59,7 +59,7 @@ type DictCache =
   , sizeMemo :: PtrMemo
   , keyMemo :: PtrMemo
   , keyIntern :: StrInterner
-  , byKey :: Map String { ident :: String, cfTy :: CoreFnType }
+  , byKey :: Map String (Map String { ident :: String, cfTy :: CoreFnType })
   , binds :: ChunkBuf Bind
   , nextId :: Int
   , dictPrefix :: String
@@ -80,10 +80,10 @@ emptyDictCacheWithPrefix dictPrefix skipExprTypes perf modName newtypes =
   { modName
   , newtypes
   , perf
-  , tyMemo: perf.newPtrMemo 256
-  , sizeMemo: perf.newPtrMemo 256
-  , keyMemo: perf.newPtrMemo 256
-  , keyIntern: perf.newStrInterner 256
+  , tyMemo: if skipExprTypes then purePtrMemo else perf.newPtrMemo 256
+  , sizeMemo: if skipExprTypes then purePtrMemo else perf.newPtrMemo 256
+  , keyMemo: perf.newPtrMemo 64
+  , keyIntern: perf.newStrInterner 32
   , byKey: Map.empty
   , binds: emptyBuf
   , nextId: 0
@@ -351,61 +351,57 @@ lookupMatchingInstances :: Array String -> Array Ty -> InstanceIndex -> Array In
 lookupMatchingInstances fqn args idx = case lookupMatchingBuckets fqn args idx of
   Tuple a b -> if Array.null b then a else if Array.null a then b else a <> b
 
-lookupMatchingForFd :: Array String -> Array Ty -> Array Int -> InstanceIndex -> Array InstanceInfo
-lookupMatchingForFd fqn args lhsIdxs idx = case Map.lookup (fqnKey fqn) idx of
-  Nothing -> []
-  Just b ->
-    let
-      try0 =
-        if Array.elem 0 lhsIdxs then
-          case Array.index args 0 of
-            Just TAny -> Nothing
-            Just a0 -> case tyHeadKey a0 of
-              Just hk -> Just (lookupInMap hk b.byHead b.wildcard)
-              Nothing -> Just b.wildcard
-            Nothing -> Nothing
-        else Nothing
-    in
-      case try0 of
-        Just res -> res
-        Nothing ->
-          if Array.elem 1 lhsIdxs then
-            case Array.index args 1 of
-              Just TAny -> allBucketInsts b
-              Just a1 -> case tyHeadKey a1 of
-                Just hk1 -> lookupInMap hk1 b.byHead1 b.wildcard1
-                Nothing -> b.wildcard1
-              Nothing -> allBucketInsts b
-          else allBucketInsts b
+lookupMatchingInBucketForFd :: Array Ty -> Array Int -> ClassInstBucket -> Array InstanceInfo
+lookupMatchingInBucketForFd args lhsIdxs b =
+  let
+    try0 =
+      if Array.elem 0 lhsIdxs then
+        case Array.index args 0 of
+          Just TAny -> Nothing
+          Just a0 -> case tyHeadKey a0 of
+            Just hk -> Just (lookupInMap hk b.byHead b.wildcard)
+            Nothing -> Just b.wildcard
+          Nothing -> Nothing
+      else Nothing
+  in
+    case try0 of
+      Just res -> res
+      Nothing ->
+        if Array.elem 1 lhsIdxs then
+          case Array.index args 1 of
+            Just TAny -> allBucketInsts b
+            Just a1 -> case tyHeadKey a1 of
+              Just hk1 -> lookupInMap hk1 b.byHead1 b.wildcard1
+              Nothing -> b.wildcard1
+            Nothing -> allBucketInsts b
+        else allBucketInsts b
   where
   lookupInMap hk m wild = case Map.lookup hk m of
     Nothing -> wild
     Just hs -> if Array.null wild then hs else hs <> wild
 
-lookupInstancesForFd :: Array String -> Array Ty -> Array Int -> InstanceIndex -> Array InstanceInfo
-lookupInstancesForFd fqn args lhsIdxs idx = case Map.lookup (fqnKey fqn) idx of
-  Nothing -> []
-  Just b ->
-    let
-      try0 =
-        if Array.elem 0 lhsIdxs then
-          case Array.index args 0 of
-            Just a0 -> case tyHeadKey a0 of
-              Just hk -> Just (lookupInMap hk b.byHead b.wildcard)
-              Nothing -> Nothing
+lookupInstancesInBucketForFd :: Array Ty -> Array Int -> ClassInstBucket -> Array InstanceInfo
+lookupInstancesInBucketForFd args lhsIdxs b =
+  let
+    try0 =
+      if Array.elem 0 lhsIdxs then
+        case Array.index args 0 of
+          Just a0 -> case tyHeadKey a0 of
+            Just hk -> Just (lookupInMap hk b.byHead b.wildcard)
             Nothing -> Nothing
-        else Nothing
-    in
-      case try0 of
-        Just res -> res
-        Nothing ->
-          if Array.elem 1 lhsIdxs then
-            case Array.index args 1 of
-              Just a1 -> case tyHeadKey a1 of
-                Just hk1 -> lookupInMap hk1 b.byHead1 b.wildcard1
-                Nothing -> allBucketInsts b
+          Nothing -> Nothing
+      else Nothing
+  in
+    case try0 of
+      Just res -> res
+      Nothing ->
+        if Array.elem 1 lhsIdxs then
+          case Array.index args 1 of
+            Just a1 -> case tyHeadKey a1 of
+              Just hk1 -> lookupInMap hk1 b.byHead1 b.wildcard1
               Nothing -> allBucketInsts b
-          else allBucketInsts b
+            Nothing -> allBucketInsts b
+        else allBucketInsts b
   where
   lookupInMap hk m wild = case Map.lookup hk m of
     Nothing -> wild
@@ -804,21 +800,27 @@ exprHasForbidRef modName forbid =
     NonRec _ _ e -> go e
     Rec xs -> Array.any (\x -> go x.expr) xs
 
-hoistGroundDict :: SourceSpan -> Set String -> String -> TyConstraint -> Expr -> DictCache -> Tuple Expr DictCache
-hoistGroundDict span forbidNames key wanted expr cache = case expr of
+hoistGroundDict :: SourceSpan -> Set String -> String -> Maybe String -> TyConstraint -> Expr -> DictCache -> Tuple Expr DictCache
+hoistGroundDict span forbidNames clsKey mbKey wanted expr cache = case expr of
   Var _ _ -> Tuple expr cache
   _ ->
     if exprHasForbidRef cache.modName forbidNames expr then
       Tuple expr cache
     else
       let
+        key = case mbKey of
+          Just k -> k
+          Nothing -> constraintCacheKey cache.perf cache.keyMemo cache.keyIntern wanted
         ident = cache.dictPrefix <> show cache.nextId
         cfTy =
           if cache.skipExprTypes then CFAny
           else CFAdt wanted.classFqn (map (tyToCoreFnMemoWithSize (Just cache.sizeMemo) (Just cache.tyMemo) cache.newtypes emptySubst Map.empty) wanted.args)
         ann = if cache.skipExprTypes then emptyAnn span else typedAnn span cfTy Nothing
         bind = NonRec ann ident expr
-        byKey' = Map.insert key { ident, cfTy } cache.byKey
+        prevClsMap = case Map.lookup clsKey cache.byKey of
+          Just m -> m
+          Nothing -> Map.empty
+        byKey' = Map.insert clsKey (Map.insert key { ident, cfTy } prevClsMap) cache.byKey
         cache' =
           cache { byKey = byKey', binds = pushBuf cache.binds bind, nextId = cache.nextId + 1 }
         varExpr = Var ann (Qualified (Just cache.modName) ident)
@@ -850,17 +852,26 @@ solveRec depth span classMap givens instances forbidNames wanted cache0 =
             canCache = Array.all isGroundTy wanted.args
           in
             if canCache then
-              let key = constraintCacheKey cache0.perf cache0.keyMemo cache0.keyIntern wanted
+              let clsKey = fqnKey wanted.classFqn
               in
-                case Map.lookup key cache0.byKey of
-                  Just hit ->
-                    let hitAnn = if cache0.skipExprTypes then emptyAnn span else typedAnn span hit.cfTy Nothing
-                    in Right (Tuple (Var hitAnn (Qualified (Just cache0.modName) hit.ident)) cache0)
+                case Map.lookup clsKey cache0.byKey of
                   Nothing ->
                     case tryInstanceBuckets (lookupMatchingBuckets wanted.classFqn wanted.args instances) of
                       Left err -> Left err
                       Right (Tuple expr cache1) ->
-                        Right (hoistGroundDict span forbidNames key wanted expr cache1)
+                        Right (hoistGroundDict span forbidNames clsKey Nothing wanted expr cache1)
+                  Just clsCache ->
+                    let key = constraintCacheKey cache0.perf cache0.keyMemo cache0.keyIntern wanted
+                    in
+                      case Map.lookup key clsCache of
+                        Just hit ->
+                          let hitAnn = if cache0.skipExprTypes then emptyAnn span else typedAnn span hit.cfTy Nothing
+                          in Right (Tuple (Var hitAnn (Qualified (Just cache0.modName) hit.ident)) cache0)
+                        Nothing ->
+                          case tryInstanceBuckets (lookupMatchingBuckets wanted.classFqn wanted.args instances) of
+                            Left err -> Left err
+                            Right (Tuple expr cache1) ->
+                              Right (hoistGroundDict span forbidNames clsKey (Just key) wanted expr cache1)
             else
               tryInstanceBuckets (lookupMatchingBuckets wanted.classFqn wanted.args instances)
   where
@@ -2190,21 +2201,40 @@ improveFromInstances
   -> UnifyState
   -> Either String (Tuple Boolean UnifyState)
 improveFromInstances depth span classMap expGivens cls instances w st0 =
-  if not (Map.member (fqnKey w.classFqn) instances) then Right (Tuple false st0)
-  else foldl stepFd (Right (Tuple false st0)) cls.fundeps
+  if Array.null cls.fundeps then Right (Tuple false st0)
+  else case Map.lookup (fqnKey w.classFqn) instances of
+    Nothing -> Right (Tuple false st0)
+    Just classBucket -> foldl (stepFd classBucket) (Right (Tuple false st0)) cls.fundeps
   where
   wArgLen = Array.length w.args
 
-  matchInstForFd st fd rhsSet lhsActuals inst =
-    if inst.classFqn /= w.classFqn || Array.length inst.args /= wArgLen then
+  hasFreeMetaFast st ty = hasFreeMeta st.subst ty
+
+  applySubstFast st ty = applySubst st.subst ty
+
+  lhsHeadsCompatAt lhsIdxs instArgs actuals = go 0
+    where
+    len = Array.length lhsIdxs
+    go i =
+      if i >= len then true
+      else case Array.index lhsIdxs i of
+        Nothing -> false
+        Just idx -> case Array.index instArgs idx, Array.index actuals i of
+          Just p, Just a -> case tyHeadKey p, tyHeadKey a of
+            Just hp, Just ha -> if hp == ha then go (i + 1) else false
+            _, _ -> go (i + 1)
+          _, _ -> false
+
+  matchInstForFd st fd lhsActuals inst =
+    if Array.length inst.args /= wArgLen || inst.classFqn /= w.classFqn then
+      Nothing
+    else if not (lhsHeadsCompatAt fd.lhs inst.args lhsActuals) then
       Nothing
     else
       let
         lhsPats = Array.mapMaybe (\i -> Array.index inst.args i) fd.lhs
       in
         if Array.length lhsPats /= Array.length lhsActuals then
-          Nothing
-        else if not (lhsHeadsCompat lhsPats lhsActuals) then
           Nothing
         else
           case matchConstraintArgs inst.typeVars lhsPats lhsActuals of
@@ -2217,8 +2247,8 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
                     (\m j -> case Tuple (Array.index inst.args j) (Array.index w.args j) of
                       Tuple (Just (TRigid v)) (Just wa)
                         | Array.elem v inst.typeVars && not (Map.member v m) ->
-                            let waZ = applySubst st.subst wa
-                            in if not (hasFreeMeta st.subst waZ) then Map.insert v waZ m else m
+                            let waZ = applySubstFast st wa
+                            in if not (hasFreeMetaFast st waZ) then Map.insert v waZ m else m
                       _ -> m
                     )
                     varMap
@@ -2238,8 +2268,6 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
                     )
                     (Tuple { fullMap: varMapSeeded, freshIds: Set.empty } st)
                     inst.typeVars
-                -- Verify that any non-LHS, non-RHS arguments of the instance can unify with the wanted constraint
-                -- (LHS indices already matched via matchConstraintArgs; RHS indices are unified by applyCandidate).
                 nonRhsCompat =
                   if Array.length fd.lhs + Array.length fd.rhs >= wArgLen then true
                   else
@@ -2247,10 +2275,10 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
                       (\acc (Tuple idx wa) -> case acc of
                         Left e -> Left e
                         Right sCheck ->
-                          if Set.member idx rhsSet || Array.elem idx fd.lhs then Right sCheck
+                          if Array.elem idx fd.rhs || Array.elem idx fd.lhs then Right sCheck
                           else case Array.index inst.args idx of
                             Just ia ->
-                              unify span (applySubst sCheck.subst wa) (substRigid fullMap ia) sCheck
+                              unify span (applySubstFast sCheck wa) (substRigid fullMap ia) sCheck
                             Nothing -> Right sCheck
                       )
                       (Right stWithFresh)
@@ -2340,7 +2368,6 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
           )
           Set.empty
           cand.inst.typeVars
-      beforeArgs = map (applySubst stBefore.subst) w.args
       res =
         foldl
           (\a j -> case a of
@@ -2348,8 +2375,8 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
             Right s -> case Tuple (Array.index w.args j) (Array.index cand.inst.args j) of
               Tuple (Just wa) (Just ia) ->
                 let
-                  waZ = applySubst s.subst wa
-                  target = applySubst s.subst (substRigid cand.fullMap ia)
+                  waZ = applySubstFast s wa
+                  target = applySubstFast s (substRigid cand.fullMap ia)
                   isLoneFresh = case target of
                     TMeta n -> Set.member n loneFreshIds
                     _ -> false
@@ -2357,7 +2384,7 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
                     TMeta n -> Set.member n cand.freshIds && not isLoneFresh
                     _ -> false
                   hasOuterMeta =
-                    hasFreeMeta s.subst waZ
+                    hasFreeMetaFast s waZ
                       || hasOuterFreeMeta s.subst cand.freshIds target
                 in
                   if isLoneFresh || waZ == target then
@@ -2376,12 +2403,17 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
       case res of
         Left err -> Left err
         Right sFinal ->
-          let afterArgs = map (applySubst sFinal.subst) w.args
-          in
-            if afterArgs /= beforeArgs then
-              Right (Tuple true sFinal)
-            else
-              Right (Tuple ch stBefore)
+          if Map.size sFinal.subst == Map.size stBefore.subst then
+            Right (Tuple ch stBefore)
+          else
+            let
+              beforeArgs = map (applySubstFast stBefore) w.args
+              afterArgs = map (applySubstFast sFinal) w.args
+            in
+              if afterArgs /= beforeArgs then
+                Right (Tuple true sFinal)
+              else
+                Right (Tuple ch stBefore)
 
   lhsSubsumes fd instA instB =
     let
@@ -2394,16 +2426,16 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
           Just _ -> true
           Nothing -> false
 
-  isViableUnmatched st fd rhsSet curArgs lhsActuals inst =
-    if inst.classFqn /= w.classFqn || Array.length inst.args /= wArgLen then
+  isViableUnmatched st fd curArgs lhsActuals inst =
+    if Array.length inst.args /= wArgLen || inst.classFqn /= w.classFqn then
+      false
+    else if not (lhsHeadsCompatAt fd.lhs inst.args lhsActuals) then
       false
     else
       let
         lhsPats = Array.mapMaybe (\i -> Array.index inst.args i) fd.lhs
       in
         if Array.length lhsPats /= Array.length lhsActuals then
-          false
-        else if not (lhsHeadsCompat lhsPats lhsActuals) then
           false
         else
           case matchConstraintArgs inst.typeVars lhsPats lhsActuals of
@@ -2422,27 +2454,16 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
                     (\acc (Tuple idx wa) -> case acc of
                       Left e -> Left e
                       Right sCheck ->
-                        if Set.member idx rhsSet then Right sCheck
+                        if Array.elem idx fd.rhs then Right sCheck
                         else case Array.index inst.args idx of
                           Just ia ->
-                            unify span (applySubst sCheck.subst wa) (substRigid freshMap ia) sCheck
+                            unify span (applySubstFast sCheck wa) (substRigid freshMap ia) sCheck
                           Nothing -> Right sCheck
                     )
                     (Right stF)
                     (Array.mapWithIndex Tuple curArgs) of
                     Right _ -> true
                     Left _ -> false
-
-  lhsHeadsCompat pats actuals = go 0
-    where
-    len = Array.length pats
-    go i =
-      if i >= len then true
-      else case Tuple (Array.index pats i) (Array.index actuals i) of
-        Tuple (Just p) (Just a) -> case Tuple (tyHeadKey p) (tyHeadKey a) of
-          Tuple (Just hp) (Just ha) -> if hp == ha then go (i + 1) else false
-          _ -> go (i + 1)
-        _ -> false
 
   headsSubsumable patsA patsB = go 0
     where
@@ -2456,31 +2477,30 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
           _ -> go (i + 1)
         _ -> false
 
-  stepFd acc fd = case acc of
+  stepFd classBucket acc fd = case acc of
     Left err -> Left err
     Right (Tuple ch st) ->
       let
-        curArgs = if ch then map (applySubst st.subst) w.args else w.args
+        curArgs = if ch then map (applySubstFast st) w.args else w.args
         lhsActuals = Array.mapMaybe (\i -> Array.index curArgs i) fd.lhs
         rhsHasMetas =
           Array.any
             (\j -> case Array.index curArgs j of
-              Just a -> hasFreeMeta st.subst a
+              Just a -> hasFreeMetaFast st a
               Nothing -> false
             )
             fd.rhs
-        lhsHasMetas = Array.any (hasFreeMeta st.subst) lhsActuals
+        lhsHasMetas = Array.any (hasFreeMetaFast st) lhsActuals
       in
         if not rhsHasMetas && not lhsHasMetas then Right (Tuple ch st)
         else
           let
-            rhsSet = Set.fromFoldable fd.rhs
-            matchCands = lookupMatchingForFd w.classFqn curArgs fd.lhs instances
+            matchCands = lookupMatchingInBucketForFd curArgs fd.lhs classBucket
             matched0 =
               if Array.length lhsActuals /= Array.length fd.lhs || Array.null matchCands then []
               else
                 foldl
-                  (\cs inst -> case matchInstForFd st fd rhsSet lhsActuals inst of
+                  (\cs inst -> case matchInstForFd st fd lhsActuals inst of
                     Nothing -> cs
                     Just c -> Array.snoc cs c
                   )
@@ -2490,19 +2510,17 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
             if Array.null matched0 then Right (Tuple ch st)
             else
               let
-                -- Keep only the most specific matching candidates (handles `else instance` chains cleanly)
                 matched =
                   if Array.length matched0 <= 1 then matched0
                   else
                     Array.filter
                       (\c -> not (Array.any (\other -> lhsSubsumes fd c.inst other.inst && not (lhsSubsumes fd other.inst c.inst)) matched0))
                       matched0
-                -- Block a catch-all candidate BEFORE recursing into its sub-constraints if a more specific viable instance waits on a meta!
                 unblockedMatched =
                   if not lhsHasMetas then matched
                   else
                     let
-                      allCands = lookupInstancesForFd w.classFqn curArgs fd.lhs instances
+                      allCands = lookupInstancesInBucketForFd curArgs fd.lhs classBucket
                     in
                       Array.filter
                         (\c ->
@@ -2524,7 +2542,7 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
                                             Nothing -> false
                                             Just _ ->
                                               not (lhsSubsumes fd u c.inst)
-                                                && isViableUnmatched st fd rhsSet curArgs lhsActuals u
+                                                && isViableUnmatched st fd curArgs lhsActuals u
                                   )
                                   allCands
                               )
