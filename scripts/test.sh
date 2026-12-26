@@ -470,17 +470,41 @@ import A (Box(..), val)
 answer :: Box
 answer = Box val
 EOF
+mkdir -p "$TMP/api-consumer/proj-test"
+cat << 'EOF' > "$TMP/api-consumer/proj-test/TMain.purs"
+module TMain where
+import A (val)
+testVal :: Int
+testVal = val
+EOF
 cat << 'EOF' > "$TMP/api-consumer/src/Main.purs"
 module Main where
 
 import Prelude
 import Data.Array as Array
 import Data.Either (Either(..))
+import Data.Foldable (foldl)
 import Data.Maybe (Maybe(..))
+import Data.Set (Set)
+import Data.Set as Set
 import Effect (Effect)
-import Mu.Api (compileFilesStreamingWithHost, compileSourcesInMemory, defaultCompileOptions, mkMuHost, moduleToJson)
+import Mu.Api (PruneFilter, compileFilesStreamingWithHost, compileFilesWithHost, compileSourcesInMemory, defaultCompileOptions, mkMuHost, moduleToJson)
 import Mu.FFI.Host as Host
 import Mu.Host.Default.ToJson as FastToJson
+
+selectRoot :: String -> Array { name :: String, path :: String, depsCsv :: String } -> Effect (Set String)
+selectRoot root nodes =
+  if Array.any (\n -> n.name == root) nodes then
+    pure (Set.insert root (Set.singleton "A"))
+  else
+    pure Set.empty
+
+selectAll :: Array { name :: String, path :: String, depsCsv :: String } -> Effect (Set String)
+selectAll nodes =
+  pure (foldl (\s n -> Set.insert n.name s) Set.empty nodes)
+
+mkPrune :: String -> (Array { name :: String, path :: String, depsCsv :: String } -> Effect (Set String)) -> Maybe PruneFilter
+mkPrune scopeKey sel = Just { scopeKey, select: sel }
 
 main :: Effect Unit
 main = do
@@ -525,15 +549,34 @@ main = do
             Left errs -> do
               Host.printErrLine ("stream2 err: " <> Host.joinStrings "; " (map (\e -> e.message) errs))
               Host.exitCode 1
-            Right r2 ->
-              Host.printLine
-                ( "mem=" <> show (Array.length memMods)
-                  <> "|parity=" <> show jsonParity
-                  <> "|c1=" <> show (Array.length r1.compiled)
-                  <> "|k1=" <> show (Array.length r1.cachedKeys)
-                  <> "|c2=" <> show (Array.length r2.compiled)
-                  <> "|k2=" <> show (Array.length r2.cachedKeys)
-                )
+            Right r2 -> do
+              -- Test .mu-cache prune-scope + source-set invalidation across root changes
+              let pOpts = (defaultCompileOptions "prune-out") { emitCoreFnJson = false, quiet = true }
+              pr1 <- compileFilesWithHost customHost (pOpts { pruneFilter = mkPrune "TMain" (selectRoot "TMain") }) [ "proj/A.purs", "proj/B.purs" ]
+              pr2 <- compileFilesWithHost customHost (pOpts { pruneFilter = mkPrune "TMain" (selectRoot "TMain") }) [ "proj/A.purs", "proj/B.purs", "proj-test/TMain.purs" ]
+              pr3 <- compileFilesWithHost customHost (pOpts { pruneFilter = mkPrune "TMain" (selectRoot "TMain") }) [ "proj/A.purs", "proj/B.purs", "proj-test/TMain.purs" ]
+              pr4 <- compileFilesWithHost customHost (pOpts { pruneFilter = mkPrune "TMain" (selectRoot "TMain") }) [ "proj/A.purs", "proj-test/TMain.purs" ]
+              pr5 <- compileFilesWithHost customHost (pOpts { pruneFilter = mkPrune "B" (selectRoot "B") }) [ "proj/A.purs", "proj/B.purs" ]
+              pr6 <- compileFilesWithHost customHost (pOpts { pruneFilter = mkPrune "B" selectAll }) [ "proj/A.purs", "proj/B.purs", "proj-test/TMain.purs" ]
+              case pr1, pr2, pr3, pr4, pr5, pr6 of
+                Right a1, Right a2, Right a3, Right a4, Right a5, Right a6 ->
+                  Host.printLine
+                    ( "mem=" <> show (Array.length memMods)
+                      <> "|parity=" <> show jsonParity
+                      <> "|c1=" <> show (Array.length r1.compiled)
+                      <> "|k1=" <> show (Array.length r1.cachedKeys)
+                      <> "|c2=" <> show (Array.length r2.compiled)
+                      <> "|k2=" <> show (Array.length r2.cachedKeys)
+                      <> "|p1=" <> show (Array.length a1.compiled) <> ":" <> show (Array.length a1.moduleEntries)
+                      <> "|p2=" <> show (Array.length a2.compiled) <> ":" <> show (Array.length a2.cachedKeys) <> ":" <> show (Array.any (\e -> e.name == "TMain") a2.moduleEntries)
+                      <> "|p3=" <> show (Array.length a3.compiled) <> ":" <> show (Array.length a3.cachedKeys)
+                      <> "|p4=" <> show (Array.length a4.compiled) <> ":" <> show (Array.length a4.cachedKeys)
+                      <> "|p5=" <> show (Array.length a5.compiled) <> ":" <> show (Array.length a5.cachedKeys)
+                      <> "|p6=" <> show (Array.any (\e -> e.name == "TMain") a6.moduleEntries)
+                    )
+                _, _, _, _, _, _ -> do
+                  Host.printErrLine "prune-scope check failed"
+                  Host.exitCode 1
 EOF
 API_SRCS=()
 while IFS= read -r f; do
@@ -545,11 +588,11 @@ API_SRCS+=("src/Main.purs")
 (cd "$TMP/api-consumer/output" && GOWORK=off GOPROXY=off GOTOOLCHAIN=local go build -o "$TMP/api-consumer/app" ./main)
 api_out="$(cd "$TMP/api-consumer" && "$TMP/api-consumer/app")"
 json_count="$(find "$TMP/api-consumer/api-out" -name 'corefn.json' 2>/dev/null | wc -l | tr -d ' ')"
-expected_api=$'level:A\nlevel:B\nmem=2|parity=true|c1=2|k1=0|c2=0|k2=2'
+expected_api=$'level:A\nlevel:B\nmem=2|parity=true|c1=2|k1=0|c2=0|k2=2|p1=2:2|p2=1:1:true|p3=0:2|p4=0:2|p5=1:1|p6=true'
 if [[ "$api_out" == "$expected_api" && "$json_count" == "0" ]]; then
-  ok "Mu.Api pure in-memory + pure/fast ToJson bit-for-bit parity + custom mkMuHost streaming + zero corefn.json + warm cache"
+  ok "Mu.Api pure in-memory + pure/fast ToJson bit-for-bit parity + custom mkMuHost streaming + .mu-cache prune-scope invalidation"
 else
-  ko "Mu.Api consumer failed: out='$api_out' json_count=$json_count"
+  ko "Mu.Api consumer failed: out='$api_out' expected='$expected_api' json_count=$json_count"
 fi
 
 echo "=== 6. M8.2 Exhaustivity, RedundantPattern & Multi-clause Pattern Guards ==="
@@ -2039,6 +2082,62 @@ PY
   fi
 else
   ko "IEEE-754 -0.0 fixture failed to compile"
+fi
+
+echo "=== 25. .mu-cache source-root switching & sources-scope invalidation (CLI) ==="
+mkdir -p "$TMP/cache-roots/src" "$TMP/cache-roots/test/Test"
+cat > "$TMP/cache-roots/src/Lib.purs" <<'EOF'
+module Lib where
+base :: Int
+base = 7
+EOF
+cat > "$TMP/cache-roots/src/Main.purs" <<'EOF'
+module Main where
+import Lib (base)
+res :: Int
+res = base
+EOF
+cat > "$TMP/cache-roots/test/Test/Main.purs" <<'EOF'
+module Test.Main where
+import Lib (base)
+testRes :: Int
+testRes = base
+EOF
+(
+  cd "$TMP/cache-roots"
+  # 1. Compile src/**/*.purs only
+  "$MU_BIN" compile 'src/**/*.purs' -o output >/dev/null 2>&1
+  test -f output/Lib/corefn.json
+  test -f output/Main/corefn.json
+  test -f output/.mu-cache/sources-scope.txt
+  scope1="$(cat output/.mu-cache/sources-scope.txt)"
+  lib_mtime1="$(stat -f '%m.%N' output/Lib/corefn.json 2>/dev/null || stat -c '%Y.%N' output/Lib/corefn.json)"
+  sleep 0.05
+
+  # 2. Expand roots to include test/**/*.purs -> must discover Test.Main while keeping Lib cached
+  "$MU_BIN" compile 'src/**/*.purs' 'test/**/*.purs' -o output >/dev/null 2>&1
+  test -f output/Test.Main/corefn.json
+  scope2="$(cat output/.mu-cache/sources-scope.txt)"
+  lib_mtime2="$(stat -f '%m.%N' output/Lib/corefn.json 2>/dev/null || stat -c '%Y.%N' output/Lib/corefn.json)"
+  test "$scope1" != "$scope2"
+  test "$lib_mtime1" = "$lib_mtime2"
+
+  # 3. Shrink roots back to src/**/*.purs -> manifest removes Test.Main and restores scope1 without recompiling Lib
+  "$MU_BIN" compile 'src/**/*.purs' -o output >/dev/null 2>&1
+  scope3="$(cat output/.mu-cache/sources-scope.txt)"
+  lib_mtime3="$(stat -f '%m.%N' output/Lib/corefn.json 2>/dev/null || stat -c '%Y.%N' output/Lib/corefn.json)"
+  test "$scope3" = "$scope1"
+  test "$lib_mtime1" = "$lib_mtime3"
+  ! grep -q "Test.Main" output/.mu-cache/manifest.txt
+
+  # 4. Re-add test/**/*.purs -> Test.Main re-discovered cleanly
+  "$MU_BIN" compile 'src/**/*.purs' 'test/**/*.purs' -o output >/dev/null 2>&1
+  grep -q "Test.Main" output/.mu-cache/manifest.txt
+)
+if [[ $? -eq 0 ]]; then
+  ok ".mu-cache CLI source-root switching invalidates sources-scope.txt and preserves incremental reuse"
+else
+  ko ".mu-cache CLI source-root switching failed"
 fi
 
 echo "=== Summary: $pass passed, $fail failed ==="

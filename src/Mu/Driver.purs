@@ -285,18 +285,23 @@ compileIncrementalWith
   -> (Array CompiledModuleMem -> Effect Unit)
   -> Array String
   -> Effect (Either (Array Diagnostic) IncrementalResult)
-compileIncrementalWith host opts onLevel paths = do
+compileIncrementalWith host opts onLevel rawPaths = do
   let
     perf = host.perf
+    paths = dedupStrings rawPaths
     outputDir = opts.outputDir
     cacheDir = opts.cacheDir
     manifestPath = cacheDir <> "/manifest.txt"
     scopePath = cacheDir <> "/prune-scope.txt"
+    sourcesScopePath = cacheDir <> "/sources-scope.txt"
     packPath = cacheDir <> "/externs.pack"
     ifaceKey k = k <> ".iface"
     instsKey k = k <> ".insts"
     corefnPath k = outputDir <> "/" <> k <> "/corefn.json"
     isPrimMod k = k == "Prim" || (SCU.length k >= 5 && SCU.take 5 k == "Prim.")
+    inputPathSet = Set.fromFoldable paths
+    inputPathsHash =
+      host.sha256Hex (perf.joinStrings "\n" (Array.fromFoldable inputPathSet))
 
   -- 1. Load previous manifest + pack index if present (missing/corrupt or forceAll/skipCacheWrite => clean Cold build)
   mRes <-
@@ -320,38 +325,68 @@ compileIncrementalWith host opts onLevel paths = do
   scopeRes <-
     if isColdManifest then pure { ok: false, value: "", error: "" }
     else host.readTextFile scopePath
+  sourcesScopeRes <-
+    if isColdManifest then pure { ok: false, value: "", error: "" }
+    else host.readTextFile sourcesScopePath
   let
     existingPackKeys :: Set String
     existingPackKeys = Set.fromFoldable packKeysArr
     desiredScopeKey = case opts.pruneFilter of
       Just pf -> pf.scopeKey
       Nothing -> ""
+    manifestPaths = map (\e -> e.sourcePath) manifestEntries
+    allManifestPresent = Array.all (\p -> Set.member p inputPathSet) manifestPaths
+    sourcesScopeMatches =
+      sourcesScopeRes.ok && sourcesScopeRes.value == inputPathsHash
+    inputPathsMatchManifest =
+      Array.length paths == Map.size manifestByPath && allManifestPresent
     samePruneScope =
       case opts.pruneFilter of
-        Just pf -> not isColdManifest && scopeRes.ok && scopeRes.value == pf.scopeKey
+        Just pf ->
+          not isColdManifest
+            && scopeRes.ok
+            && scopeRes.value == pf.scopeKey
+            && allManifestPresent
+            && (sourcesScopeMatches || inputPathsMatchManifest)
         Nothing -> false
-    writeScopeIfNeeded :: Effect Unit
-    writeScopeIfNeeded =
-      let
-        prevScope = if scopeRes.ok then scopeRes.value else ""
-      in
-        if opts.skipCacheWrite || desiredScopeKey == prevScope then
-          pure unit
-        else do
-          _ <- host.writeTextFile scopePath desiredScopeKey
-          pure unit
+    writeScopeIfNeeded :: Boolean -> Boolean -> Effect Unit
+    writeScopeIfNeeded pruneApplied preserveSourcesScope =
+      if opts.skipCacheWrite then
+        pure unit
+      else
+        let
+          effectiveScopeKey = if pruneApplied then desiredScopeKey else ""
+          prevScope = if scopeRes.ok then scopeRes.value else ""
+          prevSources = if sourcesScopeRes.ok then sourcesScopeRes.value else ""
+          w1 =
+            if effectiveScopeKey == prevScope then []
+            else [ { path: scopePath, content: effectiveScopeKey } ]
+          w2 =
+            if (preserveSourcesScope && sourcesScopeRes.ok) || inputPathsHash == prevSources then []
+            else [ { path: sourcesScopePath, content: inputPathsHash } ]
+          writes = w1 <> w2
+        in
+          if Array.null writes then
+            pure unit
+          else do
+            _ <- host.writeFilesPar writes
+            pure unit
 
-    runWithNodes :: Boolean -> Array ModuleNode -> Array ModuleNode -> Effect (Either (Array Diagnostic) IncrementalResult)
-    runWithNodes applyPrune cleanNodesArr readNodes = do
+    runWithNodes
+      :: { applyPrune :: Boolean, alreadyPruned :: Boolean, preserveSourcesScope :: Boolean }
+      -> Array ModuleNode
+      -> Array ModuleNode
+      -> Effect (Either (Array Diagnostic) IncrementalResult)
+    runWithNodes cfg cleanNodesArr readNodes = do
       let allNodes0 = cleanNodesArr <> readNodes
-      allNodes <-
-        if not applyPrune then pure allNodes0
+      Tuple allNodes pruneApplied <-
+        if not cfg.applyPrune then pure (Tuple allNodes0 cfg.alreadyPruned)
         else case opts.pruneFilter of
-          Nothing -> pure allNodes0
+          Nothing -> pure (Tuple allNodes0 false)
           Just pf -> do
             keepSet <- pf.select (map (\n -> { name: n.modKey, path: n.path, depsCsv: n.depsCsv }) allNodes0)
-            if Set.isEmpty keepSet then pure allNodes0
-            else pure (Array.filter (\n -> Set.member n.modKey keepSet) allNodes0)
+            if Set.isEmpty keepSet then pure (Tuple allNodes0 false)
+            else pure (Tuple (Array.filter (\n -> Set.member n.modKey keepSet) allNodes0) true)
       let dagPlan = perf.buildDagPlan (map (\n -> n.modKey) allNodes) (map (\n -> n.depsCsv) allNodes)
       case Array.head dagPlan.order of
         Just (-1) ->
@@ -365,7 +400,7 @@ compileIncrementalWith host opts onLevel paths = do
             case resCold of
               Left err -> pure (Left err)
               Right r -> do
-                writeScopeIfNeeded
+                writeScopeIfNeeded pruneApplied cfg.preserveSourcesScope
                 pure (Right r)
           else do
             let
@@ -430,7 +465,7 @@ compileIncrementalWith host opts onLevel paths = do
                     if not wrManifest.ok then
                       pure (Left [ diagnosticFromErrorString Nothing Nothing wrManifest.error ])
                     else do
-                      writeScopeIfNeeded
+                      writeScopeIfNeeded pruneApplied cfg.preserveSourcesScope
                       pure
                         (Right
                           { compiled: finishBuf finalSt.compiledMem
@@ -473,7 +508,7 @@ compileIncrementalWith host opts onLevel paths = do
                 Nothing -> true
                 Just _ -> false
             in
-              runWithNodes needPrune [] readNodes
+              runWithNodes { applyPrune: needPrune, alreadyPruned: false, preserveSourcesScope: false } [] readNodes
       else do
       -- 2. Stat all source files in parallel
       srcStats <- host.statFilesPar paths
@@ -531,7 +566,11 @@ compileIncrementalWith host opts onLevel paths = do
             toReadStatsArr = finishBuf partitioned.toReadStats
 
           -- Fast no-op exit: every source file matches manifest mtime+size, all outputs & cache entries exist, and no files were removed.
-          if Array.null toReadStatsArr && partitioned.cleanNodes.len == Map.size manifestByPath && desiredScopeKey == (if scopeRes.ok then scopeRes.value else "") then do
+          if Array.null toReadStatsArr
+            && partitioned.cleanNodes.len == Map.size manifestByPath
+            && desiredScopeKey == (if scopeRes.ok then scopeRes.value else "")
+            && (desiredScopeKey == "" || sourcesScopeMatches || inputPathsMatchManifest) then do
+            writeScopeIfNeeded (desiredScopeKey /= "") false
             let
               cleanNodes = finishBuf partitioned.cleanNodes
               cleanKeys = map (\n -> n.modKey) cleanNodes
@@ -559,8 +598,9 @@ compileIncrementalWith host opts onLevel paths = do
                   cleanNodesArr0 = finishBuf partitioned.cleanNodes
                   statByPath =
                     foldl (\m st -> Map.insert st.path st m) Map.empty toReadStatsArr
-                Tuple cleanNodesToUse readContentsToParse <- case opts.pruneFilter of
-                  Nothing -> pure (Tuple cleanNodesArr0 readContents)
+                pruneInfo <- case opts.pruneFilter of
+                  Nothing ->
+                    pure { keptClean: cleanNodesArr0, keptRead: readContents, didPrune: true, pruneApplied: false }
                   Just pf -> do
                     let
                       scanEntry it =
@@ -571,13 +611,14 @@ compileIncrementalWith host opts onLevel paths = do
                             Right p -> Right { name: p.key, path: it.path, depsCsv: p.depsCsv }
                       scannedRes = host.parMap scanEntry readContents
                     case collectEither scannedRes of
-                      Left _ -> pure (Tuple cleanNodesArr0 readContents)
+                      Left _ ->
+                        pure { keptClean: cleanNodesArr0, keptRead: readContents, didPrune: false, pruneApplied: false }
                       Right headerItems -> do
                         let
                           cleanItems = map (\n -> { name: n.modKey, path: n.path, depsCsv: n.depsCsv }) cleanNodesArr0
                         keepSet <- pf.select (cleanItems <> headerItems)
                         if Set.isEmpty keepSet then
-                          pure (Tuple cleanNodesArr0 readContents)
+                          pure { keptClean: cleanNodesArr0, keptRead: readContents, didPrune: true, pruneApplied: false }
                         else
                           let
                             keptPaths =
@@ -588,7 +629,7 @@ compileIncrementalWith host opts onLevel paths = do
                             keptClean = Array.filter (\n -> Set.member n.modKey keepSet) cleanNodesArr0
                             keptRead = Array.filter (\it -> Set.member it.path keptPaths) readContents
                           in
-                            pure (Tuple keptClean keptRead)
+                            pure { keptClean, keptRead, didPrune: true, pruneApplied: true }
 
                 let
                   hashed =
@@ -633,28 +674,25 @@ compileIncrementalWith host opts onLevel paths = do
                                     , rawSource: Nothing
                                     }
                       )
-                      readContentsToParse
+                      pruneInfo.keptRead
 
                 case collectEither hashed of
                   Left err -> pure (Left err)
                   Right readNodes ->
-                    let
-                      needPrune = case opts.pruneFilter of
-                        Nothing -> true
-                        Just _ -> false
-                    in
-                      runWithNodes needPrune cleanNodesToUse readNodes
+                    runWithNodes
+                      { applyPrune: not pruneInfo.didPrune
+                      , alreadyPruned: pruneInfo.pruneApplied
+                      , preserveSourcesScope: false
+                      }
+                      pruneInfo.keptClean
+                      readNodes
 
-  -- Fast scoped path when `--main` prune scope matches the previous manifest:
+  -- Fast scoped path when `--main` prune scope and source set match the previous manifest:
   -- only stat the previously reachable modules (~1,292 instead of 2,710). If all
   -- are clean, return immediately; if any changed without adding imports outside
   -- the manifest, recompile strictly within the scoped graph.
   if samePruneScope then do
-    let
-      inputPathSet = Set.fromFoldable paths
-      manifestPaths = map (\e -> e.sourcePath) manifestEntries
-      allPresent = Array.all (\p -> Set.member p inputPathSet) manifestPaths
-    if not allPresent then runFullScan
+    if not allManifestPresent then runFullScan
     else do
       scopedStats <- host.statFilesPar manifestPaths
       case findMissingStat scopedStats of
@@ -783,7 +821,7 @@ compileIncrementalWith host opts onLevel paths = do
                           )
                           readNodes
                     if staysInScope then
-                      runWithNodes false (finishBuf partitioned.cleanNodes) readNodes
+                      runWithNodes { applyPrune: false, alreadyPruned: true, preserveSourcesScope: true } (finishBuf partitioned.cleanNodes) readNodes
                     else
                       runFullScan
   else
@@ -2007,6 +2045,18 @@ compileSourceFromCacheWithCheckOpts host checkOpts cacheDir modKey sourceText = 
         Right r -> case Array.head r.modules of
           Just m -> Right m
           Nothing -> Left [ diagnosticFromErrorString (Just modKey) Nothing ("mu: failed to materialize module " <> modKey) ]
+
+dedupStrings :: Array String -> Array String
+dedupStrings xs =
+  finishBuf
+    (foldl
+      (\acc s ->
+        if Set.member s acc.seen then acc
+        else { seen: Set.insert s acc.seen, out: pushBuf acc.out s }
+      )
+      { seen: Set.empty, out: emptyBuf }
+      xs
+    ).out
 
 collectReadErrors :: Array ReadFileItem -> Either String (Array ReadFileItem)
 collectReadErrors items =
