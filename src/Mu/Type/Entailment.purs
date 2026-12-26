@@ -844,7 +844,10 @@ solveRec depth span classMap givens instances forbidNames wanted cache0 =
       Just g -> Right (Tuple g.expr cache0)
       Nothing ->
         if isPrimMagicConstraint wanted.classFqn then
-          Right (Tuple (Var (typedAnn span CFUnit Nothing) (Qualified (Just [ "Prim" ]) "undefined")) cache0)
+          if validatePrimMagic givens wanted then
+            Right (Tuple (Var (typedAnn span CFUnit Nothing) (Qualified (Just [ "Prim" ]) "undefined")) cache0)
+          else
+            Left (SolveNoInstance wanted)
         else
           let
             canCache = Array.all isGroundTy wanted.args
@@ -1774,15 +1777,19 @@ improvePrimConstraint span expGivens w st = case w.classFqn of
           Right (Tuple true st')
     _ -> Right (Tuple false st)
   [ "Prim", "Row", "Nub" ] -> case w.args of
-    [ orig, nubbed ] ->
-      case Tuple orig nubbed of
-        Tuple (TMeta _) _ -> Right (Tuple false st)
-        Tuple o (TMeta _) -> do
-          let deduped = case o of
-                TRow fs tl -> TRow (dedupFields fs) tl
-                other -> other
-          st' <- unify span nubbed deduped st
-          Right (Tuple true st')
+    [ origRaw, nubbed ] ->
+      case flattenRow origRaw of
+        TRow fs Nothing ->
+          let deduped = TRow (dedupFields fs) Nothing
+          in
+            if nubbed == deduped then Right (Tuple false st)
+            else do
+              st' <- unify span nubbed deduped st
+              let
+                changed =
+                  applySubst st'.subst origRaw /= origRaw
+                    || applySubst st'.subst nubbed /= nubbed
+              Right (Tuple changed st')
         _ -> Right (Tuple false st)
     _ -> Right (Tuple false st)
   [ "Prim", "Row", "Cons" ] -> case w.args of
@@ -1829,16 +1836,18 @@ improvePrimConstraint span expGivens w st = case w.classFqn of
           Right (Tuple true st')
         Tuple (TRow fs1 Nothing) (Tuple (TRow fs2 mTl) (TRow _ _)) ->
           unifyUnion (TRow (fs1 <> fs2) mTl)
-        Tuple (TRow fs1 Nothing) (Tuple (TRigid _) (TMeta _)) | not (Array.null fs1) -> do
-          st' <- unify span uArg (TRow fs1 (Just rArg)) st
+        Tuple (TRow fs1 Nothing) (Tuple (TRigid _) (TMeta _)) -> do
+          let expected = if Array.null fs1 then rArg else TRow fs1 (Just rArg)
+          st' <- unify span uArg expected st
           Right (Tuple true st')
-        Tuple (TRow fs1 Nothing) (Tuple (TRigid _) (TRow _ _)) | not (Array.null fs1) ->
-          unifyUnion (TRow fs1 (Just rArg))
-        Tuple (TRigid _) (Tuple (TRow fs2 Nothing) (TMeta _)) | not (Array.null fs2) -> do
-          st' <- unify span uArg (TRow fs2 (Just lArg)) st
+        Tuple (TRow fs1 Nothing) (Tuple (TRigid _) (TRow _ _)) ->
+          unifyUnion (if Array.null fs1 then rArg else TRow fs1 (Just rArg))
+        Tuple (TRigid _) (Tuple (TRow fs2 Nothing) (TMeta _)) -> do
+          let expected = if Array.null fs2 then lArg else TRow fs2 (Just lArg)
+          st' <- unify span uArg expected st
           Right (Tuple true st')
-        Tuple (TRigid _) (Tuple (TRow fs2 Nothing) (TRow _ _)) | not (Array.null fs2) ->
-          unifyUnion (TRow fs2 (Just lArg))
+        Tuple (TRigid _) (Tuple (TRow fs2 Nothing) (TRow _ _)) ->
+          unifyUnion (if Array.null fs2 then lArg else TRow fs2 (Just lArg))
         Tuple (TRow fs1 Nothing) (Tuple _ (TRow fsU mTl)) -> do
           Tuple removed st1 <- subtractAndUnifyFields span fs1 fsU st
           st' <- unify span rArg (TRow removed mTl) st1
@@ -2092,6 +2101,18 @@ sortFieldsByName xs =
       Tuple (Just a@(Tuple ka _)) (Just b@(Tuple kb _)) ->
         if ka <= kb then merge l r (i + 1) j (pushBuf out a)
         else merge l r i (j + 1) (pushBuf out b)
+
+flattenRow :: Ty -> Ty
+flattenRow = case _ of
+  TRow fs (Just tl) -> case flattenRow tl of
+    TRow more deep ->
+      let combined = fs <> more
+      in case deep of
+        Just d | Array.null combined -> d
+        _ -> TRow combined deep
+    tl' ->
+      if Array.null fs then tl' else TRow fs (Just tl')
+  other -> other
 
 dedupFields :: Array (Tuple String Ty) -> Array (Tuple String Ty)
 dedupFields xs =
@@ -2583,6 +2604,19 @@ varKindsMatch varKinds varMap =
 
 validatePrimMagic :: Array GivenDict -> TyConstraint -> Boolean
 validatePrimMagic givens wanted = case wanted.classFqn of
+  [ "Prim", "Row", "Nub" ] -> case wanted.args of
+    [ origRaw, nubbedRaw ] ->
+      let
+        orig = flattenRow origRaw
+        nubbed = flattenRow nubbedRaw
+      in case orig of
+        TRow fs Nothing ->
+          tyEqRow (TRow (dedupFields fs) Nothing) nubbed
+        TAny -> true
+        _ -> case nubbed of
+          TAny -> true
+          _ -> false
+    _ -> true
   [ "Prim", "Symbol", "Append" ] -> case wanted.args of
     [ TAdt [ "Prim", "Symbol", s1 ] [], TAdt [ "Prim", "Symbol", s2 ] [], TAdt [ "Prim", "Symbol", both ] [] ] ->
       s1 <> s2 == both

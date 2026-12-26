@@ -1559,5 +1559,208 @@ foreign import mutate :: forall a b. (forall r. STArr r a -> ST r b) -> Obj a ->
 badNested :: Obj Int -> Obj Int
 badNested = mutate (\_ -> pureST (run new_))'
 
+echo "=== 22. Prim.Row.Nub & Record.merge overlapping labels (multi-type + polymorphic) ==="
+mkdir -p "$TMP/row-nub/src"
+cat > "$TMP/row-nub/src/RowOps.purs" <<'EOF'
+module RowOps where
+
+import Prim.Row (class Nub, class Union)
+
+foreign import unsafeMerge :: forall r1 r2 r3. Record r1 -> Record r2 -> Record r3
+
+merge :: forall r1 r2 r3 r4. Union r1 r2 r3 => Nub r3 r4 => Record r1 -> Record r2 -> Record r4
+merge = unsafeMerge
+
+disjointUnion :: forall r1 r2 r3. Union r1 r2 r3 => Nub r3 r3 => Record r1 -> Record r2 -> Record r3
+disjointUnion = unsafeMerge
+
+class MyShow a where
+  myShow :: a -> String
+
+foreign import showInt :: Int -> String
+foreign import showNum :: Number -> String
+foreign import concatStr :: String -> String -> String
+
+infixr 5 concatStr as <>
+
+instance myShowInt :: MyShow Int where
+  myShow = showInt
+
+instance myShowNum :: MyShow Number where
+  myShow = showNum
+
+instance myShowStr :: MyShow String where
+  myShow s = s
+
+instance myShowBool :: MyShow Boolean where
+  myShow b = if b then "true" else "false"
+EOF
+
+cat > "$TMP/row-nub/src/Main.purs" <<'EOF'
+module Main where
+
+import Prim.Row (class Nub, class Union)
+import RowOps (class MyShow, disjointUnion, merge, myShow, (<>))
+
+data Tag = TagInt Int | TagStr String
+
+instance myShowTag :: MyShow Tag where
+  myShow = case _ of
+    TagInt n -> "TagInt(" <> myShow n <> ")"
+    TagStr s -> "TagStr(" <> s <> ")"
+
+newtype Wrap a = Wrap a
+
+instance myShowWrap :: MyShow a => MyShow (Wrap a) where
+  myShow (Wrap x) = "Wrap(" <> myShow x <> ")"
+
+-- RC-S3 exact shape: overlapping label projected before Nub runs
+rcS3 :: String
+rcS3 =
+  let
+    rSmall = { x: 2, y: (-7) }
+    merged = merge { x: 999, extra: "hi" } rSmall
+  in myShow merged.x <> "," <> myShow merged.y <> "," <> merged.extra
+
+-- Left-biased heterogeneous overlap across Int, Number, String, Boolean, nested Record, ADT, newtype
+multiTypeOverlap :: String
+multiTypeOverlap =
+  let
+    m = merge
+      { i: 999, n: -0.0, s: "left", b: true, r: { k: 1 }, a: TagInt 7, w: Wrap "ok" }
+      { i: "drop", n: 99, s: false, b: 0, r: 123, a: TagStr "drop", w: 0, extra: 42 }
+  in myShow m.i <> "|" <> myShow m.n <> "|" <> m.s <> "|" <> myShow m.b <> "|" <> myShow m.r.k <> "|" <> myShow m.a <> "|" <> myShow m.w <> "|" <> myShow m.extra
+
+-- 3-way overlapping chained merges
+tripleOverlap :: String
+tripleOverlap =
+  let
+    m = merge { x: "one" } (merge { x: 2, y: 10 } { x: false, y: "no", z: 3.25 })
+  in m.x <> "," <> myShow m.y <> "," <> myShow m.z
+
+-- Polymorphic open row with explicit Nub given
+withDefault :: forall r1 r3. Nub (x :: Int | r1) r3 => Record r1 -> Record r3
+withDefault r = merge { x: 10 } r
+
+withDefaultUse :: String
+withDefaultUse =
+  let m = withDefault { x: "old", y: 2 }
+  in myShow m.x <> "," <> myShow m.y
+
+-- Polymorphic open row with Nub given + direct projection
+withX :: forall r1 r3. Nub (x :: Int | r1) (x :: Int | r3) => Record r1 -> Int
+withX r = (merge { x: 10 } r).x
+
+withXUse :: Int
+withXUse = withX { x: "ignored", y: 2 }
+
+-- Polymorphic Union + Nub forwarding
+mergeBoth :: forall r1 r2 r3 r4. Union r1 r2 r3 => Nub r3 r4 => Record r1 -> Record r2 -> Record r4
+mergeBoth a b = merge a b
+
+mergeBothUse :: String
+mergeBothUse =
+  let m = mergeBoth { x: "poly", a: 1 } { x: 99, b: false }
+  in m.x <> "," <> myShow m.a <> "," <> myShow m.b
+
+-- Empty left row with polymorphic right row (requires Nub r r given)
+idLeft :: forall r. Nub r r => Record r -> Record r
+idLeft r = merge {} r
+
+idLeftUse :: Int
+idLeftUse = (idLeft { a: 5 }).a
+
+-- Valid disjointUnion
+disjointOk :: String
+disjointOk =
+  let m = disjointUnion { x: 1 } { y: "ok" }
+  in myShow m.x <> m.y
+EOF
+
+if "$MU_BIN" compile "$TMP/row-nub/src/RowOps.purs" "$TMP/row-nub/src/Main.purs" -o "$TMP/row-nub/out" >/dev/null 2>&1; then
+  if python3 - "$TMP/row-nub/out/Main/corefn.json" <<'PY'
+import json, sys
+doc = json.loads(open(sys.argv[1]).read())
+tt = doc["typeTable"]
+def resolve(tid):
+    return tt[tid] if isinstance(tid, int) else None
+def find_let_type(expr, ident):
+    if isinstance(expr, dict):
+        if expr.get("type") == "Let":
+            for b in expr.get("binds", []):
+                if b.get("identifier") == ident:
+                    return b["annotation"]["type"]
+        for v in expr.values():
+            r = find_let_type(v, ident)
+            if r is not None:
+                return r
+    elif isinstance(expr, list):
+        for v in expr:
+            r = find_let_type(v, ident)
+            if r is not None:
+                return r
+    return None
+decls = {d["identifier"]: d["expression"] for d in doc["decls"] if d.get("bindType") == "NonRec"}
+def row_fields(tid):
+    rec = resolve(tid)
+    assert rec and rec["type"] == "Record", f"expected Record, got {rec}"
+    row = resolve(rec["row"])
+    assert row and row["type"] == "Row" and row["tail"] is None, f"expected closed Row, got {row}"
+    return {f["label"]: resolve(f["type"])["type"] for f in row["fields"]}
+
+assert row_fields(find_let_type(decls["rcS3"], "merged")) == {"x": "Int", "y": "Int", "extra": "String"}
+assert row_fields(find_let_type(decls["multiTypeOverlap"], "m")) == {
+    "i": "Int", "n": "Number", "s": "String", "b": "Boolean",
+    "r": "Record", "a": "Adt", "w": "String", "extra": "Int",
+}
+assert row_fields(find_let_type(decls["tripleOverlap"], "m")) == {"x": "String", "y": "Int", "z": "Number"}
+assert row_fields(find_let_type(decls["withDefaultUse"], "m")) == {"x": "Int", "y": "Int"}
+assert row_fields(find_let_type(decls["mergeBothUse"], "m")) == {"x": "String", "a": "Int", "b": "Boolean"}
+PY
+  then
+    ok "Prim.Row.Nub / Record.merge overlapping labels (RC-S3, multi-type, triple, polymorphic) typecheck & emit exact closed Row types"
+  else
+    ko "Prim.Row.Nub / Record.merge emitted unexpected tcorefn row types"
+  fi
+else
+  ko "Prim.Row.Nub / Record.merge positive regression suite failed to compile"
+fi
+
+check_nub_reject() {
+  local label="$1"
+  local body="$2"
+  printf '%s\n' "$body" > "$TMP/row-nub/src/Bad.purs"
+  if "$MU_BIN" compile "$TMP/row-nub/src/RowOps.purs" "$TMP/row-nub/src/Bad.purs" --no-corefn-json -o "$TMP/row-nub/out-bad" >/dev/null 2>&1; then
+    ko "row-nub negative ($label): unexpectedly succeeded"
+  else
+    ok "row-nub negative ($label) rejected"
+  fi
+}
+
+check_nub_reject "wrong-merged-field-type" 'module Bad where
+import RowOps (merge)
+bad :: { x :: String, y :: Int }
+bad = merge { x: 1 } { y: 2 }'
+
+check_nub_reject "right-biased-overlap-type" 'module Bad where
+import RowOps (merge)
+bad :: { x :: Int, y :: Int }
+bad = merge { x: "left" } { x: 2, y: 3 }'
+
+check_nub_reject "disjointUnion-overlap" 'module Bad where
+import RowOps (disjointUnion)
+bad :: { x :: Int, x :: Int }
+bad = disjointUnion { x: 1 } { x: 2 }'
+
+check_nub_reject "ungiven-open-row-nub" 'module Bad where
+import RowOps (merge)
+bad :: forall r. Record r -> { x :: Int | r }
+bad r = merge { x: 1 } r'
+
+check_nub_reject "empty-left-missing-nub-given" 'module Bad where
+import RowOps (merge)
+bad :: forall r. Record r -> Record r
+bad r = merge {} r'
+
 echo "=== Summary: $pass passed, $fail failed ==="
 [[ "$fail" -eq 0 ]]
