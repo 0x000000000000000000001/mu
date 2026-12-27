@@ -839,6 +839,7 @@ checkModuleCore (ParMapFn parMapSub) checkOpts perf depIfaces globalEnv modulePa
           surf.span
           surf.name
           localTypesPre
+          localTypeCtorsExact
           localSyns0
           synDeclsRaw
           localClassInfos
@@ -1435,6 +1436,7 @@ checkTransitiveExports
   :: SourceSpan
   -> ModuleName
   -> Map String (Array String)
+  -> Map String (Array String)
   -> Map String TypeSynInfo
   -> Array { name :: String, vars :: Array String, body :: TypeExpr }
   -> Array ClassInfo
@@ -1442,7 +1444,7 @@ checkTransitiveExports
   -> Map String CtorInfo
   -> ModuleInterface
   -> Either String Unit
-checkTransitiveExports modSpan modName localTypesPre localSyns0 synDeclsRaw localClassInfos localValueBindings localCtorMap iface =
+checkTransitiveExports modSpan modName localTypesPre localTypeCtorsExact localSyns0 synDeclsRaw localClassInfos localValueBindings localCtorMap iface =
   let
     localTypeFqnToName :: Map String String
     localTypeFqnToName =
@@ -1692,9 +1694,32 @@ checkTransitiveExports modSpan modName localTypesPre localSyns0 synDeclsRaw loca
         )
         (Right unit)
         localClassInfos
+    checkDataConstructors :: Either String Unit
+    checkDataConstructors =
+      foldl
+        (\acc (Tuple typeName allCtors) -> case acc of
+          Left err -> Left err
+          Right _ ->
+            let
+              isExportedLocalCtor c =
+                case Map.lookup c iface.ctors of
+                  Just ci -> ci.typeName == Qualified (Just modName) typeName
+                  Nothing -> false
+              exportedCtors = Array.filter isExportedLocalCtor allCtors
+              missingCtors = Array.filter (\c -> not (isExportedLocalCtor c)) allCtors
+            in
+              if Array.null exportedCtors || Array.null missingCtors then Right unit
+              else
+                Left
+                  (typeErr modSpan
+                    ("The data type " <> typeName <> " cannot be exported without its sibling data constructors: " <> intercalate ", " missingCtors))
+        )
+        (Right unit)
+        (Map.toUnfoldable localTypeCtorsExact :: Array (Tuple String (Array String)))
   in do
     _ <- checkValues
     _ <- checkCtors
+    _ <- checkDataConstructors
     _ <- checkSyns
     checkClasses
 
@@ -4488,8 +4513,22 @@ inferExpr ctx expr st0 = case expr of
     let tctx = ctxToTypeLower ctx
     expectedTy0 <- lowerTypeExpr tctx Set.empty Set.empty tyExpr
     let Tuple expectedTy st0b = instantiateWildcards expectedTy0 st0
-    Tuple innerCore st1 <- checkExpr ctx span inner expectedTy st0b
-    Right (Tuple3 innerCore expectedTy st1)
+    case expectedTy of
+      TForall _ _ -> do
+        let
+          peelForalls acc = case _ of
+            TForall vs innerTy -> peelForalls (acc <> vs) innerTy
+            t -> Tuple acc t
+          Tuple vs innerTy = peelForalls [] expectedTy
+          metaCutoff = st0b.nextMeta
+          Tuple3 sub skInner st1 = skolemizeWithMap vs innerTy st0b
+          ctx' = ctx { scopedTyVars = Map.union sub ctx.scopedTyVars }
+        Tuple innerCore st2 <- checkExpr ctx' span inner skInner st1
+        _ <- checkSkolemEscapeWith span (skMapToOrig sub) metaCutoff Set.empty st0b.subst st2.subst
+        Right (Tuple3 innerCore expectedTy st2)
+      _ -> do
+        Tuple innerCore st1 <- checkExpr ctx span inner expectedTy st0b
+        Right (Tuple3 innerCore expectedTy st1)
   ExprOpChain span _ _ ->
     Left (typeErr span "internal error: unresolved operator chain reached typechecker")
   ExprDo span _ _ ->
@@ -4729,8 +4768,8 @@ checkExprWithSkip skipMetas ctx span expr expectedTy0 st0 =
             let
               metaCutoff = st0.nextMeta
               expSc = flattenTopScheme expectedTy
-              Tuple { skSub, skToOrig, skBody, skCs } st0b =
-                if Array.null expSc.vars then Tuple { skSub: Map.empty, skToOrig: Map.empty, skBody: expSc.ty, skCs: expSc.constraints } st0
+              Tuple { skToOrig, skBody, skCs } st0b =
+                if Array.null expSc.vars then Tuple { skToOrig: Map.empty, skBody: expSc.ty, skCs: expSc.constraints } st0
                 else
                   let
                     step (Tuple acc st) v =
@@ -4744,16 +4783,12 @@ checkExprWithSkip skipMetas ctx span expr expectedTy0 st0 =
                     Tuple res st' = foldl step (Tuple { sub: Map.empty, orig: Map.empty } st0) expSc.vars
                   in
                     Tuple
-                      { skSub: res.sub
-                      , skToOrig: res.orig
+                      { skToOrig: res.orig
                       , skBody: substRigid res.sub expSc.ty
                       , skCs: map (substRigidConstraint res.sub) expSc.constraints
                       }
                       st'
-              ctxSk =
-                if Map.size skSub == 0 then ctx
-                else ctx { scopedTyVars = Map.union skSub ctx.scopedTyVars }
-            Tuple3 e0 t0 st1 <- inferExpr ctxSk expr st0b
+            Tuple3 e0 t0 st1 <- inferExpr ctx expr st0b
             let
               t1 = walkPolyHead st1.subst t0
               tIsPoly = isPolyHead t1
@@ -4822,9 +4857,8 @@ checkLamWithSkip skipMetas ctx span params body expectedTy0 st0 =
         let
           metaCutoff = st0.nextMeta
           Tuple3 sub skInner st1 = skolemizeWithMap vs innerTy st0
-          ctx' = ctx { scopedTyVars = Map.union sub ctx.scopedTyVars }
         in do
-          Tuple res st2 <- checkLamWithSkip Set.empty ctx' span params body skInner st1
+          Tuple res st2 <- checkLamWithSkip Set.empty ctx span params body skInner st1
           _ <- checkSkolemEscapeWith span (skMapToOrig sub) metaCutoff skipMetas st0.subst st2.subst
           Right (Tuple res st2)
       TConstrained cs innerTy -> do
@@ -4922,9 +4956,8 @@ checkLetWithSkip skipMetas ctx span binds body expectedTy0 st0 =
         let
           metaCutoff = st0.nextMeta
           Tuple3 sub skInner st1 = skolemizeWithMap vs innerTy st0
-          ctx' = ctx { scopedTyVars = Map.union sub ctx.scopedTyVars }
         in do
-          Tuple res st2 <- checkLetWithSkip Set.empty ctx' span binds body skInner st1
+          Tuple res st2 <- checkLetWithSkip Set.empty ctx span binds body skInner st1
           _ <- checkSkolemEscapeWith span (skMapToOrig sub) metaCutoff skipMetas st0.subst st2.subst
           Right (Tuple res st2)
       TConstrained cs innerTy -> do

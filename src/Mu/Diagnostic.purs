@@ -132,6 +132,8 @@ classifyErrorCode msg =
     "PartialCase"
   else if containsSub "has escaped its scope" msg then
     "EscapedSkolem"
+  else if containsSub "cannot be exported without its sibling data constructors" msg then
+    "TransitiveDctorExportError"
   else if containsSub "requires the following to also be exported" msg then
     "TransitiveExportError"
   else
