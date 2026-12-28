@@ -32,10 +32,71 @@ func muLogTiming(label string, d time.Duration) {
 	}
 }
 
+// muDetectLinuxMemoryBytes returns the effective memory budget on Linux by combining
+// /proc/meminfo MemTotal with cgroup v2/v1 memory limits (if set). Returns 0 on non-Linux.
+func muDetectLinuxMemoryBytes() int64 {
+	if runtime.GOOS != "linux" {
+		return 0
+	}
+	var mem int64
+	if raw, err := os.ReadFile("/proc/meminfo"); err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(line, "MemTotal:") {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 {
+					if kb, err := strconv.ParseInt(fields[1], 10, 64); err == nil && kb > 0 {
+						mem = kb * 1024
+					}
+				}
+				break
+			}
+		}
+	}
+	if raw, err := os.ReadFile("/sys/fs/cgroup/memory.max"); err == nil {
+		s := strings.TrimSpace(string(raw))
+		if s != "" && s != "max" {
+			if cg, err := strconv.ParseInt(s, 10, 64); err == nil && cg > 0 && (mem == 0 || cg < mem) {
+				mem = cg
+			}
+		}
+	} else if raw, err := os.ReadFile("/sys/fs/cgroup/memory/memory.limit_in_bytes"); err == nil {
+		s := strings.TrimSpace(string(raw))
+		if cg, err := strconv.ParseInt(s, 10, 64); err == nil && cg > 0 && cg < (1<<60) && (mem == 0 || cg < mem) {
+			mem = cg
+		}
+	}
+	return mem
+}
+
 func init() {
 	if os.Getenv("GOGC") == "" && os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetGCPercent(-1)
-		debug.SetMemoryLimit(6 << 30)
+		mem := muDetectLinuxMemoryBytes()
+		if mem <= 0 || mem >= 32<<30 {
+			// Roomy machines (>= 32 GiB Linux) and non-Linux dev hosts keep high-throughput GC.
+			debug.SetGCPercent(-1)
+			debug.SetMemoryLimit(6 << 30)
+		} else if mem >= 16<<30 {
+			limit := mem * 45 / 100
+			if limit > 6<<30 {
+				limit = 6 << 30
+			}
+			debug.SetGCPercent(200)
+			debug.SetMemoryLimit(limit)
+		} else {
+			// Constrained Linux hosts and cgroup containers (< 16 GiB): keep bounded GOGC=100
+			// and cap GOMEMLIMIT to ~50% of available memory so compiles never OOM.
+			limit := mem * 50 / 100
+			if mem < 512<<20 {
+				limit = mem / 2
+			} else if limit < 256<<20 {
+				limit = 256 << 20
+			}
+			if limit > 4<<30 {
+				limit = 4 << 30
+			}
+			debug.SetGCPercent(100)
+			debug.SetMemoryLimit(limit)
+		}
 	}
 	if p := os.Getenv("MU_CPUPROF"); p != "" {
 		if f, err := os.Create(p); err == nil {
