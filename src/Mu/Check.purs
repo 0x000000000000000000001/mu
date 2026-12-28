@@ -25,13 +25,13 @@ import Data.Set (Set)
 import Data.Set as Set
 import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
-import Mu.Check.Exhaustivity (checkExprPartialWithIfaces, checkModuleExhaustivity)
+import Mu.Check.Exhaustivity (checkExprPartialWithIfaces, checkModuleExhaustivityWithPar)
 import Mu.Check.SCC (SCC(..), computeSCCs, freeVarsExpr, freeVarsExprIn)
-import Mu.Check.Warnings (checkModuleWarnings)
+import Mu.Check.Warnings (checkModuleWarningsWithPar)
 import Mu.CoreFn.Optimize (optimizeCoreFnDeclsWithOpts)
 import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ClassDecl, ConstructorType(..), CoreFnType(..), DataConstructor, DataDecl, Expr(..), Literal(..), Meta(..), Module, ModuleName, NewtypeCFInfo, Qualified(..), SourceSpan, emptyAnn, typedAnn, unwrapCoreFnType)
 import Mu.Diagnostic (Diagnostic, diagnosticFromErrorString)
-import Mu.Pure (MuPerfOps, PtrMemo, emptyBuf, finishBuf, joinStrings, purePerfOps, purePtrMemo, pushBuf)
+import Mu.Pure (MuPerfOps, PtrMemo, emptyBuf, finishBuf, joinStrings, purePerfOps, pushBuf)
 import Mu.Module.Interface (ClassFunDep, ClassInfo, CtorInfo, InstanceInfo, ModuleInterface, NewtypeInfo, OpInfo, TypeSynInfo, VarBinding)
 import Mu.Syntax.Ast (Associativity(..), CaseBranch, ClassMemberDecl, ConstraintExpr, DataCtorDecl, Decl(..), ExportItem(..), FunDep, ImportDecl, ImportItem(..), InstanceMethodDecl, LetBinding(..), SurfaceBinder(..), SurfaceExpr(..), SurfaceModule, TypeExpr(..))
 import Mu.Syntax.Desugar (desugarBinder, desugarExpr, desugarLetBinding)
@@ -259,6 +259,7 @@ type ZonkCtx =
   , newPtrMemo :: Int -> PtrMemo
   , tyMemo :: PtrMemo
   , sizeMemo :: PtrMemo
+  , groundMemo :: PtrMemo
   , skipExprTypes :: Boolean
   }
 
@@ -280,19 +281,19 @@ checkModuleWithCheckOpts :: CheckOptions -> MuPerfOps -> Map String ModuleInterf
 checkModuleWithCheckOpts = checkModuleWithPar (ParMapFn map)
 
 checkModuleWithPar :: ParMapFn -> CheckOptions -> MuPerfOps -> Map String ModuleInterface -> GlobalEnv -> String -> SurfaceModule -> Either (Array Diagnostic) CheckOutput
-checkModuleWithPar parMapFn checkOpts perf depIfaces globalEnv modulePath surf =
+checkModuleWithPar parMapFn@(ParMapFn parMapSub) checkOpts perf depIfaces globalEnv modulePath surf =
   case checkModuleCore parMapFn checkOpts perf depIfaces globalEnv modulePath surf of
     Left errMsg ->
       Left [ diagnosticFromErrorString (Just (modNameKey surf.name)) (Just modulePath) errMsg ]
     Right raw ->
       let
-        exh = checkModuleExhaustivity surf.name modulePath (map (\i -> i.moduleName) surf.imports) raw.coreModule.dataDecls raw.localCtorMap depIfaces raw.checkedBinds
+        exh = checkModuleExhaustivityWithPar parMapSub surf.name modulePath (map (\i -> i.moduleName) surf.imports) raw.coreModule.dataDecls raw.localCtorMap depIfaces raw.checkedBinds
       in
         if not (Array.null exh.errors) then
           Left exh.errors
         else
           let
-            lintWarns = checkModuleWarnings surf.name modulePath surf raw.coreModule depIfaces
+            lintWarns = checkModuleWarningsWithPar parMapSub surf.name modulePath surf raw.coreModule depIfaces
           in
             Right
               { coreModule: raw.coreModule
@@ -3298,6 +3299,7 @@ checkInstanceDecl ctx localInstNames { raw, info, cls } cache0 = do
       , newPtrMemo: ctx.perf.newPtrMemo
       , tyMemo: if ctx.skipExprTypes then ctx.sizeMemo else ctx.perf.newPtrMemo 64
       , sizeMemo: ctx.sizeMemo
+      , groundMemo: ctx.groundMemo
       , skipExprTypes: ctx.skipExprTypes
       }
 
@@ -4035,6 +4037,7 @@ checkOneAnnotatedDecl ctx d explicitScheme cache0 = do
       , newPtrMemo: ctx.perf.newPtrMemo
       , tyMemo: mMemo
       , sizeMemo: ctx.sizeMemo
+      , groundMemo: ctx.groundMemo
       , skipExprTypes: ctx.skipExprTypes
       }
   Tuple coreBody cache' <- zonkExpr zctx checkedExpr cache0
@@ -4165,6 +4168,7 @@ checkOneTopSCC ctx sigSchemes valMap scc cache0 = do
                 , newPtrMemo: ctx.perf.newPtrMemo
                 , tyMemo: mMemo
                 , sizeMemo: ctx.sizeMemo
+                , groundMemo: ctx.groundMemo
                 , skipExprTypes: ctx.skipExprTypes
                 }
             Tuple coreBody cache' <- zonkExpr zctx item.expr st.cache
@@ -4224,6 +4228,7 @@ checkOneTopSCC ctx sigSchemes valMap scc cache0 = do
                 , newPtrMemo: ctx.perf.newPtrMemo
                 , tyMemo: mMemo
                 , sizeMemo: ctx.sizeMemo
+                , groundMemo: ctx.groundMemo
                 , skipExprTypes: ctx.skipExprTypes
                 }
             Tuple coreBody0 cache' <- zonkExpr zctx item.expr st.cache
@@ -5699,7 +5704,10 @@ zonkExpr zctx = go
     else typedAnn a.span (tyConv a.ty) a.meta
 
   isPgFailIdent :: String -> Boolean
-  isPgFailIdent name = SCU.take 8 name == "$pgfail_" || SCU.take 8 name == "$pgnext_"
+  isPgFailIdent name =
+    case SCU.charAt 0 name of
+      Just '$' -> SCU.take 8 name == "$pgfail_" || SCU.take 8 name == "$pgnext_"
+      _ -> false
 
   go expr cache = case expr of
     TVar ann q@(Qualified Nothing name) | isPgFailIdent name ->
@@ -5740,9 +5748,9 @@ zonkExpr zctx = go
         innerCs = collectTExprConstraints zctx.subst inner
       stImp <-
         if Array.null innerCs then
-          Right { subst: zctx.subst, nextMeta: zctx.nextMeta, groundMemo: purePtrMemo }
+          Right { subst: zctx.subst, nextMeta: zctx.nextMeta, groundMemo: zctx.groundMemo }
         else
-          improveConstraints ann.span zctx.classMap nextGivens zctx.instances innerCs { subst: zctx.subst, nextMeta: zctx.nextMeta, groundMemo: purePtrMemo }
+          improveConstraints ann.span zctx.classMap nextGivens zctx.instances innerCs { subst: zctx.subst, nextMeta: zctx.nextMeta, groundMemo: zctx.groundMemo }
       let
         substChanged = Map.size stImp.subst /= Map.size zctx.subst
         nextMemo = if substChanged && not zctx.skipExprTypes then zctx.newPtrMemo 64 else zctx.tyMemo
@@ -5825,11 +5833,11 @@ zonkExpr zctx = go
         let bindCs = collectTExprConstraints zctx.subst e
         in
           if Array.null bindCs then
-            Right { subst: zctx.subst, nextMeta: zctx.nextMeta, groundMemo: purePtrMemo }
+            Right { subst: zctx.subst, nextMeta: zctx.nextMeta, groundMemo: zctx.groundMemo }
           else
-            improveConstraints ann.span zctx.classMap zctx.givens zctx.instances bindCs { subst: zctx.subst, nextMeta: zctx.nextMeta, groundMemo: purePtrMemo }
+            improveConstraints ann.span zctx.classMap zctx.givens zctx.instances bindCs { subst: zctx.subst, nextMeta: zctx.nextMeta, groundMemo: zctx.groundMemo }
       else
-        Right { subst: zctx.subst, nextMeta: zctx.nextMeta, groundMemo: purePtrMemo }
+        Right { subst: zctx.subst, nextMeta: zctx.nextMeta, groundMemo: zctx.groundMemo }
     let
       substChanged = Map.size stImp.subst /= Map.size zctx.subst
       needNewCtx = hasLocal || substChanged
