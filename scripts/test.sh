@@ -1612,6 +1612,41 @@ foreign import mutate :: forall a b. (forall r. STArr r a -> ST r b) -> Obj a ->
 badNested :: Obj Int -> Obj Int
 badNested = mutate (\_ -> pureST (run new_))'
 
+check_sk_exp_accept "skolem: outer forall r row var not shadowed by ST.run implicit forall r" 'module Test where
+import ST
+data Box a = Box a
+f :: forall r. { x :: Int | r } -> Box { x :: Int | r }
+f rec = ST.run (bindST new_ (\arr ->
+  let _ = push (rec :: { x :: Int | r }) arr
+  in pureST (Box (rec :: { x :: Int | r }))))'
+
+check_sk_exp_accept "skolem: outer forall r row var in let annotation inside ST.run" 'module Test where
+import ST
+f :: forall r. { x :: Int | r } -> { x :: Int | r }
+f rec = ST.run (bindST new_ (\_ ->
+  let g :: { x :: Int | r } -> { x :: Int | r }
+      g y = y
+  in pureST (g rec)))'
+
+check_sk_exp_accept "skolem: outer forall r var not shadowed by higher-rank param forall r" 'module Test where
+foreign import useRank :: forall a. (forall r. r -> a) -> a
+f :: forall r. r -> r
+f x = useRank (\_ -> (x :: r))'
+
+check_sk_exp_accept "skolem: explicit ExprTyped forall r binds its own scoped type var" 'module Test where
+f :: forall r. r -> (forall r. r -> r)
+f _ = ((\y -> (y :: r)) :: forall r. r -> r)'
+
+check_sk_exp_reject "skolem: explicit ExprTyped forall r shadows outer r" "TypesDoNotUnify" 'module Test where
+f :: forall r. r -> (forall r. r -> r)
+f x = ((\_ -> (x :: r)) :: forall r. r -> r)'
+
+check_sk_exp_reject "export: partial data constructor export" "TransitiveDctorExportError" 'module Test (Shape(Circle)) where
+data Shape = Circle Int | Square Int'
+
+check_sk_exp_accept "export: all data constructors explicitly listed" 'module Test (Shape(Circle, Square)) where
+data Shape = Circle Int | Square Int'
+
 echo "=== 22. Prim.Row.Nub & Record.merge overlapping labels (multi-type + polymorphic) ==="
 mkdir -p "$TMP/row-nub/src"
 cat > "$TMP/row-nub/src/RowOps.purs" <<'EOF'
