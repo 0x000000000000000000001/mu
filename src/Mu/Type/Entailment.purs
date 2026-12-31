@@ -3041,16 +3041,20 @@ verifyMatchBindings inst binds =
   in
     if pairStatus == MS_Match && not (Array.null inst.varKinds) then
       let
-        headMap =
-          foldl
-            (\m (Tuple k tys) -> case Array.head tys of
-              Just t -> Map.insert k t m
-              Nothing -> m
+        kindsOk =
+          Array.all
+            (\(Tuple v expectedKind) ->
+              case Map.lookup v binds of
+                Nothing -> true
+                Just tys -> case Array.head tys of
+                  Nothing -> true
+                  Just ty -> case inferTyKindTag ty of
+                    Nothing -> true
+                    Just actualKind -> actualKind == expectedKind
             )
-            Map.empty
-            (Map.toUnfoldable binds :: Array (Tuple String (Array Ty)))
+            inst.varKinds
       in
-        if varKindsMatch inst.varKinds headMap then MS_Match else MS_Apart
+        if kindsOk then MS_Match else MS_Apart
     else
       pairStatus
 
