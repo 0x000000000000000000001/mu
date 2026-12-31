@@ -64,67 +64,121 @@ freshName prefix st =
 instantiate
   :: Scheme
   -> UnifyState
-  -> Tuple { ty :: Ty, typeArgs :: Array Ty, constraints :: Array TyConstraint } UnifyState
+  -> Tuple { ty :: Ty, typeArgs :: Array Ty, constraints :: Array TyConstraint, consumed :: Int } UnifyState
 instantiate scheme st0 = instantiateWithArgs scheme [] st0
 
 instantiateWithArgs
   :: Scheme
   -> Array Ty
   -> UnifyState
-  -> Tuple { ty :: Ty, typeArgs :: Array Ty, constraints :: Array TyConstraint } UnifyState
+  -> Tuple { ty :: Ty, typeArgs :: Array Ty, constraints :: Array TyConstraint, consumed :: Int } UnifyState
 instantiateWithArgs scheme explicitArgs st0 =
   let
     -- Peel nested Rank-N `TForall` / `TConstrained` when explicit VTA `@Type` args are supplied
-    peel vs cs ty = case ty of
-      TForall vs2 inner -> peel (vs <> vs2) cs inner
-      TConstrained cs2 inner -> peel vs (cs <> cs2) inner
-      _ -> { vars: vs, constraints: cs, ty }
+    peel vs vis cs ty = case ty of
+      TForall vs2 vis2 inner ->
+        let
+          off = Array.length vs
+          vis' =
+            if Array.null vis2 then vis
+            else if off == 0 then vis2
+            else vis <> map (\i -> i + off) vis2
+        in peel (vs <> vs2) vis' cs inner
+      TConstrained cs2 inner -> peel vs vis (cs <> cs2) inner
+      _ -> { vars: vs, visibleVars: vis, constraints: cs, ty }
     eff =
       if Array.null explicitArgs then scheme
-      else peel scheme.vars scheme.constraints scheme.ty
+      else peel scheme.vars scheme.visibleVars scheme.constraints scheme.ty
   in
     if Array.null eff.vars && Array.null eff.constraints then
-      Tuple { ty: eff.ty, typeArgs: [], constraints: [] } st0
-    else case eff.vars, explicitArgs of
-      [ v ], [] ->
-        let
-          Tuple m st1 = freshMeta st0
-          mapping = Map.insert v m Map.empty
-        in
-          Tuple
-            { ty: substRigid mapping eff.ty
-            , typeArgs: [ m ]
-            , constraints: map (substRigidConstraint mapping) eff.constraints
-            }
-            st1
-      _, _ ->
-        let
-          step (Tuple acc st) varName =
-            case Array.index explicitArgs acc.idx of
-              Just explicitTy ->
-                Tuple
-                  { idx: acc.idx + 1
-                  , mapping: Map.insert varName explicitTy acc.mapping
-                  , args: pushBuf acc.args explicitTy
-                  }
-                  st
-              Nothing ->
-                case freshMeta st of
-                  Tuple m st' ->
-                    Tuple
-                      { idx: acc.idx + 1
-                      , mapping: Map.insert varName m acc.mapping
-                      , args: pushBuf acc.args m
-                      }
-                      st'
-          Tuple res st1 = foldl step (Tuple { idx: 0, mapping: Map.empty, args: emptyBuf } st0) eff.vars
-        in
-          Tuple
-            { ty: substRigid res.mapping eff.ty
-            , typeArgs: finishBuf res.args
-            , constraints: map (substRigidConstraint res.mapping) eff.constraints
-            }
-            st1
+      Tuple { ty: eff.ty, typeArgs: [], constraints: [], consumed: 0 } st0
+    else if Array.null explicitArgs then
+      case eff.vars of
+        [ v ] ->
+          let
+            Tuple m st1 = freshMeta st0
+            mapping = Map.insert v m Map.empty
+          in
+            Tuple
+              { ty: substRigid mapping eff.ty
+              , typeArgs: [ m ]
+              , constraints: map (substRigidConstraint mapping) eff.constraints
+              , consumed: 0
+              }
+              st1
+        _ ->
+          let
+            step (Tuple acc st) varName =
+              case freshMeta st of
+                Tuple m st' ->
+                  Tuple
+                    { mapping: Map.insert varName m acc.mapping
+                    , args: pushBuf acc.args m
+                    }
+                    st'
+            Tuple res st1 = foldl step (Tuple { mapping: Map.empty, args: emptyBuf } st0) eff.vars
+          in
+            Tuple
+              { ty: substRigid res.mapping eff.ty
+              , typeArgs: finishBuf res.args
+              , constraints: map (substRigidConstraint res.mapping) eff.constraints
+              , consumed: 0
+              }
+              st1
+    else
+      let
+        step (Tuple acc st) varName =
+          let
+            isVis = case Array.index eff.visibleVars acc.visPos of
+              Just vIdx -> vIdx == acc.varIdx
+              Nothing -> false
+            visPos' = if isVis then acc.visPos + 1 else acc.visPos
+          in
+            if isVis then
+              case Array.index explicitArgs acc.argIdx of
+                Just explicitTy ->
+                  Tuple
+                    { varIdx: acc.varIdx + 1
+                    , visPos: visPos'
+                    , argIdx: acc.argIdx + 1
+                    , mapping: Map.insert varName explicitTy acc.mapping
+                    , args: pushBuf acc.args explicitTy
+                    }
+                    st
+                Nothing ->
+                  case freshMeta st of
+                    Tuple m st' ->
+                      Tuple
+                        { varIdx: acc.varIdx + 1
+                        , visPos: visPos'
+                        , argIdx: acc.argIdx
+                        , mapping: Map.insert varName m acc.mapping
+                        , args: pushBuf acc.args m
+                        }
+                        st'
+            else
+              case freshMeta st of
+                Tuple m st' ->
+                  Tuple
+                    { varIdx: acc.varIdx + 1
+                    , visPos: visPos'
+                    , argIdx: acc.argIdx
+                    , mapping: Map.insert varName m acc.mapping
+                    , args: pushBuf acc.args m
+                    }
+                    st'
+        Tuple res st1 =
+          foldl step
+            (Tuple { varIdx: 0, visPos: 0, argIdx: 0, mapping: Map.empty, args: emptyBuf } st0)
+            eff.vars
+      in
+        Tuple
+          { ty: substRigid res.mapping eff.ty
+          , typeArgs: finishBuf res.args
+          , constraints: map (substRigidConstraint res.mapping) eff.constraints
+          , consumed: res.argIdx
+          }
+          st1
 
 -- | Generalize all free metas in `ty` that are not free in the environment.
 generalize :: Set Int -> Subst -> Ty -> { scheme :: Scheme, metaNames :: Map Int String }
@@ -169,7 +223,7 @@ generalizeWithConstraints envMetas subst ty constraints =
         metas
     schemeTy = applySubst pickNames.metaToRigid zTy
   in
-    { scheme: { vars: pickNames.vars, constraints: [], ty: schemeTy }
+    { scheme: { vars: pickNames.vars, visibleVars: [], constraints: [], ty: schemeTy }
     , metaNames: pickNames.mapping
     }
 
@@ -218,7 +272,7 @@ generalizeLocalWithConstraints envMetas subst ty constraints =
         metas
     schemeTy = applySubst pickNames.metaToRigid zTy
   in
-    { scheme: { vars: pickNames.vars, constraints: [], ty: schemeTy }
+    { scheme: { vars: pickNames.vars, visibleVars: [], constraints: [], ty: schemeTy }
     , metaNames: pickNames.mapping
     }
 
@@ -365,7 +419,7 @@ unifyWithSkip span skipMetas t1Raw t2Raw st0 =
         unify span other tl st0
       TRow fs1 tail1, TRow fs2 tail2 ->
         unifyRows span fs1 tail1 fs2 tail2 st0
-      TForall vs1 b1, TForall vs2 b2 | Array.length vs1 == Array.length vs2 ->
+      TForall vs1 _ b1, TForall vs2 _ b2 | Array.length vs1 == Array.length vs2 ->
         let
           metaCutoff = st0.nextMeta
           step (Tuple acc st) (Tuple v1 v2) =
@@ -383,14 +437,14 @@ unifyWithSkip span skipMetas t1Raw t2Raw st0 =
           st2 <- unify span (substRigid res.sub1 b1) (substRigid res.sub2 b2) st1
           _ <- checkSkolemEscapeWith span res.orig metaCutoff skipMetas st0.subst st2.subst
           Right st2
-      TForall vs b1, other ->
+      TForall vs _ b1, other ->
         let
-          Tuple inst st1 = instantiate { vars: vs, constraints: [], ty: b1 } st0
+          Tuple inst st1 = instantiate { vars: vs, visibleVars: [], constraints: [], ty: b1 } st0
         in
           unify span inst.ty other st1
-      other, TForall vs b2 ->
+      other, TForall vs _ b2 ->
         let
-          Tuple inst st1 = instantiate { vars: vs, constraints: [], ty: b2 } st0
+          Tuple inst st1 = instantiate { vars: vs, visibleVars: [], constraints: [], ty: b2 } st0
         in
           unify span other inst.ty st1
       TConstrained cs1 b1, TConstrained cs2 b2 | Array.length cs1 == Array.length cs2 -> do

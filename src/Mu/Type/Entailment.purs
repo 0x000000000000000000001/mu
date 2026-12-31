@@ -38,8 +38,8 @@ import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (Bind(..), Binder(..), CaseAlternative(..), ConstructorType(..), CoreFnType(..), Expr(..), Literal(..), Meta(..), ModuleName, NewtypeCFInfo, Qualified(..), SourceSpan, emptyAnn, typedAnn)
 import Mu.Pure (ChunkBuf, MuPerfOps, PtrMemo, StrInterner, emptyBuf, finishBuf, internStr, ptrMemoApply, purePerfOps, purePtrMemo, pushBuf)
 import Mu.Pure as Pure
-import Mu.Module.Interface (ClassInfo, InstanceInfo)
-import Mu.Type.Types (TyConstraint, Subst, Ty(..), applySubst, emptySubst, hasFreeMeta, hasOuterFreeMeta, mkAdtApp, showConstraint, showTy, substRigid, substRigidConstraint, tyToCoreFnMemoWithSize, tyToCoreFnWith)
+import Mu.Module.Interface (ClassFunDep, ClassInfo, InstanceInfo)
+import Mu.Type.Types (TyConstraint, Subst, Ty(..), applySubst, emptySubst, freeRigidVars, hasFreeMeta, hasOuterFreeMeta, mkAdtApp, occursMeta, showConstraint, showTy, substRigid, substRigidConstraint, tyToCoreFnMemoWithSize, tyToCoreFnWith)
 import Mu.Type.Unify (UnifyState, emptyUnifyState, freshMeta, unify)
 
 type GivenDict =
@@ -99,10 +99,29 @@ type ClassInstBucket =
   , wildcard :: Array InstanceInfo
   , byHead1 :: Map String (Array InstanceInfo)
   , wildcard1 :: Array InstanceInfo
+  , chains :: Map String (Array InstanceInfo)
   }
 
 emptyBucket :: ClassInstBucket
-emptyBucket = { byHead: Map.empty, wildcard: [], byHead1: Map.empty, wildcard1: [] }
+emptyBucket = { byHead: Map.empty, wildcard: [], byHead1: Map.empty, wildcard1: [], chains: Map.empty }
+
+chainKey :: InstanceInfo -> String
+chainKey inst = fqnKey inst.modName <> "#" <> show inst.chainId
+
+sameInstanceChain :: InstanceInfo -> InstanceInfo -> Boolean
+sameInstanceChain a b =
+  a.chainId == b.chainId && a.modName == b.modName && a.classFqn == b.classFqn
+
+precedesInChain :: InstanceInfo -> InstanceInfo -> Boolean
+precedesInChain earlier later =
+  sameInstanceChain earlier later && earlier.chainIndex < later.chainIndex
+
+lookupEarlierInChain :: InstanceInfo -> ClassInstBucket -> Array InstanceInfo
+lookupEarlierInChain inst b =
+  if inst.chainIndex <= 0 then []
+  else case Map.lookup (chainKey inst) b.chains of
+    Nothing -> []
+    Just members -> Array.filter (\u -> u.chainIndex < inst.chainIndex) members
 
 allBucketInsts :: ClassInstBucket -> Array InstanceInfo
 allBucketInsts b =
@@ -176,6 +195,7 @@ type BucketBuf =
   , wildcard :: ChunkBuf InstanceInfo
   , byHead1 :: Map String (ChunkBuf InstanceInfo)
   , wildcard1 :: ChunkBuf InstanceInfo
+  , chains :: Map String (ChunkBuf InstanceInfo)
   }
 
 emptyBucketBuf :: BucketBuf
@@ -184,10 +204,11 @@ emptyBucketBuf =
   , wildcard: emptyBuf
   , byHead1: Map.empty
   , wildcard1: emptyBuf
+  , chains: Map.empty
   }
 
-pushBucketBuf :: BucketBuf -> InstanceInfo -> BucketBuf
-pushBucketBuf b inst =
+pushBucketBuf :: Set String -> BucketBuf -> InstanceInfo -> BucketBuf
+pushBucketBuf multiChains b inst =
   let
     b1 = case instArgHeadKey 0 inst of
       Nothing ->
@@ -199,20 +220,46 @@ pushBucketBuf b inst =
             Nothing -> emptyBuf
         in
           b { byHead = Map.insert hk (pushBuf existing inst) b.byHead }
+    b2 =
+      if Array.length inst.args < 2 then
+        b1
+      else
+        case instArgHeadKey 1 inst of
+          Nothing ->
+            b1 { wildcard1 = pushBuf b1.wildcard1 inst }
+          Just hk1 ->
+            let
+              existing1 = case Map.lookup hk1 b1.byHead1 of
+                Just buf -> buf
+                Nothing -> emptyBuf
+            in
+              b1 { byHead1 = Map.insert hk1 (pushBuf existing1 inst) b1.byHead1 }
   in
-    if Array.length inst.args < 2 then
-      b1
+    if Set.isEmpty multiChains then b2
     else
-      case instArgHeadKey 1 inst of
-        Nothing ->
-          b1 { wildcard1 = pushBuf b1.wildcard1 inst }
-        Just hk1 ->
+      let ck = chainKey inst
+      in
+        if Set.member ck multiChains then
           let
-            existing1 = case Map.lookup hk1 b1.byHead1 of
+            existingC = case Map.lookup ck b2.chains of
               Just buf -> buf
               Nothing -> emptyBuf
           in
-            b1 { byHead1 = Map.insert hk1 (pushBuf existing1 inst) b1.byHead1 }
+            b2 { chains = Map.insert ck (pushBuf existingC inst) b2.chains }
+        else b2
+
+sortByChainIndex :: Array InstanceInfo -> Array InstanceInfo
+sortByChainIndex xs = foldl insertSorted [] xs
+  where
+  insertSorted acc x = go 0
+    where
+    len = Array.length acc
+    go i =
+      if i >= len then Array.snoc acc x
+      else case Array.index acc i of
+        Just y | x.chainIndex < y.chainIndex ->
+          Array.slice 0 i acc <> [ x ] <> Array.slice i len acc
+        _ -> go (i + 1)
 
 mergeBufIntoBucket :: ClassInstBucket -> BucketBuf -> ClassInstBucket
 mergeBufIntoBucket existing buf =
@@ -234,11 +281,23 @@ mergeBufIntoBucket existing buf =
       if cbuf.len == 0 then ys
       else if Array.null ys then finishBuf cbuf
       else ys <> finishBuf cbuf
+
+    mergedChains =
+      if Map.size buf.chains == 0 then existing.chains
+      else
+        foldl
+          (\m (Tuple ck cbuf) ->
+            let added = sortByChainIndex (finishBuf cbuf)
+            in Map.insert ck added m
+          )
+          existing.chains
+          (Map.toUnfoldable buf.chains :: Array (Tuple String (ChunkBuf InstanceInfo)))
   in
     { byHead: mergeMap existing.byHead buf.byHead
     , wildcard: appendWild existing.wildcard buf.wildcard
     , byHead1: mergeMap existing.byHead1 buf.byHead1
     , wildcard1: appendWild existing.wildcard1 buf.wildcard1
+    , chains: mergedChains
     }
 
 mergeBucketPrefix :: ClassInstBucket -> ClassInstBucket -> ClassInstBucket
@@ -259,6 +318,10 @@ mergeBucketPrefix localB globalB =
     , wildcard: if Array.null localB.wildcard then globalB.wildcard else localB.wildcard <> globalB.wildcard
     , byHead1: mergeMap localB.byHead1 globalB.byHead1
     , wildcard1: if Array.null localB.wildcard1 then globalB.wildcard1 else localB.wildcard1 <> globalB.wildcard1
+    , chains:
+        if Map.size localB.chains == 0 then globalB.chains
+        else if Map.size globalB.chains == 0 then localB.chains
+        else Map.union localB.chains globalB.chains
     }
 
 indexInstances :: Array InstanceInfo -> InstanceIndex
@@ -267,46 +330,54 @@ indexInstances = appendInstances Map.empty
 appendInstances :: InstanceIndex -> Array InstanceInfo -> InstanceIndex
 appendInstances idx insts
   | Array.null insts = idx
-  | Array.length insts <= 2 =
-      foldl
-        (\m inst ->
-          let
-            k = fqnKey inst.classFqn
-            existing = case Map.lookup k m of
-              Just b -> b
-              Nothing -> emptyBucket
-          in
-            Map.insert k (snocBucket existing inst) m
-        )
-        idx
-        insts
   | otherwise =
       let
-        grouped =
+        multiChains =
+          foldl
+            (\s inst -> if inst.chainIndex > 0 then Set.insert (chainKey inst) s else s)
+            Set.empty
+            insts
+      in
+        if Set.isEmpty multiChains && Array.length insts <= 2 then
           foldl
             (\m inst ->
               let
                 k = fqnKey inst.classFqn
-                b = case Map.lookup k m of
-                  Just cur -> cur
-                  Nothing -> emptyBucketBuf
+                existing = case Map.lookup k m of
+                  Just b -> b
+                  Nothing -> emptyBucket
               in
-                Map.insert k (pushBucketBuf b inst) m
+                Map.insert k (snocBucket existing inst) m
             )
-            Map.empty
+            idx
             insts
-      in
-        foldl
-          (\m (Tuple k buf) ->
-            let
-              existing = case Map.lookup k m of
-                Just b -> b
-                Nothing -> emptyBucket
-            in
-              Map.insert k (mergeBufIntoBucket existing buf) m
-          )
-          idx
-          (Map.toUnfoldable grouped :: Array (Tuple String BucketBuf))
+        else
+          let
+            grouped =
+              foldl
+                (\m inst ->
+                  let
+                    k = fqnKey inst.classFqn
+                    b = case Map.lookup k m of
+                      Just cur -> cur
+                      Nothing -> emptyBucketBuf
+                  in
+                    Map.insert k (pushBucketBuf multiChains b inst) m
+                )
+                Map.empty
+                insts
+          in
+            foldl
+              (\m (Tuple k buf) ->
+                let
+                  existing = case Map.lookup k m of
+                    Just b -> b
+                    Nothing -> emptyBucket
+                in
+                  Map.insert k (mergeBufIntoBucket existing buf) m
+              )
+              idx
+              (Map.toUnfoldable grouped :: Array (Tuple String BucketBuf))
 
 prependInstances :: Array InstanceInfo -> InstanceIndex -> InstanceIndex
 prependInstances insts idx =
@@ -554,7 +625,7 @@ normalizeTy subst metaNames ty0 =
           Just fs', Nothing -> Just (TRow fs' tl)
           Nothing, Just tl' -> Just (TRow fs tl')
           Just fs', Just tl' -> Just (TRow fs' tl')
-    TForall vs body -> map (TForall vs) (goOpt body)
+    TForall vs vis body -> map (TForall vs vis) (goOpt body)
     TConstrained cs body ->
       let
         mBody' = goOpt body
@@ -718,7 +789,7 @@ isGroundTy = case _ of
       && case mTl of
         Nothing -> true
         Just tl -> isGroundTy tl
-  TForall _ _ -> false
+  TForall _ _ _ -> false
   TConstrained _ _ -> false
   _ -> true
 
@@ -763,8 +834,8 @@ tyCacheKey perf memo keyIntern = go
           Just tl -> "|" <> go tl
       in
         internStr keyIntern ("W(" <> fsStr <> tlStr <> ")")
-    TForall vs b ->
-      internStr keyIntern ("Q(" <> perf.joinStrings "," vs <> ";" <> go b <> ")")
+    TForall vs vis b ->
+      internStr keyIntern ("Q(" <> perf.joinStrings "," vs <> ":" <> perf.joinStrings "," (map show vis) <> ";" <> go b <> ")")
     TConstrained cs b ->
       internStr keyIntern ("K(" <> perf.joinStrings "," (map (constraintCacheKey perf memo keyIntern) cs) <> ";" <> go b <> ")")
     other -> go other
@@ -882,8 +953,20 @@ solveRec depth span classMap givens instances forbidNames wanted cache0 =
     let
       len1 = Array.length primary
       len2 = Array.length secondary
+      clsKey = fqnKey wanted.classFqn
+      clsFundeps = case Map.lookup clsKey classMap of
+        Just c -> c.fundeps
+        Nothing -> []
+      mClassBucket = Map.lookup clsKey instances
+      blockedByEarlierChain inst =
+        if inst.chainIndex <= 0 then false
+        else case mClassBucket of
+          Nothing -> false
+          Just b ->
+            let earlier = lookupEarlierInChain inst b
+            in Array.any (\u -> matchInstForChain clsFundeps u wanted.args /= MS_Apart) earlier
       tryOne inst =
-        if inst.classFqn == wanted.classFqn && Array.length inst.args == Array.length wanted.args then
+        if inst.classFqn == wanted.classFqn && Array.length inst.args == Array.length wanted.args && not (blockedByEarlierChain inst) then
           case matchConstraintArgs inst.typeVars inst.args wanted.args of
             Nothing -> Nothing
             Just varMap0 | not (varKindsMatch inst.varKinds varMap0) -> Nothing
@@ -2384,7 +2467,7 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
           || case mTl of
             Nothing -> false
             Just tl -> go tl
-      TForall _ b -> go b
+      TForall _ _ b -> go b
       TConstrained cs b ->
         go b || Array.any (\c -> Array.any go c.args) cs
       _ -> false
@@ -2429,7 +2512,7 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
         in case mTl of
           Nothing -> nFs
           Just tl -> nFs + go tl
-      TForall vs b -> if Array.elem target vs then 0 else go b
+      TForall vs _ b -> if Array.elem target vs then 0 else go b
       TConstrained cs b ->
         foldl (\n c -> foldl (\m a -> m + go a) n c.args) (go b) cs
       _ -> 0
@@ -2588,14 +2671,51 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
             if Array.null matched0 then Right (Tuple ch st)
             else
               let
+                matchesNonRhs inst =
+                  if Array.length fd.lhs + Array.length fd.rhs >= wArgLen then true
+                  else
+                    let
+                      nonRhsPairs =
+                        Array.mapMaybe
+                          (\(Tuple idx wa) ->
+                            if Array.elem idx fd.rhs then Nothing
+                            else map (\ia -> Tuple ia wa) (Array.index inst.args idx)
+                          )
+                          (Array.mapWithIndex Tuple curArgs)
+                      pats = map (\(Tuple p _) -> p) nonRhsPairs
+                      acts = map (\(Tuple _ a) -> a) nonRhsPairs
+                    in
+                      case matchConstraintArgs inst.typeVars pats acts of
+                        Just vm -> varKindsMatch inst.varKinds vm
+                        Nothing -> false
                 matched =
                   if Array.length matched0 <= 1 then matched0
                   else
                     Array.filter
-                      (\c -> not (Array.any (\other -> lhsSubsumes fd c.inst other.inst && not (lhsSubsumes fd other.inst c.inst)) matched0))
+                      (\c ->
+                        not
+                          (Array.any
+                            (\other ->
+                              if sameInstanceChain other.inst c.inst then
+                                other.inst.chainIndex < c.inst.chainIndex && matchesNonRhs other.inst
+                              else
+                                lhsSubsumes fd c.inst other.inst && not (lhsSubsumes fd other.inst c.inst)
+                            )
+                            matched0
+                          )
+                      )
                       matched0
+                chainUnblocked =
+                  Array.filter
+                    (\c ->
+                      if c.inst.chainIndex <= 0 then true
+                      else
+                        let earlier = lookupEarlierInChain c.inst classBucket
+                        in Array.all (\u -> matchInstForFdChain fd u curArgs == MS_Apart) earlier
+                    )
+                    matched
                 unblockedMatched =
-                  if not lhsHasMetas then matched
+                  if not lhsHasMetas then chainUnblocked
                   else
                     let
                       allCands = lookupInstancesInBucketForFd curArgs fd.lhs classBucket
@@ -2610,7 +2730,7 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
                               (cLhsOk
                                 && Array.any
                                   (\u ->
-                                    if u.name == c.inst.name && u.modName == c.inst.modName then false
+                                    if (u.name == c.inst.name && u.modName == c.inst.modName) || sameInstanceChain u c.inst then false
                                     else
                                       let uLhsPats = Array.mapMaybe (\i -> Array.index u.args i) fd.lhs
                                       in
@@ -2625,7 +2745,7 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
                                   allCands
                               )
                         )
-                        matched
+                        chainUnblocked
               in
                 if Array.null unblockedMatched then Right (Tuple ch st)
                 else
@@ -2638,6 +2758,392 @@ improveFromInstances depth span classMap expGivens cls instances w st0 =
                           applyCandidate ch st fd first
                         else
                           Right (Tuple ch st)
+
+data MatchStatus
+  = MS_Match
+  | MS_Unknown
+  | MS_Apart
+
+derive instance Eq MatchStatus
+
+combineMatchStatus :: MatchStatus -> MatchStatus -> MatchStatus
+combineMatchStatus a b = case a, b of
+  MS_Apart, _ -> MS_Apart
+  _, MS_Apart -> MS_Apart
+  MS_Unknown, _ -> MS_Unknown
+  _, MS_Unknown -> MS_Unknown
+  MS_Match, MS_Match -> MS_Match
+
+addMatchBind :: String -> Ty -> Map String (Array Ty) -> Map String (Array Ty)
+addMatchBind k v m = case Map.lookup k m of
+  Nothing -> Map.insert k [ v ] m
+  Just xs -> Map.insert k (Array.snoc xs v) m
+
+mergeMatchBinds :: Map String (Array Ty) -> Map String (Array Ty) -> Map String (Array Ty)
+mergeMatchBinds m1 m2 =
+  if Map.size m2 == 0 then m1
+  else if Map.size m1 == 0 then m2
+  else
+    foldl
+      (\acc (Tuple k vs) -> case Map.lookup k acc of
+        Nothing -> Map.insert k vs acc
+        Just xs -> Map.insert k (xs <> vs) acc
+      )
+      m1
+      (Map.toUnfoldable m2 :: Array (Tuple String (Array Ty)))
+
+isMetaOrRigid :: Ty -> Boolean
+isMetaOrRigid = case _ of
+  TMeta _ -> true
+  TRigid _ -> true
+  _ -> false
+
+matchTyArrays3 :: Array String -> Array Ty -> Array Ty -> Int -> Map String (Array Ty) -> Tuple MatchStatus (Map String (Array Ty))
+matchTyArrays3 instVars pats actuals offset m0 = go 0 MS_Match m0
+  where
+  len = Array.length pats
+  go i st m =
+    if i >= len || st == MS_Apart then Tuple st m
+    else case Array.index pats i, Array.index actuals (offset + i) of
+      Just p, Just a ->
+        let Tuple st1 m1 = matchTy3 instVars p a m
+        in go (i + 1) (combineMatchStatus st st1) m1
+      _, _ -> Tuple MS_Apart m
+
+matchTy3 :: Array String -> Ty -> Ty -> Map String (Array Ty) -> Tuple MatchStatus (Map String (Array Ty))
+matchTy3 instVars pat actual m = case Tuple pat actual of
+  Tuple (TRigid v) rhs | not (Array.null instVars) && Array.elem v instVars ->
+    Tuple MS_Match (addMatchBind v rhs m)
+  Tuple TAny _ -> Tuple MS_Match m
+  Tuple _ TAny -> Tuple MS_Match m
+  Tuple p a | isMetaOrRigid a ->
+    if p == a then Tuple MS_Match m else Tuple MS_Unknown m
+  Tuple TInt TInt -> Tuple MS_Match m
+  Tuple TNumber TNumber -> Tuple MS_Match m
+  Tuple TString TString -> Tuple MS_Match m
+  Tuple TBoolean TBoolean -> Tuple MS_Match m
+  Tuple TChar TChar -> Tuple MS_Match m
+  Tuple TUnit TUnit -> Tuple MS_Match m
+  Tuple (TArray p) (TArray a) -> matchTy3 instVars p a m
+  Tuple (TFunc p1 p2) (TFunc a1 a2) ->
+    let
+      Tuple s1 m1 = matchTy3 instVars p1 a1 m
+    in
+      if s1 == MS_Apart then Tuple MS_Apart m1
+      else
+        let Tuple s2 m2 = matchTy3 instVars p2 a2 m1
+        in Tuple (combineMatchStatus s1 s2) m2
+  Tuple (TAdt f1 ps) (TAdt f2 as) ->
+    if f1 == f2 && Array.length ps == Array.length as then
+      matchTyArrays3 instVars ps as 0 m
+    else
+      Tuple MS_Apart m
+  Tuple (TAdt _ ps) (TApp ac as) ->
+    if Array.length ps >= Array.length as && isMetaOrRigid ac then
+      let
+        suffixPats = Array.drop (Array.length ps - Array.length as) ps
+        Tuple stS m1 = matchTyArrays3 instVars suffixPats as 0 m
+      in
+        Tuple (combineMatchStatus MS_Unknown stS) m1
+    else
+      Tuple MS_Apart m
+  Tuple (TApp pc ps) (TApp ac as) ->
+    if Array.length as >= Array.length ps then
+      let
+        prefixLen = Array.length as - Array.length ps
+        headActual =
+          if prefixLen == 0 then ac
+          else TApp ac (Array.take prefixLen as)
+        Tuple s1 m1 = matchTy3 instVars pc headActual m
+      in
+        if s1 == MS_Apart then Tuple MS_Apart m1
+        else
+          let Tuple s2 m2 = matchTyArrays3 instVars ps as prefixLen m1
+          in Tuple (combineMatchStatus s1 s2) m2
+    else if isMetaOrRigid ac then
+      Tuple MS_Unknown m
+    else
+      Tuple MS_Apart m
+  Tuple (TApp (TRigid v) [ p ]) (TArray a) | not (Array.null instVars) && Array.elem v instVars ->
+    let m1 = addMatchBind v (TAdt [ "Prim", "Array" ] []) m
+    in matchTy3 instVars p a m1
+  Tuple (TApp (TRigid v) [ p ]) (TFunc a b) | not (Array.null instVars) && Array.elem v instVars ->
+    let m1 = addMatchBind v (TAdt [ "Prim", "Function" ] [ a ]) m
+    in matchTy3 instVars p b m1
+  Tuple (TApp (TRigid v) [ p1, p2 ]) (TFunc a b) | not (Array.null instVars) && Array.elem v instVars ->
+    let
+      m1 = addMatchBind v (TAdt [ "Prim", "Function" ] []) m
+      Tuple s1 m2 = matchTy3 instVars p1 a m1
+    in
+      if s1 == MS_Apart then Tuple MS_Apart m2
+      else
+        let Tuple s2 m3 = matchTy3 instVars p2 b m2
+        in Tuple (combineMatchStatus s1 s2) m3
+  Tuple (TApp (TRigid v) [ p ]) (TRecord r) | not (Array.null instVars) && Array.elem v instVars ->
+    let m1 = addMatchBind v (TAdt [ "Prim", "Record" ] []) m
+    in matchTy3 instVars p r m1
+  Tuple (TApp (TRigid v) ps) (TAdt fqn as) | not (Array.null instVars) && Array.elem v instVars ->
+    if Array.length as >= Array.length ps then
+      let
+        prefixLen = Array.length as - Array.length ps
+        m1 = addMatchBind v (TAdt fqn (Array.take prefixLen as)) m
+      in
+        matchTyArrays3 instVars ps as prefixLen m1
+    else
+      Tuple MS_Apart m
+  Tuple (TRecord pr) (TRecord ar) -> matchTy3 instVars pr ar m
+  Tuple (TRow _ _) (TRow _ _) ->
+    case Tuple (flattenRow pat) (flattenRow actual) of
+      Tuple (TRow pfs ptl) (TRow afs atl) ->
+        let
+          step acc (Tuple pk pv) =
+            if acc.st == MS_Apart then acc
+            else case extractField pk acc.rem of
+              Just { val: av, rest } ->
+                let Tuple s1 m1 = matchTy3 instVars pv av acc.m
+                in acc { st = combineMatchStatus acc.st s1, m = m1, rem = rest }
+              Nothing ->
+                acc { pMissing = Array.snoc acc.pMissing (Tuple pk pv) }
+          res = foldl step { st: MS_Match, m, rem: afs, pMissing: [] } pfs
+        in
+          if res.st == MS_Apart then Tuple MS_Apart res.m
+          else if not (Array.null res.pMissing) then
+            case atl of
+              Just tl | isMetaOrRigid tl -> Tuple (combineMatchStatus res.st MS_Unknown) res.m
+              _ -> Tuple MS_Apart res.m
+          else
+            let
+              remActual =
+                if Array.null res.rem then atl
+                else Just (TRow res.rem atl)
+            in
+              case Tuple ptl remActual of
+                Tuple Nothing Nothing -> Tuple res.st res.m
+                Tuple (Just pt) (Just at) ->
+                  let Tuple sT mT = matchTy3 instVars pt at res.m
+                  in Tuple (combineMatchStatus res.st sT) mT
+                Tuple (Just pt) Nothing ->
+                  let Tuple sT mT = matchTy3 instVars pt (TRow [] Nothing) res.m
+                  in Tuple (combineMatchStatus res.st sT) mT
+                Tuple Nothing (Just (TRow [] (Just at))) | isMetaOrRigid at ->
+                  Tuple (combineMatchStatus res.st MS_Unknown) res.m
+                Tuple Nothing (Just at) | isMetaOrRigid at ->
+                  Tuple (combineMatchStatus res.st MS_Unknown) res.m
+                _ -> Tuple MS_Apart res.m
+      _ -> Tuple MS_Apart m
+  _ -> Tuple MS_Apart m
+
+typesCompat3 :: Ty -> Ty -> MatchStatus
+typesCompat3 a b = case Tuple a b of
+  Tuple TAny _ -> MS_Match
+  Tuple _ TAny -> MS_Match
+  _ | a == b -> MS_Match
+  Tuple (TMeta u) t ->
+    if occursMeta emptySubst u t then MS_Apart else MS_Unknown
+  Tuple t (TMeta u) ->
+    if occursMeta emptySubst u t then MS_Apart else MS_Unknown
+  Tuple (TRigid s) t ->
+    if Set.member s (freeRigidVars t) then MS_Apart else MS_Unknown
+  Tuple t (TRigid s) ->
+    if Set.member s (freeRigidVars t) then MS_Apart else MS_Unknown
+  Tuple (TArray x) (TArray y) -> typesCompat3 x y
+  Tuple (TFunc a1 r1) (TFunc a2 r2) ->
+    combineMatchStatus (typesCompat3 a1 a2) (typesCompat3 r1 r2)
+  Tuple (TRecord x) (TRecord y) -> typesCompat3 x y
+  Tuple (TAdt f1 xs) (TAdt f2 ys) ->
+    if f1 == f2 && Array.length xs == Array.length ys then
+      foldl (\st (Tuple x y) -> if st == MS_Apart then MS_Apart else combineMatchStatus st (typesCompat3 x y)) MS_Match (Array.zip xs ys)
+    else
+      MS_Apart
+  Tuple (TApp c1 xs) (TApp c2 ys) ->
+    let
+      nx = Array.length xs
+      ny = Array.length ys
+    in
+      if nx == ny then
+        foldl (\st (Tuple x y) -> if st == MS_Apart then MS_Apart else combineMatchStatus st (typesCompat3 x y)) (typesCompat3 c1 c2) (Array.zip xs ys)
+      else if nx > ny then
+        let
+          diff = nx - ny
+          head1 = TApp c1 (Array.take diff xs)
+          suf1 = Array.drop diff xs
+        in
+          foldl (\st (Tuple x y) -> if st == MS_Apart then MS_Apart else combineMatchStatus st (typesCompat3 x y)) (typesCompat3 head1 c2) (Array.zip suf1 ys)
+      else
+        let
+          diff = ny - nx
+          head2 = TApp c2 (Array.take diff ys)
+          suf2 = Array.drop diff ys
+        in
+          foldl (\st (Tuple x y) -> if st == MS_Apart then MS_Apart else combineMatchStatus st (typesCompat3 x y)) (typesCompat3 c1 head2) (Array.zip xs suf2)
+  Tuple (TRow _ _) (TRow _ _) ->
+    case Tuple (flattenRow a) (flattenRow b) of
+      Tuple (TRow fs1 tl1) (TRow fs2 tl2) ->
+        let
+          step acc (Tuple k v1) =
+            if acc.st == MS_Apart then acc
+            else case extractField k acc.rem of
+              Just { val: v2, rest } ->
+                acc { st = combineMatchStatus acc.st (typesCompat3 v1 v2), rem = rest }
+              Nothing ->
+                acc { only1 = Array.snoc acc.only1 (Tuple k v1) }
+          res = foldl step { st: MS_Match, rem: fs2, only1: [] } fs1
+        in
+          if res.st == MS_Apart then MS_Apart
+          else if not (Array.null res.only1) || not (Array.null res.rem) then
+            let
+              tl1Open = case tl1 of
+                Just t -> isMetaOrRigid t
+                Nothing -> false
+              tl2Open = case tl2 of
+                Just t -> isMetaOrRigid t
+                Nothing -> false
+              ok1 = Array.null res.only1 || tl2Open
+              ok2 = Array.null res.rem || tl1Open
+            in
+              if ok1 && ok2 then combineMatchStatus res.st MS_Unknown else MS_Apart
+          else
+            case Tuple tl1 tl2 of
+              Tuple Nothing Nothing -> res.st
+              Tuple (Just t1) (Just t2) -> combineMatchStatus res.st (typesCompat3 t1 t2)
+              Tuple (Just t1) Nothing | isMetaOrRigid t1 -> combineMatchStatus res.st MS_Unknown
+              Tuple Nothing (Just t2) | isMetaOrRigid t2 -> combineMatchStatus res.st MS_Unknown
+              _ -> MS_Apart
+      _ -> MS_Apart
+  _ -> MS_Apart
+
+verifyMatchBindings :: InstanceInfo -> Map String (Array Ty) -> MatchStatus
+verifyMatchBindings inst binds =
+  let
+    checkArr tys =
+      let
+        n = Array.length tys
+        goOuter i st =
+          if i >= n || st == MS_Apart then st
+          else case Array.index tys i of
+            Nothing -> st
+            Just ti ->
+              let
+                goInner j stIn =
+                  if j >= n || stIn == MS_Apart then stIn
+                  else case Array.index tys j of
+                    Nothing -> stIn
+                    Just tj -> goInner (j + 1) (combineMatchStatus stIn (typesCompat3 ti tj))
+              in
+                goOuter (i + 1) (goInner (i + 1) st)
+      in
+        goOuter 0 MS_Match
+    pairStatus =
+      foldl
+        (\st tys -> if st == MS_Apart then MS_Apart else combineMatchStatus st (checkArr tys))
+        MS_Match
+        (Array.fromFoldable (Map.values binds))
+  in
+    if pairStatus == MS_Match && not (Array.null inst.varKinds) then
+      let
+        headMap =
+          foldl
+            (\m (Tuple k tys) -> case Array.head tys of
+              Just t -> Map.insert k t m
+              Nothing -> m
+            )
+            Map.empty
+            (Map.toUnfoldable binds :: Array (Tuple String (Array Ty)))
+      in
+        if varKindsMatch inst.varKinds headMap then MS_Match else MS_Apart
+    else
+      pairStatus
+
+-- | PureScript instance-chain matching with functional dependency coverage and
+-- | occurs-check apartness (returns `MS_Apart` only when the instance head is
+-- | provably apart from `actuals`).
+matchInstForChain :: Array ClassFunDep -> InstanceInfo -> Array Ty -> MatchStatus
+matchInstForChain fundeps inst actuals =
+  let
+    n = Array.length actuals
+  in
+    if Array.length inst.args /= n then
+      MS_Apart
+    else
+      let
+        perArg = Array.zipWith (\p a -> matchTy3 inst.typeVars p a Map.empty) inst.args actuals
+        initCovered =
+          foldl
+            (\s (Tuple i (Tuple st _)) -> if st == MS_Match then Set.insert i s else s)
+            Set.empty
+            (Array.mapWithIndex Tuple perArg)
+        closeFds cov =
+          let
+            step (Tuple changed s) fd =
+              if Array.all (\i -> Set.member i s) fd.lhs then
+                foldl
+                  (\(Tuple ch s2) j ->
+                    if Set.member j s2 then Tuple ch s2
+                    else Tuple true (Set.insert j s2)
+                  )
+                  (Tuple changed s)
+                  fd.rhs
+              else Tuple changed s
+            Tuple changed cov' = foldl step (Tuple false cov) fundeps
+          in
+            if changed then closeFds cov' else cov'
+        covered = if Array.null fundeps then initCovered else closeFds initCovered
+        allCovered =
+          let
+            goCov i =
+              if i >= n then true
+              else if Set.member i covered then goCov (i + 1)
+              else false
+          in
+            goCov 0
+        allRhs = foldl (\s fd -> foldl (\s2 j -> Set.insert j s2) s fd.rhs) Set.empty fundeps
+        allLhs = foldl (\s fd -> foldl (\s2 i -> Set.insert i s2) s fd.lhs) Set.empty fundeps
+        isStrictlyDetermined i = Set.member i allRhs && not (Set.member i allLhs)
+        collectBinds onlyMatched =
+          foldl
+            (\m (Tuple i (Tuple st bm)) ->
+              if isStrictlyDetermined i then m
+              else if onlyMatched && st /= MS_Match then m
+              else mergeMatchBinds m bm
+            )
+            Map.empty
+            (Array.mapWithIndex Tuple perArg)
+      in
+        if not allCovered then
+          let
+            hasNonDetApart =
+              Array.any
+                (\(Tuple i (Tuple st _)) -> not (isStrictlyDetermined i) && st == MS_Apart)
+                (Array.mapWithIndex Tuple perArg)
+          in
+            if hasNonDetApart then MS_Apart
+            else if verifyMatchBindings inst (collectBinds false) == MS_Apart then MS_Apart
+            else MS_Unknown
+        else
+          verifyMatchBindings inst (collectBinds true)
+
+-- | Apartness check for an earlier instance in the same chain relative to a
+-- | specific functional dependency `fd` (checks all non-`fd.rhs` positions).
+matchInstForFdChain :: ClassFunDep -> InstanceInfo -> Array Ty -> MatchStatus
+matchInstForFdChain fd inst actuals =
+  let
+    n = Array.length actuals
+  in
+    if Array.length inst.args /= n then
+      MS_Apart
+    else
+      let
+        step acc (Tuple i actual) =
+          if acc.st == MS_Apart || Array.elem i fd.rhs then acc
+          else case Array.index inst.args i of
+            Nothing -> acc { st = MS_Apart }
+            Just pat ->
+              let Tuple s1 m1 = matchTy3 inst.typeVars pat actual acc.m
+              in { st: combineMatchStatus acc.st s1, m: m1 }
+        res = foldl step { st: MS_Match, m: Map.empty } (Array.mapWithIndex Tuple actuals)
+      in
+        if res.st == MS_Apart then MS_Apart
+        else combineMatchStatus res.st (verifyMatchBindings inst res.m)
 
 spanPrefix :: SourceSpan -> String
 spanPrefix sp =
@@ -2835,7 +3341,12 @@ improveFromUniqueInstanceContext depth span classMap expGivens instances w st0 =
     let
       matchCands = lookupMatchingInstances w.classFqn w.args instances
       wLen = Array.length w.args
-      matched =
+      clsKey = fqnKey w.classFqn
+      clsFundeps = case Map.lookup clsKey classMap of
+        Just c -> c.fundeps
+        Nothing -> []
+      mClassBucket = Map.lookup clsKey instances
+      matched0 =
         Array.mapMaybe
           (\inst ->
             if inst.classFqn /= w.classFqn || Array.length inst.args /= wLen then Nothing
@@ -2844,7 +3355,18 @@ improveFromUniqueInstanceContext depth span classMap expGivens instances w st0 =
               _ -> Nothing
           )
           matchCands
-      allClassInsts = case Map.lookup (fqnKey w.classFqn) instances of
+      matched =
+        Array.filter
+          (\c ->
+            not (Array.any (\other -> precedesInChain other.inst c.inst) matched0)
+              && case mClassBucket of
+                Nothing -> true
+                Just b ->
+                  if c.inst.chainIndex <= 0 then true
+                  else Array.all (\u -> matchInstForChain clsFundeps u w.args == MS_Apart) (lookupEarlierInChain c.inst b)
+          )
+          matched0
+      allClassInsts = case mClassBucket of
         Just b -> allBucketInsts b
         Nothing -> []
       canUnifyWith inst =
@@ -2876,7 +3398,9 @@ improveFromUniqueInstanceContext depth span classMap expGivens instances w st0 =
             hasOtherViable =
               Array.any
                 (\other ->
-                  (other.name /= inst.name || other.modName /= inst.modName) && canUnifyWith other
+                  (other.name /= inst.name || other.modName /= inst.modName)
+                    && not (sameInstanceChain other inst)
+                    && canUnifyWith other
                 )
                 allClassInsts
           in

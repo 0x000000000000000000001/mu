@@ -2250,5 +2250,235 @@ else
   ko ".mu-cache CLI source-root switching failed"
 fi
 
+echo "=== 26. Instance chain precedence/apartness (#34) & visible type application binder visibility (#35) ==="
+mkdir -p "$TMP/chain-vta/src" "$TMP/chain-vta-neg/src"
+cat > "$TMP/chain-vta/src/Lib.purs" <<'EOF'
+module Lib where
+
+data Proxy p = Proxy
+data Tuple a b = Tuple a b
+data Tree a = Leaf a | Branch (Tree a) (Tree a)
+newtype Box a = Box a
+
+foreign import data True :: Type
+foreign import data False :: Type
+foreign import data First :: Type
+foreign import data Second :: Type
+foreign import data Third :: Type
+
+class IsEq l r o | l r -> o
+isEq :: forall l r o. IsEq l r o => Proxy l -> Proxy r -> Proxy o
+isEq _ _ = Proxy
+instance reflIsEq :: IsEq a a True
+else instance notIsEq :: IsEq a b False
+
+class IncomparableInstances a b c | a b -> c
+incomparableInstances :: forall a b c. IncomparableInstances a b c => Proxy a -> Proxy b -> Proxy c
+incomparableInstances _ _ = Proxy
+instance incomparableInt :: IncomparableInstances Int b True
+else instance incomparableString :: IncomparableInstances a String False
+
+class RevIncomp a b c | a b -> c
+revIncomp :: forall a b c. RevIncomp a b c => Proxy a -> Proxy b -> Proxy c
+revIncomp _ _ = Proxy
+instance revWild :: RevIncomp a String False
+else instance revInt :: RevIncomp Int b True
+
+class Classify a b c | a b -> c
+classify :: forall a b c. Classify a b c => Proxy a -> Proxy b -> Proxy c
+classify _ _ = Proxy
+instance cFirst :: Classify Int b First
+else instance cSecond :: Classify a String Second
+else instance cThird :: Classify a b Third
+
+class BroadFirst a b | a -> b
+broadFirst :: forall a b. BroadFirst a b => Proxy a -> Proxy b
+broadFirst _ = Proxy
+instance bfAll :: BroadFirst a True
+else instance bfInt :: BroadFirst Int False
+
+class Learn a b | a -> b
+instance learnInst :: Learn a a
+
+flipConst :: forall a @b. a -> b -> b
+flipConst _ x = x
+
+interleaved :: forall a @b c @d e. a -> b -> c -> d -> e -> Tuple b d
+interleaved _ b _ d _ = Tuple b d
+
+skipPair :: forall @a @b. a -> b -> Tuple a b
+skipPair a b = Tuple a b
+
+class ConstClass a where
+  constClass :: forall x @b. a -> x -> b -> Tuple a b
+
+instance constClassAny :: ConstClass a where
+  constClass a _ b = Tuple a b
+
+type FlipFn = forall a @b. a -> b -> b
+synFlip :: FlipFn
+synFlip _ x = x
+EOF
+
+cat > "$TMP/chain-vta/src/Main.purs" <<'EOF'
+module Main where
+
+import Lib
+
+-- Issue #34: incomparable instances resolved by instance chain precedence
+eg0 :: Proxy True
+eg0 = isEq (Proxy :: Proxy True) (incomparableInstances (Proxy :: Proxy Int) (Proxy :: Proxy Boolean))
+
+eg1 :: Proxy True
+eg1 = isEq (Proxy :: Proxy True) (incomparableInstances (Proxy :: Proxy Int) (Proxy :: Proxy String))
+
+eg2 :: Proxy True
+eg2 = isEq (Proxy :: Proxy False) (incomparableInstances (Proxy :: Proxy Boolean) (Proxy :: Proxy String))
+
+-- Wildcard-first chain precedence (bucket ordering in solveRec + fundep)
+rev0 :: Proxy True
+rev0 = isEq (Proxy :: Proxy False) (revIncomp (Proxy :: Proxy Int) (Proxy :: Proxy String))
+
+rev1 :: Proxy True
+rev1 = isEq (Proxy :: Proxy True) (revIncomp (Proxy :: Proxy Int) (Proxy :: Proxy Boolean))
+
+-- 3-branch chain
+cl0 :: Proxy True
+cl0 = isEq (Proxy :: Proxy First) (classify (Proxy :: Proxy Int) (Proxy :: Proxy String))
+
+cl1 :: Proxy True
+cl1 = isEq (Proxy :: Proxy Second) (classify (Proxy :: Proxy Boolean) (Proxy :: Proxy String))
+
+cl2 :: Proxy True
+cl2 = isEq (Proxy :: Proxy Third) (classify (Proxy :: Proxy Boolean) (Proxy :: Proxy Number))
+
+-- Broad-before-narrow chain: earlier branch takes precedence over more specific else branch
+bf0 :: Proxy True
+bf0 = isEq (Proxy :: Proxy True) (broadFirst (Proxy :: Proxy Int))
+
+-- Deferred unknown on LHS: earlier branch blocks else branch until Learn resolves t
+learnIncomp :: forall a t c. IncomparableInstances t String c => Learn a t => Proxy a -> Proxy c
+learnIncomp _ = Proxy
+
+learnInt :: Proxy True
+learnInt = isEq (Proxy :: Proxy True) (learnIncomp (Proxy :: Proxy Int))
+
+learnBool :: Proxy True
+learnBool = isEq (Proxy :: Proxy False) (learnIncomp (Proxy :: Proxy Boolean))
+
+-- Issue #35: visible type applications at non-initial binders
+flipConstPass :: Boolean
+flipConstPass = flipConst @Boolean 42 true
+
+flipConstNoVta :: Boolean
+flipConstNoVta = flipConst 42 true
+
+interleavedPass :: Tuple Boolean String
+interleavedPass = interleaved @Boolean @String 1 true 2.0 "hi" 3
+
+interleavedPartial :: Tuple Boolean String
+interleavedPartial = interleaved @Boolean 1 true 2.0 "hi" 3
+
+skipPass :: Tuple Int Boolean
+skipPass = skipPair @_ @Boolean 42 true
+
+constClassPass :: Tuple Int Boolean
+constClassPass = constClass @Int @Boolean 1 "ignored" true
+
+treePass :: Tree Int
+treePass = Leaf @Int 42
+
+boxPass :: Box String
+boxPass = Box @String "hi"
+
+rankNField :: { fn :: forall a @b. a -> b -> b } -> Boolean
+rankNField r = r.fn @Boolean 42 true
+
+typedLamVta :: Boolean
+typedLamVta = ((\_ x -> x) :: forall a @b. a -> b -> b) @Boolean 42 true
+
+kinded :: forall (a :: Type) (@b :: Type). a -> b -> b
+kinded _ x = x
+
+kindedPass :: Boolean
+kindedPass = kinded @Boolean 42 true
+
+synPass :: Boolean
+synPass = synFlip @Boolean 42 true
+
+localVta :: Boolean
+localVta = helper @Boolean 42 true
+  where
+  helper :: forall a @b. a -> b -> b
+  helper _ x = x
+EOF
+
+if (cd "$TMP/chain-vta" && "$MU_BIN" compile src/Lib.purs src/Main.purs -o output >/dev/null 2>&1) \
+  && (cd "$TMP/chain-vta" && printf '\n-- touch for externs v4 cache reload\n' >> src/Main.purs && "$MU_BIN" compile src/Lib.purs src/Main.purs -o output >/dev/null 2>&1); then
+  ok "instance chain precedence/apartness (#34) & VTA binder visibility (#35) pass cold + cached externs reload"
+else
+  ko "instance chain (#34) / VTA (#35) positive fixture failed"
+fi
+
+# Negative checks for #34 and #35
+check_chain_vta_neg() {
+  local label="$1"
+  local src="$2"
+  local expect="$3"
+  local dir="$TMP/chain-vta-neg/$label"
+  mkdir -p "$dir/src"
+  printf '%s\n' "$src" > "$dir/src/Main.purs"
+  local err
+  if err="$(cd "$dir" && "$MU_BIN" compile src/Main.purs -o output 2>&1)"; then
+    ko "chain/vta negative ($label) unexpectedly succeeded"
+  elif grep -q "$expect" <<< "$err"; then
+    ok "chain/vta negative ($label) rejected ($expect)"
+  else
+    ko "chain/vta negative ($label) failed with unexpected error: $err"
+  fi
+}
+
+check_chain_vta_neg "chain-wrong-rhs" 'module Main where
+data Proxy p = Proxy
+foreign import data True :: Type
+foreign import data False :: Type
+class Incomp a b c | a b -> c
+incomp :: forall a b c. Incomp a b c => Proxy a -> Proxy b -> Proxy c
+incomp _ _ = Proxy
+instance incompInt :: Incomp Int b True
+else instance incompStr :: Incomp a String False
+bad :: Proxy False
+bad = incomp (Proxy :: Proxy Int) (Proxy :: Proxy String)' "NoInstanceFound"
+
+check_chain_vta_neg "chain-rigid-not-apart" 'module Main where
+data Proxy p = Proxy
+foreign import data True :: Type
+foreign import data False :: Type
+class Incomp a b c | a b -> c
+incomp :: forall a b c. Incomp a b c => Proxy a -> Proxy b -> Proxy c
+incomp _ _ = Proxy
+instance incompInt :: Incomp Int b True
+else instance incompStr :: Incomp a String False
+bad :: forall a. Proxy a -> Proxy False
+bad p = incomp p (Proxy :: Proxy String)' "NoInstanceFound"
+
+check_chain_vta_neg "vta-invisible-binder" 'module Main where
+myId :: forall a. a -> a
+myId x = x
+bad :: Int
+bad = myId @Int 42' "no matching visible forall binder"
+
+check_chain_vta_neg "vta-too-many-args" 'module Main where
+flipConst :: forall a @b. a -> b -> b
+flipConst _ x = x
+bad :: Boolean
+bad = flipConst @Boolean @Int 42 true' "no matching visible forall binder"
+
+check_chain_vta_neg "vta-wrong-applied-type" 'module Main where
+flipConst :: forall a @b. a -> b -> b
+flipConst _ x = x
+bad :: Int
+bad = flipConst @Boolean 42 99' "cannot unify Int with Boolean"
+
 echo "=== Summary: $pass passed, $fail failed ==="
 [[ "$fail" -eq 0 ]]

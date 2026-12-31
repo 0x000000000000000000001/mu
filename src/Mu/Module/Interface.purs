@@ -66,6 +66,8 @@ type InstanceInfo =
   , varKinds :: Array (Tuple String String) -- explicit kind annotations on head type vars
   , constraints :: Array TyConstraint
   , args :: Array Ty             -- head type arguments, using TRigid for typeVars
+  , chainId :: Int               -- per-module instance chain identifier
+  , chainIndex :: Int            -- 0-based position within the chain (`else instance`)
   }
 
 type NewtypeInfo =

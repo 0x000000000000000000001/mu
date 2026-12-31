@@ -34,7 +34,7 @@ import Mu.Syntax.Ast (Associativity(..))
 import Mu.Type.Types (Scheme, Ty(..), TyConstraint)
 
 formatVersion :: String
-formatVersion = "mu-externs-v3"
+formatVersion = "mu-externs-v4"
 
 type CachedInsts =
   { localClasses :: Array ClassInfo
@@ -431,7 +431,7 @@ encTy esc ty e = case ty of
   TFunc a b -> encTy esc b (encTy esc a (emit "F" e))
   TRecord r -> encTy esc r (emit "O" e)
   TRow fs tail -> emitMaybe (encTy esc) tail (encRowFields esc fs (emit "W" e))
-  TForall vs body -> encTy esc body (emitStrArray esc vs (emit "Q" e))
+  TForall vs vis body -> encTy esc body (emitIntArray vis (emitStrArray esc vs (emit "Q" e)))
   TConstrained cs body -> encTy esc body (encConstraintArray esc cs (emit "K" e))
 
 encTyArray :: (String -> String) -> Array Ty -> Enc -> Enc
@@ -511,8 +511,9 @@ decTy env i0 = do
       Right (Tuple (TRow fs tail) i3)
     "Q" -> do
       Tuple vs i2 <- decStrArray env i1
-      Tuple body i3 <- decTy env i2
-      Right (Tuple (TForall vs body) i3)
+      Tuple vis i3 <- decIntArray env i2
+      Tuple body i4 <- decTy env i3
+      Right (Tuple (TForall vs vis body) i4)
     "K" -> do
       Tuple cs i2 <- decArray decConstraint env i1
       Tuple body i3 <- decTy env i2
@@ -535,14 +536,15 @@ decConstraint env i0 = do
 
 encScheme :: (String -> String) -> Scheme -> Enc -> Enc
 encScheme esc sc e =
-  encTy esc sc.ty (encConstraintArray esc sc.constraints (emitStrArray esc sc.vars e))
+  encTy esc sc.ty (encConstraintArray esc sc.constraints (emitIntArray sc.visibleVars (emitStrArray esc sc.vars e)))
 
 decScheme :: DecEnv -> Int -> DecRes Scheme
 decScheme env i0 = do
   Tuple vars i1 <- decStrArray env i0
-  Tuple constraints i2 <- decArray decConstraint env i1
-  Tuple ty i3 <- decTy env i2
-  Right (Tuple { vars, constraints, ty } i3)
+  Tuple visibleVars i2 <- decIntArray env i1
+  Tuple constraints i3 <- decArray decConstraint env i2
+  Tuple ty i4 <- decTy env i3
+  Right (Tuple { vars, visibleVars, constraints, ty } i4)
 
 encTypeSynInfo :: (String -> String) -> TypeSynInfo -> Enc -> Enc
 encTypeSynInfo esc s e = encTy esc s.bodyTy (emitStrArray esc s.vars e)
@@ -628,13 +630,15 @@ decClassInfo env i0 = do
 
 encInstanceInfo :: (String -> String) -> InstanceInfo -> Enc -> Enc
 encInstanceInfo esc ii e =
-  encTyArray esc ii.args
-    (encConstraintArray esc ii.constraints
-      (emitArray (\(Tuple k v) acc -> emitStr esc v (emitStr esc k acc)) ii.varKinds
-        (emitStrArray esc ii.typeVars
-          (emitStrArray esc ii.classFqn
-            (emitStr esc ii.name
-              (encModName esc ii.modName e))))))
+  emitInt ii.chainIndex
+    (emitInt ii.chainId
+      (encTyArray esc ii.args
+        (encConstraintArray esc ii.constraints
+          (emitArray (\(Tuple k v) acc -> emitStr esc v (emitStr esc k acc)) ii.varKinds
+            (emitStrArray esc ii.typeVars
+              (emitStrArray esc ii.classFqn
+                (emitStr esc ii.name
+                  (encModName esc ii.modName e))))))))
 
 decInstanceInfo :: DecEnv -> Int -> DecRes InstanceInfo
 decInstanceInfo env i0 = do
@@ -645,7 +649,9 @@ decInstanceInfo env i0 = do
   Tuple varKinds i5 <- decArray decKindPair env i4
   Tuple constraints i6 <- decArray decConstraint env i5
   Tuple args i7 <- decArray decTy env i6
-  Right (Tuple { modName, name, classFqn, typeVars, varKinds, constraints, args } i7)
+  Tuple chainId i8 <- decInt env i7
+  Tuple chainIndex i9 <- decInt env i8
+  Right (Tuple { modName, name, classFqn, typeVars, varKinds, constraints, args, chainId, chainIndex } i9)
   where
   decKindPair e i = do
     Tuple k i1 <- decStr e i

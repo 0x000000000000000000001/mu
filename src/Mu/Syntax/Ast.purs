@@ -6,6 +6,7 @@ module Mu.Syntax.Ast
   , DataCtorDecl
   , Associativity(..)
   , FunDep
+  , TypeVarBinder
   , ConstraintExpr
   , ClassMemberDecl
   , InstanceMethodDecl
@@ -76,6 +77,11 @@ type FunDep =
   , rhs :: Array String
   }
 
+type TypeVarBinder =
+  { name :: String
+  , visible :: Boolean
+  }
+
 type ConstraintExpr =
   { span :: SourceSpan
   , classMod :: Maybe ModuleName
@@ -106,7 +112,7 @@ data Decl
   | DeclTypeSynonym SourceSpan String (Array String) TypeExpr
   | DeclClass SourceSpan (Array ConstraintExpr) String (Array String) (Array FunDep) (Array ClassMemberDecl)
   | DeclInstance SourceSpan Boolean String (Array ConstraintExpr) (Maybe ModuleName) String (Array TypeExpr) (Array InstanceMethodDecl)
-  | DeclDerive SourceSpan Boolean String (Array ConstraintExpr) (Maybe ModuleName) String (Array TypeExpr)
+  | DeclDerive SourceSpan Boolean Boolean String (Array ConstraintExpr) (Maybe ModuleName) String (Array TypeExpr)
   | DeclFixity SourceSpan Boolean Associativity Int (Maybe ModuleName) String String
   | DeclTypeSig SourceSpan String TypeExpr
   | DeclValue SourceSpan String (Array SurfaceBinder) SurfaceExpr (Array LetBinding)
@@ -121,7 +127,7 @@ data TypeExpr
   | TyOp SourceSpan TypeExpr (Maybe ModuleName) String TypeExpr
   | TyKinded SourceSpan TypeExpr TypeExpr
   | TyArrow SourceSpan TypeExpr TypeExpr
-  | TyForall SourceSpan (Array String) TypeExpr
+  | TyForall SourceSpan (Array TypeVarBinder) TypeExpr
   | TyConstrained SourceSpan (Array ConstraintExpr) TypeExpr
   | TyRecord SourceSpan (Array (Tuple String TypeExpr)) (Maybe TypeExpr)
   | TyRow SourceSpan (Array (Tuple String TypeExpr)) (Maybe TypeExpr)

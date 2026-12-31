@@ -480,7 +480,7 @@ collectSurfaceAndDeclWarningsWithPar parMapFn modKey filePath surf =
         st2 = foldl (goTy false) st1 args
       in
         foldl goMethod st2 methods
-    DeclDerive _ _ _ cs mMod clsName args ->
+    DeclDerive _ _ _ _ cs mMod clsName args ->
       let
         st1 = useTypeSt mMod clsName (foldl (goConstraint false) st cs)
         st2 = st1 { usage = st1.usage { hasImplicitPrelude = true } }

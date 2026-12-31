@@ -10,7 +10,7 @@ import Data.Maybe (Maybe(..))
 import Data.Tuple (Tuple(..))
 import Mu.CoreFn.Types (ModuleName, SourceSpan)
 import Mu.Pure (emptyBuf, finishBuf, pushBuf)
-import Mu.Syntax.Ast (Associativity(..), ClassMemberDecl, ConstraintExpr, DataCtorDecl, Decl(..), DoStmt(..), ExportItem(..), FunDep, ImportDecl, ImportItem(..), InstanceMethodDecl, LetBinding(..), SurfaceBinder(..), SurfaceExpr(..), SurfaceModule, TypeExpr(..))
+import Mu.Syntax.Ast (Associativity(..), ClassMemberDecl, ConstraintExpr, DataCtorDecl, Decl(..), DoStmt(..), ExportItem(..), FunDep, ImportDecl, ImportItem(..), InstanceMethodDecl, LetBinding(..), SurfaceBinder(..), SurfaceExpr(..), SurfaceModule, TypeExpr(..), TypeVarBinder)
 import Mu.Syntax.Token (Token, TokenKind(..), tokenKind, tokenSpan)
 
 
@@ -213,10 +213,16 @@ pDecls st acc = case peekKind st of
     pDecls st1 (Array.snoc acc (RawDecl d))
   TokElse -> do
     let contCol = peekCol st + 1
-    Tuple d st1 <- pInstanceDecl true contCol (advance st)
-    pDecls st1 (Array.snoc acc (RawDecl d))
+    let stAfterElse = advance st
+    case peekKind stAfterElse of
+      TokDerive -> do
+        Tuple d st1 <- pDeriveDecl true contCol stAfterElse
+        pDecls st1 (Array.snoc acc (RawDecl d))
+      _ -> do
+        Tuple d st1 <- pInstanceDecl true contCol stAfterElse
+        pDecls st1 (Array.snoc acc (RawDecl d))
   TokDerive -> do
-    Tuple d st1 <- pDeriveDecl st
+    Tuple d st1 <- pDeriveDecl false (peekCol st + 1) st
     pDecls st1 (Array.snoc acc (RawDecl d))
   TokInfix -> do
     Tuple d st1 <- pFixityDecl InfixNone st
@@ -360,7 +366,7 @@ pOptionalDerivingClause minCol isNewtypeData typeName vars st0 =
           useNewtype = isNt || (isNewtypeData && cn /= "Generic" && cn /= "Newtype" && cn /= "Eq" && cn /= "Ord" && cn /= "Functor" && cn /= "Foldable" && cn /= "Traversable" && cn /= "Bifunctor" && cn /= "Contravariant" && cn /= "Profunctor")
           instName = "derived_" <> cn <> "_" <> typeName <> "_" <> show sp.start.line
         in
-          DeclDerive (mergeSpan sp item.span) useNewtype instName constraints item.classMod cn args
+          DeclDerive (mergeSpan sp item.span) false useNewtype instName constraints item.classMod cn args
     Tuple more st3 <- pOptionalDerivingClause minCol isNewtypeData typeName vars st2
     Right (Tuple (map mkDecl items <> more) st3)
   else
@@ -501,10 +507,9 @@ pInstanceDecl isElse contCol st0 = do
       Nothing -> headC.span
   Right (Tuple (DeclInstance (mergeSpan (tokenSpan instTok) endSp) isElse finalName constraints headC.classMod headC.className headC.args methods) st5)
 
-pDeriveDecl :: P Decl
-pDeriveDecl st0 = do
+pDeriveDecl :: Boolean -> Int -> P Decl
+pDeriveDecl isElse contCol st0 = do
   Tuple dTok st1 <- expect TokDerive st0
-  let contCol = (tokenSpan dTok).start.column + 1
   let
     Tuple isNewtype st1b = case peekKind st1 of
       TokNewtype -> Tuple true (advance st1)
@@ -523,7 +528,7 @@ pDeriveDecl st0 = do
     finalName =
       if instName /= "" then instName
       else "derived_" <> headC.className <> "_" <> show (tokenSpan dTok).start.line
-  Right (Tuple (DeclDerive (mergeSpan (tokenSpan dTok) headC.span) isNewtype finalName constraints headC.classMod headC.className headC.args) st5)
+  Right (Tuple (DeclDerive (mergeSpan (tokenSpan dTok) headC.span) isElse isNewtype finalName constraints headC.classMod headC.className headC.args) st5)
 
 pInstanceConstraints :: Int -> ParseState -> Array ConstraintExpr -> Either String (Tuple (Array ConstraintExpr) ParseState)
 pInstanceConstraints minCol st acc =
@@ -605,21 +610,24 @@ pFixityTarget st = case peekKind st of
       _ -> Left (unexpectedErr st "fixity target")
   _ -> Left (unexpectedErr st "fixity target")
 
--- | Parse type variable binders: `a`, `(a :: Kind)`, `@a`, `(@a :: Kind)`.
-pTypeVarBinders :: Int -> ParseState -> Array String -> Either String (Tuple (Array String) ParseState)
-pTypeVarBinders minCol st acc =
+-- | Parse `forall` type variable binders preserving `@` visibility:
+-- | `a`, `(a :: Kind)`, `@a`, `(@a :: Kind)`.
+pForallBinders :: Int -> ParseState -> Array TypeVarBinder -> Either String (Tuple (Array TypeVarBinder) ParseState)
+pForallBinders minCol st acc =
   if peekCol st >= minCol then
     case peekKind st of
-      TokLower name -> pTypeVarBinders minCol (advance st) (Array.snoc acc name)
+      TokLower name ->
+        pForallBinders minCol (advance st) (Array.snoc acc { name, visible: false })
       TokAt -> case peekKind (advance st) of
-        TokLower name -> pTypeVarBinders minCol (advance (advance st)) (Array.snoc acc name)
+        TokLower name ->
+          pForallBinders minCol (advance (advance st)) (Array.snoc acc { name, visible: true })
         _ -> Right (Tuple acc st)
       TokLParen ->
         let
           st1 = advance st
-          st1b = case peekKind st1 of
-            TokAt -> advance st1
-            _ -> st1
+          Tuple isVis st1b = case peekKind st1 of
+            TokAt -> Tuple true (advance st1)
+            _ -> Tuple false st1
         in
           case peekKind st1b of
             TokLower name ->
@@ -627,12 +635,18 @@ pTypeVarBinders minCol st acc =
                 TokDoubleColon -> do
                   Tuple _ st2 <- pType 1 (advance (advance st1b))
                   Tuple _ st3 <- expect TokRParen st2
-                  pTypeVarBinders minCol st3 (Array.snoc acc name)
+                  pForallBinders minCol st3 (Array.snoc acc { name, visible: isVis })
                 _ -> Right (Tuple acc st)
             _ -> Right (Tuple acc st)
       _ -> Right (Tuple acc st)
   else
     Right (Tuple acc st)
+
+-- | Parse declaration type variable binders (`data`, `newtype`, `type`, `class`).
+pTypeVarBinders :: Int -> ParseState -> Array String -> Either String (Tuple (Array String) ParseState)
+pTypeVarBinders minCol st acc = do
+  Tuple binders st1 <- pForallBinders minCol st []
+  Right (Tuple (acc <> map _.name binders) st1)
 
 pLowerNames :: Int -> ParseState -> Array String -> Either String (Tuple (Array String) ParseState)
 pLowerNames minCol st acc =
@@ -992,7 +1006,7 @@ pType :: Int -> P TypeExpr
 pType minCol st0 = case peekKind st0 of
   TokForall -> do
     Tuple fTok st1 <- expect TokForall st0
-    Tuple vars st2 <- pTypeVarBinders minCol st1 []
+    Tuple vars st2 <- pForallBinders minCol st1 []
     if Array.null vars then
       Left (spanErr (tokenSpan fTok) "forall requires at least one type variable")
     else do
