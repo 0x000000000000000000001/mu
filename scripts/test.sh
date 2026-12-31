@@ -2414,8 +2414,17 @@ localVta = helper @Boolean 42 true
 EOF
 
 if (cd "$TMP/chain-vta" && "$MU_BIN" compile src/Lib.purs src/Main.purs -o output >/dev/null 2>&1) \
-  && (cd "$TMP/chain-vta" && printf '\n-- touch for externs v4 cache reload\n' >> src/Main.purs && "$MU_BIN" compile src/Lib.purs src/Main.purs -o output >/dev/null 2>&1); then
-  ok "instance chain precedence/apartness (#34) & VTA binder visibility (#35) pass cold + cached externs reload"
+  && (cd "$TMP/chain-vta" && printf '\n-- touch for externs v4 cache reload\n' >> src/Main.purs && "$MU_BIN" compile src/Lib.purs src/Main.purs -o output >/dev/null 2>&1) \
+  && (cd "$TMP/chain-vta" && python3 -c '
+p = "output/.mu-cache/externs.pack"
+b = open(p, "rb").read()
+assert b"mu-externs-v4\n" in b, "expected mu-externs-v4 in pack"
+open(p, "wb").write(b.replace(b"mu-externs-v4\n", b"mu-externs-v3\n"))
+' && "$MU_BIN" compile src/Lib.purs src/Main.purs -o output >/dev/null 2>&1 && python3 -c '
+b = open("output/.mu-cache/externs.pack", "rb").read()
+assert b"mu-externs-v4\n" in b and b"mu-externs-v3\n" not in b, "stale v3 pack not upgraded to v4"
+'); then
+  ok "instance chain precedence/apartness (#34) & VTA binder visibility (#35) pass cold + cached externs reload + stale v3->v4 upgrade"
 else
   ko "instance chain (#34) / VTA (#35) positive fixture failed"
 fi

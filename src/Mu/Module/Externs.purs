@@ -16,6 +16,7 @@ module Mu.Module.Externs
   , decodeManifest
   , decodeManifestWith
   , formatVersion
+  , manifestFormatVersion
   ) where
 
 import Prelude
@@ -35,6 +36,12 @@ import Mu.Type.Types (Scheme, Ty(..), TyConstraint)
 
 formatVersion :: String
 formatVersion = "mu-externs-v4"
+
+-- | Manifest header version written by host `packCommit` implementations across backends.
+-- | Kept at `mu-externs-v3` since `ManifestEntry` is unchanged; `Driver` probes the pack
+-- | payload's `formatVersion` header to cleanly cold-rebuild stale `mu-externs-v3` packs.
+manifestFormatVersion :: String
+manifestFormatVersion = "mu-externs-v3"
 
 type CachedInsts =
   { localClasses :: Array ClassInfo
@@ -798,7 +805,7 @@ encodeManifest = encodeManifestWith purePerfOps
 
 encodeManifestWith :: MuPerfOps -> Array ManifestEntry -> String
 encodeManifestWith perf entries =
-  finishEnc perf (emitArray (encManifestEntry perf.escapeLine) entries (emit formatVersion SLNil))
+  finishEnc perf (emitArray (encManifestEntry perf.escapeLine) entries (emit manifestFormatVersion SLNil))
 
 decodeManifest :: String -> Either String (Array ManifestEntry)
 decodeManifest = decodeManifestWith purePerfOps
@@ -807,7 +814,7 @@ decodeManifestWith :: MuPerfOps -> String -> Either String (Array ManifestEntry)
 decodeManifestWith perf raw = do
   let env = mkDecEnv perf raw
   Tuple ver i1 <- nextRaw env 0
-  if ver /= formatVersion then Left ("manifest version mismatch: " <> ver)
+  if ver /= manifestFormatVersion then Left ("manifest version mismatch: " <> ver)
   else do
     Tuple entries _ <- decArray decManifestEntry env i1
     Right entries

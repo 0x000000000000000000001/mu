@@ -51,7 +51,7 @@ import Mu.CoreFn.Types (ModuleName)
 import Mu.CoreFn.Types as CoreFn
 import Mu.Diagnostic (Diagnostic, diagnosticFromErrorString, formatDiagnosticText)
 import Mu.Host (MuHost, ReadFileItem, StatItem, WriteFileItem, WriteOutputItem)
-import Mu.Module.Externs (CachedInsts, ManifestEntry, decodeInterfaceWith, decodeLocalInstsWith, decodeManifestWith, encodeInterfaceWith, encodeLocalInstsWith, encodeManifestEntryWith, encodeManifestWith)
+import Mu.Module.Externs (CachedInsts, ManifestEntry, decodeInterfaceWith, decodeLocalInstsWith, decodeManifestWith, encodeInterfaceWith, encodeLocalInstsWith, encodeManifestEntryWith, encodeManifestWith, formatVersion)
 import Mu.Module.Interface (ClassInfo, InstanceInfo, ModuleInterface, NewtypeInfo)
 import Mu.Pure (ChunkBuf, MuPerfOps, emptyBuf, finishBuf, purePerfOps, pushBuf)
 import Mu.Pure as Pure
@@ -336,8 +336,11 @@ compileIncrementalWith host opts onLevel rawPaths = do
     if opts.forceAll || opts.skipCacheWrite then pure { ok: false, value: "", error: "" }
     else host.readTextFile manifestPath
   let
-    manifestEntries :: Array ManifestEntry
-    manifestEntries =
+    warmHitManifest = case opts.warmCache of
+      Just w | mRes.ok && w.manifestPath == manifestPath && w.manifestRaw == mRes.value -> true
+      _ -> false
+    manifestEntries0 :: Array ManifestEntry
+    manifestEntries0 =
       if not mRes.ok then []
       else case opts.warmCache of
         Just w | w.manifestPath == manifestPath && w.manifestRaw == mRes.value ->
@@ -345,6 +348,19 @@ compileIncrementalWith host opts onLevel rawPaths = do
         _ -> case decodeManifestWith perf mRes.value of
           Left _ -> []
           Right entries -> entries
+  packFormatOk <-
+    if warmHitManifest || Array.null manifestEntries0 then pure true
+    else case Array.head manifestEntries0 of
+      Nothing -> pure true
+      Just firstEntry -> do
+        probe <- host.readPackEntries packPath [ ifaceKey firstEntry.modKey ]
+        let prefix = formatVersion <> "\n"
+        pure case Array.head probe of
+          Just it | it.ok -> SCU.take (SCU.length prefix) it.value == prefix
+          _ -> false
+  let
+    manifestEntries :: Array ManifestEntry
+    manifestEntries = if packFormatOk then manifestEntries0 else []
     warm0 :: Maybe WarmMuCache
     warm0 = case opts.warmCache of
       Nothing -> Nothing
